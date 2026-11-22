@@ -1,0 +1,63 @@
+# .gitignore - Agent Console project root.
+# pack.py packs every file NOT matched here (see: python pack.py --help).
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.tox/
+.ipynb_checkpoints/
+
+# ---- Agent Console runtime output ----
+# run logs, chat histories, file histories (log/<time>/, log/gui_runs/, log/gui.log)
+/log/
+# what the runs and tests write (output/test/..., your own output folders)
+/output/
+# the agents' scratch / test folders, wherever a run made them
+.autotest/
+# built bundles (packaging/build_bundle.sh) and packs (pack.py)
+/dist/
+/build/
+# half-written files left by an atomic save that crashed, unfinished packs
+*.tmp
+*.part
+
+# ---- your private files (never shared, never packed) ----
+# GUI state: language and your saved presets (they hold your own folders and tasks).
+# gui/presets.default.json IS shared: setup.sh copies it to gui/presets.json on a
+# fresh install.
+/gui/settings.json
+/gui/presets.json
+/gui/*.local.json
+# secrets: API keys, tokens, sign-in data
+.env
+.env.*
+*.local
+*.pem
+*.key
+secrets/
+credentials*.json
+token*.json
+cookies*.json
+# Chrome profiles, if one is ever pointed inside the project (the defaults live in
+# ~/.config/playwright-chrome*)
+playwright-chrome*/
+chrome-profile*/
+
+custom/*
+
+
+# ---- editors / OS ----
+.idea/
+.vscode/
+.vs/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+

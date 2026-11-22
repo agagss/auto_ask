@@ -1,0 +1,1715 @@
+import asyncio
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import sys
+from pathlib import Path
+
+from agents.test_ledger import TestLedger
+from local import docker_env, safe_run
+from local.checkpoints import ShadowGit
+from local.ignore_rules import IgnoreRules
+from local.reply_protocol import ReplyProtocol
+from local.task_checklist import TaskChecklist, parse_checklist, split_checklist
+from llm.protocols.protocol_mixin import (APPLY_FIX_PROMPT, CHECKLIST_REMINDER, CODE_HEADER_RE,
+                                          EMPTY_FOLDER_NOTE, EMPTY_FOLDER_STRUCTURE,
+                                          NO_CHANGES_PROMPT, TASK_START_NOTE,
+                                          UNCHANGED_PROMPT)
+
+
+class PipelineAgent(ReplyProtocol):
+    """
+    Shared skeleton of every agent (Python, C++, Java, C#, JavaScript, Lean, LaTeX).
+
+    Subclasses set:
+      AGENT_PROMPT   - protocol prompt installed on a fresh session
+      PROJECT_EXTS   - file extensions that count as project source
+      OUTLINE_EXTS   - extensions whose declarations are outlined in the prompt
+      SKIP_DIRS      - default Ignore list: names never listed or scanned
+                       (bot.context_exclude replaces it for a run, see ignore_rules)
+      TEST_SUFFIX    - extension of a test program ("" = that of the file under test)
+    and implement (code agents) _find_entry(), _execute() and _execute_test(),
+    or override _check_project(). The common flow is _run_check_loop():
+
+        prompt -> apply reply -> (resend parts that were not applied)
+               -> check -> snapshot -> (roll back if worse) -> next prompt
+
+    Applying: a part that cannot be applied (declaration not found, missing
+    file, or an edit that would break the file's syntax) is reported back to
+    the LLM right away, up to APPLY_RETRIES times, before anything is run.
+
+    docker/: the project's reserved environment folder (local/docker_env.py). A
+    reply part that writes a file there that is not allowed for this agent's
+    language, or not as a whole file, is refused like any part that cannot be
+    applied (docker_env.docker_path_problem).
+
+    Running: every subprocess.run() call in an agent's module (builds, the entry
+    point, test programs, the project's test suite) goes through
+    local/safe_run.guarded_run, installed by __init_subclass__: the program gets
+    empty input, its output is kept in temp files and capped at
+    RUN_MAX_OUTPUT_BYTES, its memory is capped at RUN_MAX_MEMORY_MB (Linux), and a
+    timeout or a limit kills its whole process group. A stopped run is a failed
+    check whose error says why, so the LLM can fix the loop.
+
+    Run in Docker (bot.run_in_docker): before every check the image of the
+    agent's language is built from docker/ (docker_env.ensure_image, only when the
+    files changed) and the check runs with a DockerRunner installed, so each of
+    those runs is a `docker run` in that image. An unusable docker/ file or a
+    failed build is a failed check (an entry failure) whose text names the file to
+    fix; Docker itself missing stops the run (docker_env.DockerUnavailable). The
+    web agent runs its browser in the Playwright image instead.
+
+    Tests: the LLM sends each test as its own `### Test case:{file}` window
+    holding a test program. Tests are kept in a TestLedger: new ones are
+    added (never silently replaced), a test is frozen once it has passed, and
+    removing one needs a reason. Acceptance tests from the user
+    (bot.acceptance_tests = [paths]) are run too and can never change. Each
+    program is written to <root>/.autotest/, run with _execute_test() (exit
+    code 0 = pass) and the folder is deleted, so tests never enter the project.
+    A project's own test suite is run too (_run_project_suite; Python: pytest)
+    unless bot.run_project_tests is False.
+
+    Checkpoints: the folder is committed to a shadow git repo (see ShadowGit)
+    before the first change and after every check. An attempt that makes the
+    checks worse is rolled back to the best attempt so far; a failed run ends
+    on the best attempt.
+
+    Done: the run succeeds only when the check passes AND every item of the
+    LLM's task checklist (`### This is current task_checklist.json`, saved
+    to log/<time>/task_checklist.json) is done; a `### task finished` signal
+    is checked like any other reply. It stops at bot.max_retries follow-up
+    rounds.
+
+    Meta: while a run is going, its state is written to log/<time>/meta.json
+    with "status": "running" (bot.record_run_progress) at the start, before
+    and after every check and before every LLM round; the final result
+    (bot.record_run_result) replaces the status and keeps those fields.
+
+    Talks to the LLM only through `bot` (send_prompt, initialize,
+    resolve_file_requests, wait_for_external_action, update_overlay,
+    delete_current_chat, record_run_progress, record_run_result).
+    """
+
+    HEADER_RE = CODE_HEADER_RE
+    AGENT_PROMPT = ""
+    PROJECT_EXTS: tuple = ()
+    OUTLINE_EXTS: tuple = ()
+    TEST_DIR = ".autotest"
+    TEST_SUFFIX = ""
+    TEST_OUTPUT_CHARS = 3000
+    FORMAT_RETRIES = 2         # resend requests for replies whose windows lack a header
+    APPLY_RETRIES = 2          # resend requests for parts that could not be applied
+    EMPTY_RETRIES = 2          # ask again when a reply changed nothing (e.g. only the checklist)
+    CHECKPOINTS = True         # shadow-git snapshots + rollback (needs git on PATH)
+    RESTORE_BEST_ON_FAIL = True
+    CHECKLIST_MARK = "task_checklist.json"   # prompts asking for the checklist contain this
+    SKIP_DIRS = {".git", ".idea", ".vscode", "__pycache__", "node_modules", TEST_DIR}
+
+    # Limits of every program / build / test run of an agent (local/safe_run.py):
+    # stdout + stderr kept at most (bytes; the program is stopped past it) and the
+    # memory its processes may use together (MB, Linux; 0 = no limit). Set them on a
+    # subclass, or per agent class name in RUN_LIMIT_OVERRIDES: Lean builds
+    # (lake build, Mathlib) legitimately print and use far more.
+    RUN_MAX_OUTPUT_BYTES = safe_run.DEFAULT_MAX_OUTPUT
+    RUN_MAX_MEMORY_MB = safe_run.DEFAULT_MAX_MEMORY_MB
+    RUN_LIMIT_OVERRIDES: dict[str, dict] = {
+        "LeanAgent": {"max_output": 20_000_000, "max_memory_mb": 0},
+    }
+
+    # Output of a check that failed because the language's toolchain itself could not
+    # start (no project code ran), e.g. the .NET CLI's NuGet-Migrations mutex: set per
+    # agent (compiled regexes). Such a check stops the run with ENV_FAILURE_NOTE - the
+    # LLM cannot fix it (it can only ask for an external action) - and the folder is
+    # NOT rolled back, since the code was never checked.
+    ENV_FAILURE_PATTERNS: tuple = ()
+    ENV_FAILURE_NOTE = (
+        "Environment problem: the {name} toolchain crashed before any project code ran, "
+        "so the check could not be done (this is not an error in the code, and the LLM "
+        "is not asked to fix it). Fix the machine's setup and run again.{finished}\n\n"
+        "Check output:\n{error}"
+    )
+
+    FILE_NOTE = ("Here are the files you asked for. "
+                 "Now give the changes in the required format.")
+    NO_ENTRY_MESSAGE = ("No script to run was found in the target folder: add an "
+                        "entry point that runs the code, or a ### Test case window.")
+    ROLLBACK_NOTE = (
+        "NOTE: your last change made the checks worse ({now} at attempt {attempt}, "
+        "versus {best} at attempt {best_attempt}), so I reverted the whole folder to "
+        "its state after attempt {best_attempt}. The structure and code in this "
+        "message show that state, and the error at the top (if any) is from it. The reverted "
+        "attempt failed with:\n{reverted}\nTry a different fix."
+    )
+
+    def __init_subclass__(cls, **kwargs):
+        """
+        Inputs: cls - an agent class being defined; kwargs - passed on.
+        Output: None. Replaces the `subprocess` name of the module that defines cls
+        with a guarded stand-in (safe_run.guard_module), so every subprocess.run()
+        that agent makes - builds, the entry point, tests, the project suite - runs
+        with empty input, a capped output (RUN_MAX_OUTPUT_BYTES) and a capped memory
+        (RUN_MAX_MEMORY_MB), and is killed with its whole process group on a timeout
+        or a limit. RUN_LIMIT_OVERRIDES[cls.__name__] wins over both. A module
+        without `import subprocess` is left alone.
+        """
+        super().__init_subclass__(**kwargs)
+        limits = {"max_output": cls.RUN_MAX_OUTPUT_BYTES,
+                  "max_memory_mb": cls.RUN_MAX_MEMORY_MB}
+        limits.update(cls.RUN_LIMIT_OVERRIDES.get(cls.__name__, {}))
+        safe_run.guard_module(sys.modules.get(cls.__module__), **limits)
+
+    def __init__(self, bot, base_dir: str | Path = "."):
+        """
+        Inputs: bot (ChatSession) - language-model interface and shared settings;
+        base_dir (str|Path) - root that written paths must stay inside.
+        Output: None.
+        """
+        self.bot = bot
+        self.base_dir = base_dir
+        self.stop_reason = ""      # why the last _ask/_ask_apply returned "stop"
+        self.tests_updated = 0     # tests added/rewritten by the last _ask_apply
+        self.apply_errors: list[tuple[str, str]] = []        # (file, reason) not applied
+        self.unchanged_paths: list[str] = []                 # files the last reply resent verbatim
+        self.pending_apply_notes: list[tuple[str, str]] = []  # still not applied after retries
+        self.checklist: TaskChecklist | None = None
+        self.checklist_note = ""   # reminder sent with the next prompt
+        self.git: ShadowGit | None = None
+        self.last_check: dict | None = None
+        self.last_test_results: list[dict] = []
+        self._round = 0
+
+    # Settings live on the bot so changing them there takes effect here.
+    @property
+    def log_dir(self) -> str:
+        """Inputs: none. Output: str - the bot's diff/metadata directory."""
+        return self.bot.log_dir
+
+    @property
+    def chat_title(self):
+        """Inputs: none. Output: str|None - the bot's chat title."""
+        return self.bot.chat_title
+
+    @property
+    def script_helper(self):
+        """Inputs: none. Output: ScriptRegistry - the bot's script helper."""
+        return self.bot.script_helper
+
+    @property
+    def pipeline_name(self) -> str:
+        """
+        Inputs: none.
+        Output: str - name written to meta.json's "pipeline" field, from the
+        class name ("PythonAgent" -> "python", "CSharpAgent" -> "csharp").
+        """
+        name = self.__class__.__name__
+        if name.endswith("Agent"):
+            name = name[:-len("Agent")]
+        return name.lower() or "pipeline"
+
+    @property
+    def docker_kind(self) -> str | None:
+        """
+        Inputs: none.
+        Output: str|None - this agent's language for the docker/ folder and its image
+        ("python", "javascript", "cpp", "csharp", "java", "go", "lean", "web"); None
+        for agents that never run anything (LaTeX, Markdown, text).
+        """
+        return docker_env.kind_for_agent(self.__class__.__name__)
+
+    @property
+    def docker_on(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - the run uses Docker (bot.run_in_docker, the GUI's "Run in
+        Docker" box). Read on every call, so a change on the bot takes effect at once.
+        """
+        return bool(getattr(self.bot, "run_in_docker", False))
+
+    @property
+    def requires_checklist(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True when the protocol prompt in use asks for the task
+        checklist (so success also needs every item done). Agents whose
+        prompt does not mention it (Lean, LaTeX) keep the old rule.
+        """
+        prompt = getattr(self.bot, "agent_skill", None) or self.AGENT_PROMPT or ""
+        return self.CHECKLIST_MARK in prompt
+
+    @property
+    def ignore_rules(self) -> IgnoreRules:
+        """
+        Inputs: none.
+        Output: IgnoreRules - what this run never lists, scans or checkpoints:
+        bot.context_exclude (the GUI's Ignore list, set by
+        bot.run(exclude=...)) when it is not None, else SKIP_DIRS. The test
+        folder TEST_DIR is always in it. bot.context_include (the GUI's Include
+        list, set by bot.run(include=...)) narrows what is listed and scanned
+        (file tree, project files); checkpoints use only the Ignore part. Read
+        again on every call, so a change on the bot takes effect at once.
+        """
+        custom = getattr(self.bot, "context_exclude", None)
+        entries = self.SKIP_DIRS if custom is None else custom
+        return IgnoreRules([*entries, self.TEST_DIR],
+                           include=getattr(self.bot, "context_include", None) or ())
+
+    def _session_dir(self) -> Path:
+        """Inputs: none. Output: Path - log/<chat_start_time>/ (where meta.json lives)."""
+        return Path(getattr(self.bot, "session_dir", None) or self.bot.log_dir)
+
+    # ------------------------------------------------------------------
+    # Paths
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _resolve(rel: str, root: Path) -> Path:
+        """
+        Inputs: rel (str) - path as written by the LLM, relative to root;
+        root (Path) - resolved working folder.
+        Output: Path - absolute path inside root. Raises ValueError if it escapes root.
+        """
+        rel = rel.strip()
+        if rel.startswith("./"):
+            rel = rel[2:]
+        path = (root / rel).resolve()
+        if path != root and root not in path.parents:
+            raise ValueError(f"path '{rel}' escapes the target folder")
+        return path
+
+    @staticmethod
+    def _rel(path: Path, root: Path) -> str:
+        """
+        Inputs: path (Path); root (Path) - resolved working folder.
+        Output: str - posix path relative to root (absolute text if outside).
+        """
+        try:
+            return Path(path).resolve().relative_to(root).as_posix()
+        except ValueError:
+            return str(path)
+
+    def project_files(self, root: Path) -> list[Path]:
+        """
+        Inputs: root (Path) - resolved working folder.
+        Output: list[Path] - every file under root whose extension is in
+        PROJECT_EXTS, sorted, skipping everything the Ignore list
+        (ignore_rules) matches - so never the test folder. Ignored folders are
+        not entered.
+        """
+        if not root.exists():
+            return []
+        return sorted(
+            root / rel for rel in self.ignore_rules.iter_files(root)
+            if rel.suffix.lower() in self.PROJECT_EXTS and (root / rel).is_file()
+        )
+
+    # ------------------------------------------------------------------
+    # Session / LLM round trip
+    # ------------------------------------------------------------------
+    async def _start_session(self, title_name: str, resume_url: str | None = None) -> None:
+        """
+        Inputs: title_name (str) - chat-title suffix; resume_url (str|None) -
+        URL of an existing chat to continue.
+        Output: None. On a not-yet-started session sets the chat title and this
+        agent's prompt (only if none were set), then starts it (idempotent).
+        """
+        bot = self.bot
+        if not bot.initialized:
+            if not bot.chat_title:
+                bot.chat_title = f"[{bot.__class__.__name__} autobot]: {title_name}"
+            if bot.agent_skill is None:
+                bot.agent_skill = self.AGENT_PROMPT
+        await bot.initialize(resume_url=resume_url)
+
+    async def _ask(self, prompt: str, root: Path, max_extra_rounds: int):
+        """
+        Inputs: prompt (str); root (Path) - where extra files the LLM asks for
+        are searched; max_extra_rounds (int) - cap on consecutive extra-file requests.
+        Output: (solution, status) - "ok" (use solution), "rerun" (an external
+        action was done; ask again), "finished" (the reply asks for files or a
+        table query, but its task checklist marks every item done: the files are
+        not sent - bot.stopped_all_done - and the reply counts as
+        "### task finished") or "stop" (the person skipped it, or the
+        extra-file limit was reached; the reason is put in self.stop_reason).
+        An external-action request only counts when it opens the reply's
+        first window (parse_external_request), so file content never triggers it.
+        A reply with code windows that have no header is not used: the LLM is
+        told which windows were wrong and asked to resend, up to FORMAT_RETRIES
+        times ("stop" after that).
+        """
+        bot = self.bot
+        solution = await bot.send_prompt(prompt)
+        for attempt in range(self.FORMAT_RETRIES + 1):
+            solution, still_requesting = await bot.resolve_file_requests(
+                solution, root, max_extra_rounds, self.FILE_NOTE,
+            )
+            if getattr(bot, "stopped_all_done", False):
+                print("[Pipeline] Every checklist item is done; files still asked for "
+                      "are not sent. Treating the reply as task finished.")
+                return solution, "finished"
+            if still_requesting:
+                print("[Pipeline] Additional-file request limit reached. Stopping.")
+                self.stop_reason = (f"Additional-file request limit reached "
+                                    f"({max_extra_rounds} rounds).")
+                return solution, "stop"
+
+            problem = self.format_problem(solution)
+            if not problem:
+                break
+            if attempt == self.FORMAT_RETRIES:
+                print("[Pipeline] Reply format still wrong after "
+                      f"{self.FORMAT_RETRIES} corrections. Stopping.")
+                self.stop_reason = (f"The reply format was still wrong after "
+                                    f"{self.FORMAT_RETRIES} corrections - "
+                                    f"{problem.splitlines()[0]}\n\n{problem}")
+                return solution, "stop"
+            print(f"[Pipeline] Reply not applied: {problem.splitlines()[0]} Asking again.")
+            solution = await bot.send_prompt(problem)
+
+        external = self.parse_external_request(solution)
+        if external:
+            problem, action = external
+            if not await bot.wait_for_external_action(problem, action):
+                print("[Pipeline] External action skipped; stopping.")
+                self.stop_reason = (f"External action skipped by the user.\n"
+                                    f"Problem: {problem}\nAction: {action}")
+                return solution, "stop"
+            print("[Pipeline] External action done.")
+            return solution, "rerun"
+        return solution, "ok"
+
+    def _take_checklist(self, solution: str) -> None:
+        """
+        Inputs: solution (str) - the LLM reply about to be used.
+        Output: None. Reads its task-checklist window and saves it
+        (TaskChecklist.update -> log/<time>/task_checklist.json). When it is
+        missing (and the protocol asks for it) or unreadable, a reminder is
+        put in self.checklist_note for the next prompt.
+        """
+        if self.checklist is None:
+            return
+        _, raw = split_checklist(solution)
+        if raw is None:
+            if self.requires_checklist:
+                print("[Checklist] The reply has no task checklist.")
+                self.checklist_note = CHECKLIST_REMINDER
+            return
+        items, error = parse_checklist(raw)
+        if error:
+            print(f"[Checklist] Not read: {error}")
+            self.checklist_note = f"Your last task checklist was not read: {error}.\n" + CHECKLIST_REMINDER
+            return
+        entry = self.checklist.update(items, self._round)
+        self.checklist_note = ""
+        changes = []
+        if entry["added"]:
+            changes.append(f"+{len(entry['added'])}")
+        if entry["removed"]:
+            changes.append(f"-{len(entry['removed'])}: {entry['removed']}")
+        print(f"[Checklist] {self.checklist.counts()}"
+              + (f" ({', '.join(changes)})" if changes else "")
+              + f" -> {self.checklist.path}")
+
+    def _print_solution(self, label: str, solution: str) -> None:
+        """Inputs: label (str); solution (str). Output: None. Prints the reply if enabled."""
+        if self.bot.print_llm_response:
+            print(f"\n{'=' * 20} LLM Solution ({label}) {'=' * 20}\n"
+                  f"{solution}\n{'=' * 65}")
+
+    def _apply_reply(self, apply, solution: str) -> list[Path]:
+        """
+        Inputs: apply (callable) - takes the reply text, returns files written;
+        solution (str).
+        Output: list[Path] - files written. self.apply_errors and
+        self.unchanged_paths are reset first, so afterwards they hold only
+        this reply's parts that were not applied / files it resent verbatim.
+        """
+        self.apply_errors = []
+        self.unchanged_paths = []
+        return list(apply(solution) or [])
+
+    def _needs_nudge(self, written: list[Path]) -> bool:
+        """
+        Inputs: written (list[Path]) - files the last reply wrote.
+        Output: bool - True when the last reply did nothing (no file written,
+        no test added or rewritten, no part waiting to be resent) although work
+        is left: the task checklist was not sent or is not all done. A reply
+        that only marks every remaining item done is not nudged.
+        """
+        if written or self.tests_updated or self.apply_errors:
+            return False
+        return not (self.checklist and self.checklist.all_done())
+
+    def _nudge_prompt(self) -> str:
+        """
+        Inputs: none.
+        Output: str - UNCHANGED_PROMPT naming the files when the last reply
+        did send code windows but only resent files verbatim
+        (self.unchanged_paths), else NO_CHANGES_PROMPT (the reply had no code
+        or test window at all).
+        """
+        if self.unchanged_paths:
+            files = ", ".join(f"`{p}`" for p in dict.fromkeys(self.unchanged_paths))
+            return UNCHANGED_PROMPT.format(files=files)
+        return NO_CHANGES_PROMPT
+
+    @staticmethod
+    def _problem_line(rel: str, msg: str) -> str:
+        """
+        Inputs: rel (str) - file the problem is about ("" for a skipped
+        window, whose message already says "window: ..."); msg (str).
+        Output: str - "- rel: msg", or "- msg" when rel is "".
+        """
+        return f"- {rel}: {msg}" if rel else f"- {msg}"
+
+    def _apply_fix_prompt(self, root: Path) -> str:
+        """
+        Inputs: root (Path).
+        Output: str - APPLY_FIX_PROMPT listing every part in self.apply_errors
+        (skipped windows as "window: {first line} can't be applied ..."),
+        plus the current structure tree of each file concerned, so the LLM can
+        copy the right titles.
+        """
+        problems = "\n".join(self._problem_line(rel, msg) for rel, msg in self.apply_errors)
+        outlines = []
+        for rel in dict.fromkeys(rel for rel, _ in self.apply_errors if rel):
+            try:
+                path = self._resolve(rel, root)
+            except ValueError:
+                continue
+            if path.is_file() and path.suffix.lower() in self.OUTLINE_EXTS:
+                tree = self._outline(path)
+                outlines.append(f"### Current structure of `{rel}`\n"
+                                + ("\n".join(tree) or "(no declarations)"))
+        return APPLY_FIX_PROMPT.format(
+            problems=problems,
+            outlines="\n\n".join(outlines) + "\n\n" if outlines else "",
+        )
+
+    async def _ask_apply(self, prompt: str, label: str, root: Path,
+                         max_extra_rounds: int, apply):
+        """
+        Inputs: prompt (str); label (str) - overlay/log text; root (Path);
+        max_extra_rounds (int); apply (callable) - takes the reply text and
+        returns the list of files it wrote.
+        Output: (status, written) - status "ok" (written holds the files, maybe
+        empty), "finished" (the LLM sent ### task finished:, or asked for files
+        in a reply whose task checklist marks every item done - those files are
+        not sent) or "stop" (reason in self.stop_reason).
+        The reply's task checklist is saved first. Parts that could not be
+        applied (self.apply_errors) are sent back with the files' current
+        structure, up to APPLY_RETRIES times; what is still not applied after
+        that is left in self.pending_apply_notes for the next prompt.
+        A reply that changes nothing while work is left (only the checklist,
+        a plan in prose, or files resent verbatim; see _needs_nudge) is
+        answered with _nudge_prompt(), up to EMPTY_RETRIES times, before
+        giving up.
+        self.tests_updated = tests added or rewritten across these replies.
+        """
+        bot = self.bot
+        self.stop_reason = ""
+        self.pending_apply_notes = []
+        self.tests_updated = 0
+        self._round += 1
+        await bot.update_overlay(label)
+        solution, status = await self._ask(prompt, root, max_extra_rounds)
+
+        for _ in range(3):
+            if status != "rerun":
+                break
+            solution, status = await self._ask(
+                "The external action is done. Continue and return the files "
+                "in the required format.\n",
+                root, max_extra_rounds,
+            )
+        if status == "rerun":
+            print("[Pipeline] External-action continuation limit reached. Stopping.")
+            self.stop_reason = "External-action continuation limit reached (3 reruns)."
+            return "stop", []
+        if status == "finished":            # all done: files asked for are not sent
+            self._take_checklist(solution)
+            return "finished", []
+        if status != "ok":
+            return "stop", []
+
+        self._take_checklist(solution)
+        done = self.parse_finished(solution)
+        if done is not None:
+            print(f"[Pipeline] LLM signalled finish: {done}")
+            return "finished", []
+
+        self._print_solution(label, solution)
+        written = self._apply_reply(apply, solution)
+
+        for nudge in range(1, self.EMPTY_RETRIES + 1):
+            if not self._needs_nudge(written):
+                break
+            what = ("only resent unchanged files" if self.unchanged_paths
+                    else "created or changed no files")
+            print(f"[Pipeline] The reply {what}; asking for the code "
+                  f"({nudge}/{self.EMPTY_RETRIES}).")
+            await bot.update_overlay(f"{label} (asking for the code)")
+            solution, status = await self._ask(self._nudge_prompt(), root, max_extra_rounds)
+            if status == "stop":
+                return "stop", []
+            if status == "finished":        # all done: files asked for are not sent
+                self._take_checklist(solution)
+                return "finished", []
+            if status != "ok":              # an external action was done: ask again
+                continue
+            self._take_checklist(solution)
+            done = self.parse_finished(solution)
+            if done is not None:
+                print(f"[Pipeline] LLM signalled finish: {done}")
+                return "finished", []
+            self._print_solution(f"{label}, retry {nudge}", solution)
+            written = self._apply_reply(apply, solution)
+
+        for fix in range(1, self.APPLY_RETRIES + 1):
+            if not self.apply_errors:
+                break
+            print(f"[Pipeline] {len(self.apply_errors)} part(s) were not applied; "
+                  f"sending them back ({fix}/{self.APPLY_RETRIES}).")
+            await bot.update_overlay(f"{label} (resending parts that were not applied)")
+            solution, status = await self._ask(self._apply_fix_prompt(root), root,
+                                               max_extra_rounds)
+            if status == "stop":
+                return "stop", []
+            if status == "finished":        # all done: files asked for are not sent
+                self._take_checklist(solution)
+                break
+            if status != "ok":              # an external action was done: go on
+                break
+            self._take_checklist(solution)
+            if self.parse_finished(solution) is not None:
+                break
+            self._print_solution(f"{label}, fix {fix}", solution)
+            for p in self._apply_reply(apply, solution):
+                if p not in written:
+                    written.append(p)
+
+        self.pending_apply_notes = list(self.apply_errors)
+        return "ok", written
+
+    # ------------------------------------------------------------------
+    # Reply -> files (code agents)
+    # ------------------------------------------------------------------
+    def _docker_refused(self, items: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
+        """
+        Inputs: items (list[dict]) - parse_code_reply() items of one reply.
+        Output: (kept, refused) - the items that may be applied, and one (path, reason)
+        per item that writes the reserved docker/ folder in a way this agent's language
+        does not allow (docker_env.docker_path_problem: a name not on its list, a
+        subfolder, a test, or a %%% part edit). Refused items are never written.
+        """
+        kept, refused = [], []
+        for it in items:
+            path = it.get("path")
+            problem = (docker_env.docker_path_problem(
+                str(path), self.docker_kind, it.get("kind", "code"), it.get("op"),
+                it.get("hier")) if path else None)
+            if problem:
+                print(f"[Docker] Refused: {problem}")
+                refused.append((str(path), problem))
+            else:
+                kept.append(it)
+        return kept, refused
+
+    def _apply_solution(self, solution: str, root: Path,
+                        tests: "TestLedger | dict[str, list[dict]] | None" = None) -> list[Path]:
+        """
+        Inputs: solution (str) - LLM reply; root (Path) - resolved working
+        folder; tests (TestLedger|dict|None) - where the reply's tests go. A
+        TestLedger adds new tests, rewrites/removes them by id under its rules
+        and reports refused requests; a plain {path: items} dict keeps the
+        old behaviour (this reply's tests for a path replace the earlier ones).
+        Output: list[Path] - project files written. Afterwards
+        self.apply_errors holds every part not applied, code and tests alike,
+        starting with one "window: {first line} can't be applied" entry per
+        window parse_code_reply skipped (no recognised header, or a malformed
+        one), then the docker/ parts that were refused (_docker_refused); the
+        other windows are applied as usual.
+        self.tests_updated is increased by the tests added or rewritten.
+        """
+        items, refused = self._docker_refused(self.parse_code_reply(solution))
+        skipped = [("", f"window: {line} can't be applied ({reason}), so it was "
+                        "skipped; the other windows were applied. Resend only this "
+                        "part, with its header copied exactly from HEADERS.")
+                   for line, reason in getattr(self, "skipped_windows", [])]
+        written = self.apply_code_items(items, root)      # resets self.apply_errors
+        errors = skipped + refused + list(self.apply_errors)
+
+        if isinstance(tests, TestLedger):
+            changed, problems = tests.apply_reply(items)
+            self.tests_updated += changed
+            errors += [("(tests)", p) for p in problems]
+        elif tests is not None:
+            fresh: dict[str, list[dict]] = {}
+            for it in items:
+                if it["kind"] == "test" and it["body"].strip():
+                    fresh.setdefault(it["path"], []).append(it)
+            tests.update(fresh)
+            self.tests_updated += sum(len(v) for v in fresh.values())
+
+        self.apply_errors = errors
+        return written
+
+    # ------------------------------------------------------------------
+    # Prompt context
+    # ------------------------------------------------------------------
+    def _outline(self, path: Path) -> list[str]:
+        """
+        Inputs: path (Path) - a source file.
+        Output: list[str] - one indented line per declaration, e.g.
+        "|_ [function, run]". [] (with a message) when the language helper or
+        its grammar package is unavailable, so the pipeline never stops for it.
+        """
+        try:
+            helper = self.script_helper.helper_for(path)
+            tree = helper.build_cascade_structure(
+                path.read_text(encoding="utf-8", errors="replace"),
+                return_type="nested",
+            )
+        except Exception as e:
+            print(f"[Pipeline] Outline unavailable for {path.name}: {e}")
+            return []
+
+        lines: list[str] = []
+
+        def walk(node: dict, depth: int) -> None:
+            """Inputs: node (dict), depth (int). Output: None; appends one line per child."""
+            for child in node["children"]:
+                lines.append(f"{'  ' * depth}|_ {child['title']}")
+                walk(child, depth + 1)
+
+        walk(tree, 0)
+        return lines
+
+    def _tree(self, folder: Path, rel: Path, rules: IgnoreRules) -> dict:
+        """
+        Inputs: folder (Path) - a folder on disk; rel (Path) - that folder
+        relative to the working folder; rules (IgnoreRules).
+        Output: dict - {name: sub-dict for a folder, None for a file}, sorted by
+        name, without the entries rules ignore and, when there is an Include
+        list, only with included files (folders left empty by it are dropped).
+        Ignored folders are not entered and links to folders are listed as
+        files (not followed); an unreadable folder gives {}.
+        """
+        try:
+            with os.scandir(folder) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return {}
+
+        tree: dict = {}
+        for entry in entries:
+            sub = rel / entry.name
+            if rules.match_rel(sub):
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if not is_dir:
+                if rules.included(sub):
+                    tree[entry.name] = None
+                continue
+            children = self._tree(Path(entry.path), sub, rules)
+            if children or rules.include is None:
+                tree[entry.name] = children
+        return tree
+
+    def _folder_cascade(self, root: Path, with_outlines: bool = True) -> str:
+        """
+        Inputs: root (Path) - resolved working folder; with_outlines (bool) -
+        put each OUTLINE_EXTS file's declarations under it.
+        Output: str - the folder as one drawn tree, without the files and
+        folders of the Ignore list (ignore_rules).
+        """
+        root_name = root.name or str(root)
+        children = self._tree(root, Path("."), self.ignore_rules)
+
+        lines = [root_name]
+
+        def render(node: dict, prefix: str, rel_dir: Path) -> None:
+            """
+            Inputs: node (dict) - folder node; prefix (str) - drawing prefix;
+            rel_dir (Path) - this folder relative to root.
+            Output: None; appends the node's lines to `lines`.
+            """
+            items = list(node.items())
+            for index, (name, sub) in enumerate(items):
+                is_last = index == len(items) - 1
+                lines.append(f"{prefix}{'|___' if is_last else '---'}{name}")
+                extension = "    " if is_last else "|   "
+
+                if sub is not None:
+                    render(sub, prefix + extension, rel_dir / name)
+                elif with_outlines and Path(name).suffix.lower() in self.OUTLINE_EXTS:
+                    for line in self._outline(root / rel_dir / name):
+                        lines.append(f"{prefix}{extension}{line}")
+
+        render(children, "", Path("."))
+        return "\n".join(lines)
+
+    def _context_paths(self, root: Path) -> list[Path]:
+        """
+        Inputs: root (Path) - resolved working folder.
+        Output: list[Path] - the existing files named in bot.context_files (the
+        run's input files, relative to root), in order, without duplicates;
+        names that escape root or do not exist (any more) are left out.
+        """
+        out: list[Path] = []
+        for rel in getattr(self.bot, "context_files", None) or []:
+            try:
+                path = self._resolve(str(rel), root)
+            except ValueError:
+                continue
+            if path.is_file() and path not in out:
+                out.append(path)
+        return out
+
+    def _folder_context(self, root: Path, target_path: Path | None,
+                        include_source: bool, include_cascade: bool,
+                        error_text: str = "") -> str:
+        """
+        Inputs: root (Path) - resolved working folder; target_path (Path|None);
+        include_source (bool) - put target_path's full code in the prompt;
+        include_cascade (bool) - put every source file's declarations in the
+        prompt; error_text (str) - latest failure output; project files whose
+        name appears in it also get their full code.
+        Output: str - the context block, read from disk now so it reflects
+        earlier edits. It always starts with "### Structure of the target folder".
+        An empty (or not yet created) folder: EMPTY_FOLDER_STRUCTURE ("(nothing -
+        the folder is empty)") and EMPTY_FOLDER_NOTE (create the files, do not ask
+        for any). A folder with files but none of PROJECT_EXTS: its tree, and a
+        note that there is no such file yet. A missing target file is stated
+        explicitly. Every file in bot.context_files (the run's input files,
+        relative to root, any type) is sent in full too, right after the target file.
+        """
+        files = self.project_files(root)
+        exts = "/".join(self.PROJECT_EXTS)
+        inputs = self._context_paths(root)
+
+        missing_target = ""
+        if target_path and not target_path.exists():
+            missing_target = (
+                f"### Target file `{self._rel(target_path, root)}`\n"
+                "No file for now: it does not exist yet. There is no code to patch; "
+                "create it with '### This is a newfile code'."
+            )
+
+        if not files and not inputs:
+            tree = self._tree(root, Path("."), self.ignore_rules) if root.is_dir() else {}
+            if not tree:                       # nothing at all: same heading, "nothing"
+                parts = [EMPTY_FOLDER_STRUCTURE + EMPTY_FOLDER_NOTE.rstrip("\n")]
+            else:                              # other files only: show them as usual
+                parts = ["### Structure of the target folder (paths relative to it)\n"
+                         + self._folder_cascade(root, include_cascade)
+                         + (f"\nNo {exts} file yet: create the ones the task needs with "
+                            "'### This is a newfile code'." if exts else "")]
+            if missing_target:
+                parts.append(missing_target)
+            return "\n\n".join(parts)
+
+        parts = ["### Structure of the target folder (paths relative to it; under each "
+                 "source file: its declarations as [kind, name])\n"
+                 + self._folder_cascade(root, include_cascade)]
+        if missing_target:
+            parts.append(missing_target)
+
+        full: list[Path] = []
+        if target_path and target_path.exists() and include_source:
+            full.append(target_path)
+        full += [p for p in inputs if p not in full]
+        for f in files:
+            if f not in full and error_text and f.name in error_text:
+                full.append(f)
+        for f in full:
+            parts.append(f"### Current code of `{self._rel(f, root)}`:\n"
+                         + f.read_text(encoding="utf-8", errors="replace"))
+
+        if len(full) < len(files):
+            parts.append("Other files' code is not included. If you need to see a "
+                         "file first, ask with '### extra file needed'.")
+        return "\n\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # Check hooks (code agents)
+    # ------------------------------------------------------------------
+    def _find_entry(self, root: Path, target_path: Path | None,
+                    tests: dict[str, list[dict]]) -> Path | None:
+        """
+        Inputs: root (Path); target_path (Path|None); tests (dict) - known
+        tests (most languages ignore them).
+        Output: Path|None - the program to run. Implemented per language.
+        """
+        raise NotImplementedError
+
+    def _execute(self, entry: Path, root: Path, timeout: int):
+        """
+        Inputs: entry (Path); root (Path); timeout (int, sec).
+        Output: (ok, stdout_lines, error_text). Implemented per language.
+        """
+        raise NotImplementedError
+
+    def _execute_test(self, test_path: Path, root: Path, timeout: int) -> tuple[bool, str]:
+        """
+        Inputs: test_path (Path) - what _write_test() wrote; root (Path);
+        timeout (int, sec).
+        Output: (passed, output) - passed when the test program builds and
+        exits with code 0; output is the failure report ("" on success).
+        Implemented per language.
+        """
+        raise NotImplementedError(f"{self.__class__.__name__} cannot run test programs")
+
+    def _prepare(self, root: Path) -> None:
+        """Inputs: root (Path). Output: None. Hook run before every check (venv setup etc.)."""
+
+    def _run_project_suite(self, root: Path, timeout: int) -> tuple[bool | None, str]:
+        """
+        Inputs: root (Path); timeout (int, sec).
+        Output: (passed, output) for the project's own test suite; passed is
+        None when the project has no suite (or it cannot be run here). Base:
+        no suite. Languages override it (Python: pytest).
+        """
+        return None, ""
+
+    # ------------------------------------------------------------------
+    # Test programs
+    # ------------------------------------------------------------------
+    def _test_dir(self, root: Path) -> Path:
+        """Inputs: root (Path). Output: Path - <root>/.autotest (always ignored)."""
+        return root / self.TEST_DIR
+
+    def _test_suffix(self, source: Path) -> str:
+        """
+        Inputs: source (Path) - the file under test, as named in the header.
+        Output: str - extension for its test program: TEST_SUFFIX if set, else
+        the source's own extension.
+        """
+        return self.TEST_SUFFIX or source.suffix.lower()
+
+    def _write_test(self, item: dict, root: Path, index: int) -> Path:
+        """
+        Inputs: item (dict) - a test item {"path", "body"}; root (Path);
+        index (int) - makes the name unique.
+        Output: Path - <root>/.autotest/test_<index>_<stem><suffix> holding the
+        test program. Languages that need a project around the test override this.
+        """
+        source = Path(item["path"])
+        folder = self._test_dir(root)
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = re.sub(r"\W", "_", source.stem) or "file"
+        path = folder / f"test_{index}_{stem}{self._test_suffix(source)}"
+        path.write_text(item["body"], encoding="utf-8")
+        return path
+
+    def run_tests(self, tests: dict[str, list[dict]], root: Path,
+                  timeout: int = 120) -> list[dict]:
+        """
+        Inputs: tests (dict) - {path under test: test items}; root (Path);
+        timeout (int, sec) - per test.
+        Output: list[dict] - {"id", "path", "acceptance", "passed", "output"}
+        per test program (id None for items without one). Each program is
+        written to <root>/.autotest/, run with _execute_test() and the folder
+        is deleted afterwards (also on errors). The list is also kept in
+        self.last_test_results.
+        """
+        results = []
+        index = 0
+        for rel, items in tests.items():
+            for item in items:
+                index += 1
+                try:
+                    test_path = self._write_test(item, root, index)
+                    passed, output = self._execute_test(test_path, root, timeout)
+                except Exception as e:
+                    passed, output = False, f"could not run the test program: {e}"
+                finally:
+                    shutil.rmtree(self._test_dir(root), ignore_errors=True)
+
+                tid = item.get("id")
+                tag = f"#{tid} " if tid is not None else ""
+                kind = "acceptance test" if item.get("acceptance") else "test"
+                print(f"[Agent] {'PASS' if passed else 'FAIL'}: {tag}{kind} of {rel}")
+                if not passed and output:
+                    print(f"        {output[-500:]}")
+                results.append({"id": tid, "path": rel,
+                                "acceptance": bool(item.get("acceptance")),
+                                "passed": bool(passed), "output": output})
+        self.last_test_results = results
+        return results
+
+    def _test_failure_text(self, r: dict) -> str:
+        """
+        Inputs: r (dict) - one failed run_tests() result.
+        Output: str - "Test #3 (test program for calc.py) failed:\\n<output>".
+        """
+        tid = r.get("id")
+        if r.get("acceptance"):
+            label = f"Acceptance test #{tid} ({r['path']})"
+        elif tid is not None:
+            label = f"Test #{tid} (test program for {r['path']})"
+        else:
+            label = f"Test program for {r['path']}"
+        return f"{label} failed:\n{r['output'][-self.TEST_OUTPUT_CHARS:] or '(no output)'}"
+
+    def _check_project(self, root: Path, target_path: Path | None,
+                       tests: dict[str, list[dict]], timeout: int):
+        """
+        Inputs: root (Path); target_path (Path|None); tests (dict) - known test
+        programs; timeout (int, sec).
+        Output: (ok, error_text). The entry point (if any) must run cleanly,
+        then every test program must pass, then the project's own test suite
+        (if any, and unless bot.run_project_tests is False). With tests but no
+        entry point (a library), only the tests are run.
+        Side effect: self.last_check = {"entry_failed", "failed_ids",
+        "suite_failed"}, used to tell whether an attempt got better or worse.
+        """
+        check = {"entry_failed": False, "failed_ids": set(), "suite_failed": False}
+        self.last_check = check
+
+        entry = self._find_entry(root, target_path, tests)
+        if entry is None and not tests:
+            print(f"\n[Pipeline] {self.NO_ENTRY_MESSAGE}")
+            check["entry_failed"] = True
+            return False, self.NO_ENTRY_MESSAGE
+
+        self._prepare(root)
+        if entry is not None:
+            print(f"\n[Pipeline] Running {self._rel(entry, root)} ...")
+            ok, _, error_text = self._execute(entry, root, timeout)
+            if not ok:
+                check["entry_failed"] = True
+                return False, error_text
+        else:
+            print("\n[Pipeline] No entry point; running the test programs only.")
+
+        errors = []
+        if tests:
+            bad = [r for r in self.run_tests(tests, root, timeout) if not r["passed"]]
+            check["failed_ids"] = {r["id"] for r in bad if r.get("id") is not None}
+            if bad:
+                errors.append("\n\n".join(self._test_failure_text(r) for r in bad))
+
+        if getattr(self.bot, "run_project_tests", True):
+            passed, output = self._run_project_suite(root, timeout)
+            if passed is False:
+                check["suite_failed"] = True
+                errors.append("The project's own test suite failed:\n"
+                              + (output or "(no output)"))
+
+        if errors:
+            return False, "\n\n".join(errors)
+        return True, ""
+
+    def _docker_runner(self, root: Path):
+        """
+        Inputs: root (Path) - resolved working folder.
+        Output: (runner, problem) - a docker_env.DockerRunner for this agent's image
+        and "" when the check should run in Docker; (None, "") when it runs on this
+        machine (no "Run in Docker", or a language without an image: web runs its
+        browser in Docker itself); (None, text for the LLM) when docker/ cannot be read
+        or the image cannot be built. Builds the image only when docker/ changed
+        (docker_env.ensure_image); raises docker_env.DockerUnavailable when Docker
+        cannot be used at all.
+        """
+        kind = self.docker_kind
+        if not self.docker_on or kind not in docker_env.IMAGE_KINDS:
+            return None, ""
+        tag, problem = docker_env.ensure_image(kind, root, self._session_dir() / "docker")
+        if problem or not tag:
+            return None, problem
+        return docker_env.DockerRunner(tag, root, kind), ""
+
+    def _run_check(self, root: Path, target_path: Path | None,
+                   ledger: TestLedger, timeout: int) -> tuple[bool, str, dict]:
+        """
+        Inputs: root (Path); target_path (Path|None); ledger (TestLedger);
+        timeout (int, sec).
+        Output: (ok, error_text, info) - _check_project()'s result plus
+        self.last_check (a subclass that fails before reaching the shared
+        check, e.g. a Go build error, counts as an entry failure). Tests that
+        passed are frozen in the ledger. With "Run in Docker" the check runs with
+        the agent's DockerRunner installed (safe_run.using_runner); a docker/ problem
+        or a failed image build is an entry failure with that text, and a failure
+        caused by a missing package gets a note naming the docker/ file to add it
+        to (docker_env.missing_hint). Runs in a worker thread.
+        """
+        self.last_check = None
+        self.last_test_results = []
+        runner, problem = self._docker_runner(root)
+        if problem:
+            print(f"\n[Docker] {problem.splitlines()[0]}")
+            return False, problem, {"entry_failed": True, "failed_ids": set(),
+                                    "suite_failed": False}
+        if runner is not None:
+            print(f"\n[Docker] Running the check in {runner.image}.")
+        with safe_run.using_runner(runner):
+            ok, error_text = self._check_project(root, target_path, ledger.as_dict(), timeout)
+        if runner is not None and not ok:
+            error_text += docker_env.missing_hint(self.docker_kind, error_text)
+        info = self.last_check or {"entry_failed": not ok, "failed_ids": set(),
+                                   "suite_failed": False}
+        ledger.mark_results(self.last_test_results)
+        return ok, error_text, info
+
+    @staticmethod
+    def _score(ok: bool, info: dict, ref_ids: set[int] | None) -> tuple[int, int]:
+        """
+        Inputs: ok (bool); info (dict) - _run_check()'s info; ref_ids
+        (set[int]|None) - ids of the tests the best attempt had (None: all).
+        Output: (entry_failed, failures) - lower is better: an entry/build
+        failure is worse than any number of failing tests; failures counts
+        failing tests among ref_ids (so newly added tests, which fail until
+        their code exists, never make an attempt look worse) plus 1 for a
+        failing project suite.
+        """
+        if ok:
+            return (0, 0)
+        if info.get("entry_failed"):
+            return (1, 0)
+        failed = set(info.get("failed_ids") or ())
+        if ref_ids is not None:
+            failed &= ref_ids
+        return (0, len(failed) + int(bool(info.get("suite_failed"))))
+
+    @staticmethod
+    def _score_text(score: tuple[int, int]) -> str:
+        """Inputs: score (tuple) from _score(). Output: str - e.g. "2 failing check(s)"."""
+        if score[0]:
+            return "the entry point failed"
+        return f"{score[1]} failing check(s)" if score[1] else "everything passing"
+
+    # ------------------------------------------------------------------
+    # Checkpoints
+    # ------------------------------------------------------------------
+    def _init_checkpoints(self, root: Path) -> ShadowGit | None:
+        """
+        Inputs: root (Path) - the project folder.
+        Output: ShadowGit|None - a shadow repo for root in
+        log/<time>/checkpoints/<folder>-<hash>.git holding a baseline snapshot
+        of the folder before any change; None when CHECKPOINTS is off or git
+        is unavailable (the run goes on without rollback). Never committed:
+        the Ignore list (ignore_rules), plus SKIP_DIRS and SEARCH_SKIP_DIRS
+        even when the Ignore list leaves them out (build output, venvs and
+        dependencies are never worth a rollback).
+        """
+        if not self.CHECKPOINTS:
+            return None
+        digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:8]
+        git_dir = self._session_dir() / "checkpoints" / f"{root.name or 'root'}-{digest}.git"
+        exclude = self.ignore_rules.gitignore_lines() + [
+            f"{name}/" for name in sorted(self.SKIP_DIRS | self.SEARCH_SKIP_DIRS)]
+        git = ShadowGit(root, git_dir, exclude=exclude)
+        if not git.init():
+            print(f"[Checkpoint] Checkpoints off: {git.error}")
+            return None
+        sha = git.snapshot("baseline: the folder before the agent changed anything")
+        if sha is None:
+            return None
+        print(f"[Checkpoint] Baseline {sha[:8]} saved in {git.git_dir}")
+        return git
+
+    # ------------------------------------------------------------------
+    # The shared code pipeline
+    # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Timeout reports (every agent that runs programs)
+    # ------------------------------------------------------------------
+    # A program stopped by its timeout still hands over what it printed (on
+    # subprocess.TimeoutExpired: .stdout/.output and .stderr). _timeout_report turns
+    # that into the error the LLM gets: which step timed out and its command, the
+    # usual causes (TIMEOUT_HINTS, with the language's BLOCKING_HINT), then the end of
+    # stdout and stderr. TIMEOUT_OUTPUT_CHARS per stream keeps the whole report under
+    # TEST_OUTPUT_CHARS (3000), which keeps only the END of a test's failure text.
+    TIMEOUT_PREFIX = "TIMEOUT while"
+    TIMEOUT_OUTPUT_CHARS = 800
+    TIMEOUT_STEPS = {
+        "build": "building the project",
+        "entry": "running the entry point",
+        "test": "running a test program",
+        "suite": "running the project's own test suite",
+    }
+    # Language-specific things that never return, put into the "entry" and "test"
+    # hints (a short list ending in a comma); set per agent.
+    BLOCKING_HINT = ""
+    TIMEOUT_HINTS = {
+        "build": (
+            "The build did not finish. Usual causes: dependencies are being downloaded "
+            "(slow or no network), a package source that does not answer, or a very "
+            "large project. A build never waits for input."),
+        "entry": (
+            "The program started but never ended by itself. Every check runs it with NO "
+            "input (stdin is empty) and NO display, so it must finish on its own. Usual "
+            "causes: {blocking} a main / game loop without an exit, waiting for input that "
+            "never comes (stop when the input ends), a server or listener, sleep loops, "
+            "or a deadlock. Keep the interactive part out of what the check runs: put the "
+            "logic in code the tests call, and start a GUI / server only when it is really "
+            "wanted."),
+        "test": (
+            "The test program did not finish. Usual causes: the code under test waits for "
+            "input, opens a window, loops forever or deadlocks ({blocking} ...); or the test "
+            "itself starts a GUI, server or main loop. A test must call the logic directly "
+            "and end in seconds."),
+        "suite": (
+            "The project's own test suite did not finish: one of its tests hangs (it waits "
+            "for input, opens a window, loops forever or deadlocks), or the suite is too slow."),
+    }
+
+    @staticmethod
+    def _as_text(data) -> str:
+        """
+        Inputs: data (str|bytes|None) - captured output of a stopped program.
+        Output: str - decoded as UTF-8 (bad bytes replaced); "" for None.
+        """
+        if data is None:
+            return ""
+        if isinstance(data, bytes):
+            return data.decode("utf-8", errors="replace")
+        return str(data)
+
+    @classmethod
+    def _timeout_output(cls, exc) -> tuple[str, str]:
+        """
+        Inputs: exc (subprocess.TimeoutExpired) - a stopped program.
+        Output: (stdout, stderr) - what it printed before it was stopped, as text.
+        """
+        out = getattr(exc, "stdout", None)
+        if out is None:
+            out = getattr(exc, "output", None)
+        return cls._as_text(out), cls._as_text(getattr(exc, "stderr", None))
+
+    def _timeout_hint(self, what: str) -> str:
+        """
+        Inputs: what (str) - "build", "entry", "test" or "suite".
+        Output: str - TIMEOUT_HINTS[what] (the "entry" one for an unknown step) with
+        this language's BLOCKING_HINT filled in.
+        """
+        hint = self.TIMEOUT_HINTS.get(what) or self.TIMEOUT_HINTS["entry"]
+        blocking = self.BLOCKING_HINT.strip()
+        # the "(... e.g. ...)" form first: the plain form below would also match it
+        hint = hint.replace(" ({blocking} ...)",
+                            f" (e.g. {blocking.rstrip(',')})" if blocking else "")
+        return hint.replace("{blocking} ", (blocking + " ") if blocking else "")
+
+    def _timeout_report(self, cmd, cwd, root, what: str, timeout,
+                        out: str = "", err: str = "") -> str:
+        """
+        Inputs: cmd (list|str) - the command that was stopped; cwd (Path|str|None);
+        root (Path|None) - the project folder (paths in the command are shown
+        relative to it, else to cwd); what (str) - "build", "entry", "test" or
+        "suite"; timeout (int|float, sec); out, err (str) - what it printed before
+        it was stopped.
+        Output: str - starting with TIMEOUT_PREFIX: which step timed out and its
+        command, the usual causes (_timeout_hint), then the end of its stdout and
+        stderr (TIMEOUT_OUTPUT_CHARS each, "(nothing)" when empty, so it is clear
+        whether it hung before printing anything).
+        """
+        words = shlex.split(cmd) if isinstance(cmd, str) else [str(a) for a in cmd]
+        base = Path(root or cwd or ".").resolve()
+
+        def shown(arg: str) -> str:
+            """Inputs: arg (str) - one command word. Output: str - project paths made relative."""
+            if not os.path.isabs(arg):
+                return arg
+            try:
+                return Path(arg).resolve().relative_to(base).as_posix()
+            except (ValueError, OSError):
+                return arg
+
+        def tail(text: str) -> str:
+            """Inputs: text (str). Output: str - its end, or "(nothing)"."""
+            text = (text or "").rstrip()
+            if not text:
+                return "(nothing)"
+            if len(text) > self.TIMEOUT_OUTPUT_CHARS:
+                return "...(earlier output cut)...\n" + text[-self.TIMEOUT_OUTPUT_CHARS:]
+            return text
+
+        step = self.TIMEOUT_STEPS.get(what, "running a program")
+        command = " ".join(shown(w) for w in words)
+        print(f"[{self.pipeline_name}] Timeout after {timeout}s while {step}: {command}")
+        return (f"{self.TIMEOUT_PREFIX} {step}: `{command}` was stopped after {timeout}s "
+                "because it had not finished.\n"
+                f"{self._timeout_hint(what)}\n"
+                f"--- its last stdout ---\n{tail(out)}\n"
+                f"--- its last stderr ---\n{tail(err)}")
+
+    def _timeout_error(self, exc, cmd, cwd, root, what: str, timeout) -> str:
+        """
+        Inputs: exc (subprocess.TimeoutExpired); cmd, cwd, root, what, timeout - as
+        _timeout_report.
+        Output: str - _timeout_report with the output exc carries.
+        """
+        out, err = self._timeout_output(exc)
+        return self._timeout_report(cmd, cwd, root, what, timeout, out, err)
+
+    def _is_timeout(self, text: str) -> bool:
+        """Inputs: text (str) - an error text. Output: bool - it is a _timeout_report."""
+        return (text or "").startswith(self.TIMEOUT_PREFIX)
+
+    def _environment_failure(self, error_text: str) -> bool:
+        """
+        Inputs: error_text (str) - output of a failed check.
+        Output: bool - it matches one of ENV_FAILURE_PATTERNS (the toolchain could not
+        start, so the failure says nothing about the code).
+        """
+        return any(p.search(error_text or "") for p in self.ENV_FAILURE_PATTERNS)
+
+    def _continue_text(self) -> str:
+        """
+        Inputs: none.
+        Output: str - the prompt body for a round where the checks pass but
+        the task checklist is missing or not all done.
+        """
+        if not self.checklist or not self.checklist.received:
+            return ("The checks pass, but you have not sent the task checklist yet. "
+                    "Send it now: split the task into items and mark each one, and "
+                    "send the code and tests for anything still missing.")
+        items = "\n".join(f"- {k}: {self.checklist.items[k]}"
+                          for k in self.checklist.not_done())
+        return ("The checks pass, but these checklist items are not done yet:\n"
+                f"{items}\n"
+                "Continue with the next one: send its code and its test windows, "
+                "then the updated checklist. If an item is in fact done, mark it "
+                "done; if it turned out to be unnecessary, drop it from the checklist.")
+
+    def _pending_text(self) -> str:
+        """
+        Inputs: none.
+        Output: str - note listing parts still not applied after the
+        resend requests ("" when there are none).
+        """
+        if not self.pending_apply_notes:
+            return ""
+        return ("These parts of your last reply were still NOT applied (the files "
+                "do not contain them):\n"
+                + "\n".join(self._problem_line(rel, msg)
+                            for rel, msg in self.pending_apply_notes))
+
+    async def _run_check_loop(
+        self,
+        task: str,
+        root: Path,
+        target_path: Path | None,
+        max_extra_rounds: int = 3,
+        extra_prompt: str | None = None,
+        include_source: bool = True,
+        include_cascade: bool = True,
+        timeout: int = 120,
+        del_chat_after_finish: bool = False,
+        resume_url: str | None = None,
+        acceptance_tests: list[str | Path] | None = None,
+    ) -> bool:
+        """
+        Inputs: task (str); root (Path) - resolved working folder (exists);
+        target_path (Path|None) - file whose source goes in every prompt;
+        max_extra_rounds (int) - cap on consecutive extra-file requests;
+        extra_prompt (str|None); include_source, include_cascade (bool);
+        timeout (int, sec) - per run; del_chat_after_finish (bool);
+        resume_url (str|None); acceptance_tests (list|None) - user test
+        program files (default: bot.acceptance_tests, if set).
+        Output: bool - True when the check passes and every task-checklist
+        item is done (just the check for prompts without a checklist). False
+        if the pipeline stopped early or bot.max_retries follow-up rounds
+        were used up; the folder is then restored to the best attempt.
+        A "### task finished" reply is never taken on trust: the project is
+        checked first. A check that fails because the toolchain itself could not
+        start (ENV_FAILURE_PATTERNS, e.g. dotnet's NuGet-Migrations mutex) ends
+        the run at once with ENV_FAILURE_NOTE: nothing is sent to the LLM (it
+        could only ask for an external action) and the folder is not rolled back. Follow-up prompts repeat the task text unless
+        bot.resend_task is False (default True).
+        Side effect: while it runs, bot.record_run_progress() keeps
+        log/<time>/meta.json at "status": "running" with "phase", "attempt",
+        "last_check", "last_error", "checklist", "checkpoints",
+        "best_attempt", "tests" and "tests_removed", updated at the start,
+        before and after every check and before every LLM round. At the end
+        bot.record_run_result() sets "status" ("success"/"fail") and, on
+        failure, "error" (the reason, with the last check error when there is
+        one), keeping those fields. Exceptions (including a Stop / cancel)
+        are recorded as "fail", then re-raised.
+        """
+        bot = self.bot
+        name = self.pipeline_name
+        rounds = bot.max_retries
+        ledger = TestLedger()
+        self.checklist = TaskChecklist(self._session_dir())
+        self.checklist_note = ""
+        self.pending_apply_notes = []
+        self._round = 0
+        self.git = None
+        need_checklist = self.requires_checklist
+        resend_task = getattr(bot, "resend_task", True)   # False: task text only in the first prompt
+        best: dict | None = None      # {"attempt", "sha", "score", "ids", "ok", "error"}
+
+        def make_prompt(error_text: str = "", notes=(), status_text: str = "",
+                        first: bool = False) -> str:
+            """
+            Inputs: error_text (str) - latest failure output; notes (Iterable[str])
+            - extra notes (rollback, parts not applied, checklist reminder);
+            status_text (str) - body for a round whose checks pass; first (bool)
+            - the opening prompt (shows the acceptance tests and ends with
+            TASK_START_NOTE, so the task is not answered with "OK").
+            Output: str - full prompt (folder context read from disk now). With
+            error_text the prompt OPENS with it ("I ran the project and it
+            failed." + "### Error:"), before the extra prompt, the folder
+            structure and code, the tests, the checklist and the notes; the task
+            reference comes last. The first prompt always holds the task text;
+            follow-up prompts repeat it under "### Task (for reference)" unless
+            bot.resend_task is False, in which case one line points back to the
+            first message.
+            """
+            if first or resend_task:
+                task_ref = f"### Task (for reference)\n{task.strip()}\n\n"
+            else:
+                task_ref = ("### Task\nThe same task as in my first task message "
+                            "(not repeated here).\n\n")
+            parts = []
+            if error_text:          # the error first, so it is the first thing read
+                parts.append(f"I ran the project and it failed.\n### Error:\n"
+                             f"{error_text.rstrip()}")
+            if extra_prompt:
+                parts.append(extra_prompt.strip())
+            context = self._folder_context(root, target_path, include_source,
+                                           include_cascade, error_text)
+            if context:
+                parts.append(context)
+            acceptance = ledger.acceptance_text()
+            if first and acceptance:
+                parts.append(acceptance)
+            if not first and ledger.tests:
+                parts.append("### Test programs (all kept and re-run on every check)\n"
+                             + ledger.describe())
+            if not first and self.checklist.received:
+                parts.append("### Your task checklist so far\n" + self.checklist.as_json())
+            parts += [n.strip() for n in notes if n and n.strip()]
+            if error_text:
+                parts.append(f"{task_ref.rstrip()}\n\nFix the error shown at the top "
+                             "of this message.\n")
+            elif status_text:
+                parts.append(f"{task_ref}{status_text}\n")
+            else:
+                parts.append(f"### Task\n{task.strip()}\n")
+            if first:
+                parts.append(TASK_START_NOTE.strip())
+            return "\n\n".join(parts)
+
+        def apply(solution: str) -> list[Path]:
+            """Inputs: solution (str). Output: list[Path] - files the reply wrote."""
+            return self._apply_solution(solution, root, ledger)
+
+        def restore_best() -> str:
+            """
+            Inputs: none.
+            Output: str - note for the failure reason when the folder was put
+            back to the best attempt ("" when nothing changed). The final
+            state is kept as refs/attempts/final.
+            """
+            if not (self.RESTORE_BEST_ON_FAIL and self.git and best and best["sha"]):
+                return ""
+            final = self.git.snapshot("final state at the end of the run")
+            if not final or not self.git.differs(final, best["sha"]):
+                return ""
+            self.git.keep("final", final)
+            if not self.git.restore(best["sha"]):
+                return ""
+            print(f"[Checkpoint] Restored the folder to attempt {best['attempt']}, "
+                  f"the best one.")
+            return (f"\n\nThe folder was restored to attempt {best['attempt']}, the best "
+                    f"one ({self._score_text(best['score'])}). The final state is kept "
+                    f"in {self.git.git_dir} as refs/attempts/final.")
+
+        def removed_tests() -> list[dict]:
+            """Inputs: none. Output: list[dict] - {"id", "path", "reason"} per test the LLM removed."""
+            return [{"id": t["id"], "path": t["path"], "reason": t["reason"]}
+                    for t in ledger.removed]
+
+        def progress(phase: str, **fields) -> None:
+            """
+            Inputs: phase (str) - what the run is doing now; fields - extra
+            progress fields (attempt, last_check, last_error, ...).
+            Output: None. Writes the run's current state (folder, checklist,
+            checkpoints, best attempt, test count, removed tests) to meta.json
+            with "status": "running" (bot.record_run_progress), so it is there
+            even when the run is killed before finish(). Never raises.
+            """
+            record = getattr(bot, "record_run_progress", None)
+            if record is None:
+                return
+            try:
+                record(name, phase, folder=str(root),
+                       checklist=dict(self.checklist.items),
+                       checkpoints=str(self.git.git_dir) if self.git else None,
+                       best_attempt=best["attempt"] if best else None,
+                       tests=len(ledger.ids()),
+                       tests_removed=removed_tests(), **fields)
+            except Exception as e:
+                print(f"[Log] Could not record progress: {e}")
+
+        def finish(ok: bool, error: str | None = None, restore: bool = True) -> bool:
+            """
+            Inputs: ok (bool); error (str|None) - failure reason; restore (bool) -
+            on failure, put the folder back to the best attempt (False for an
+            environment problem: the last attempt was never checked).
+            Output: bool - ok, after (on failure) restoring the best attempt
+            and recording the result in meta.json (over the progress fields).
+            """
+            if not ok and restore:
+                error = (error or "") + restore_best()
+            bot.record_run_result(
+                name, ok, error, folder=str(root),
+                checklist=dict(self.checklist.items),
+                checkpoints=str(self.git.git_dir) if self.git else None,
+                best_attempt=best["attempt"] if best else None,
+                tests=len(ledger.ids()),
+                tests_removed=removed_tests(),
+            )
+            return ok
+
+        def with_last_error(reason: str, error_text: str) -> str:
+            """
+            Inputs: reason (str); error_text (str) - latest check output.
+            Output: str - reason followed by the last check error, if any.
+            """
+            if error_text:
+                return f"{reason}\n\nLast check error:\n{error_text}"
+            return reason
+
+        try:
+            ledger.add_acceptance(acceptance_tests if acceptance_tests is not None
+                                  else getattr(bot, "acceptance_tests", None))
+            progress("starting the chat")
+            await self._start_session(root.name, resume_url)
+            self.git = self._init_checkpoints(root)
+
+            # ---- step 1: task -> files -----------------------------------
+            progress("sending the task to the LLM")
+            print("\n[Pipeline] Sending the task to the LLM...")
+            status, written = await self._ask_apply(
+                make_prompt(first=True), "Querying LLM...", root, max_extra_rounds, apply)
+            last_status = status
+            if status == "stop":
+                return finish(False, self.stop_reason or "The pipeline stopped "
+                                                         "before the first reply was applied.")
+            if status == "finished":
+                print("[Pipeline] Finish signal on the first reply; checking the "
+                      "project before accepting it.")
+            elif not written and not self.tests_updated and not self.pending_apply_notes:
+                print("[Pipeline] The reply created or changed no files; stopping.")
+                return finish(False, "The first reply created or changed no files.")
+            else:
+                print(f"[Pipeline] Task applied to: {[self._rel(p, root) for p in written]} "
+                      f"(+{self.tests_updated} test program(s))")
+
+            # ---- steps 2-3: check / snapshot / continue or repair ----------
+            ok, error_text = False, ""
+            for attempt in range(1, rounds + 2):
+                print(f"\n[Pipeline] Check {attempt}")
+                progress(f"check {attempt}: running", attempt=attempt)
+                ok, error_text, info = await asyncio.to_thread(
+                    self._run_check, root, target_path, ledger, timeout)
+                if not ok and self._environment_failure(error_text):
+                    print(f"\n[Pipeline] Check {attempt}: the toolchain crashed before any "
+                          "project code ran (environment problem); stopping without "
+                          "asking the LLM.")
+                    print("--- Check output (end) ---\n" + (error_text or "")[-2000:]
+                          + "\n--------------------------")
+                    progress(f"check {attempt}: environment problem", attempt=attempt,
+                             last_error=error_text or None)
+                    finished_note = (
+                        " The LLM had already sent '### task finished' with every "
+                        "checklist item done." if last_status == "finished"
+                        and self.checklist.all_done() else "")
+                    return finish(False, self.ENV_FAILURE_NOTE.format(
+                        name=self.pipeline_name, finished=finished_note,
+                        error=error_text[-3000:]), restore=False)
+                attempt_ok, attempt_error = ok, error_text   # this attempt, before any rollback
+                sha = (self.git.snapshot(f"attempt {attempt}: {'pass' if ok else 'fail'}")
+                       if self.git else None)
+                score = self._score(ok, info, best["ids"] if best else None)
+
+                rollback_note = ""
+                worse = best is not None and score > best["score"]
+                if worse and sha and best["sha"] and self.git.restore(best["sha"]):
+                    self.git.keep(f"attempt-{attempt}", sha)
+                    print(f"[Checkpoint] Attempt {attempt} is worse "
+                          f"({self._score_text(score)} vs {self._score_text(best['score'])}); "
+                          f"rolled back to attempt {best['attempt']}.")
+                    rollback_note = self.ROLLBACK_NOTE.format(
+                        now=self._score_text(score), attempt=attempt,
+                        best=self._score_text(best["score"]),
+                        best_attempt=best["attempt"],
+                        reverted=(error_text or "(no error text)")[-1200:])
+                    ok, error_text = best["ok"], best["error"]
+                elif not worse:
+                    best = {"attempt": attempt, "sha": sha, "score": score,
+                            "ids": ledger.ids(), "ok": ok, "error": error_text}
+
+                progress(f"check {attempt}: {'pass' if attempt_ok else 'fail'}"
+                         + (f", rolled back to attempt {best['attempt']}" if rollback_note else ""),
+                         attempt=attempt,
+                         last_check={"attempt": attempt, "ok": attempt_ok,
+                                     "result": self._score_text(score),
+                                     "rolled_back": bool(rollback_note)},
+                         last_error=attempt_error or None)
+
+                if ok:
+                    if (not need_checklist or self.checklist.all_done()) and not rollback_note:
+                        print("\n[Pipeline] Success! The project ran cleanly"
+                              + (" and every checklist item is done." if need_checklist
+                                 else "."))
+                        return finish(True)
+                    print(f"\n[Pipeline] Checks pass; checklist "
+                          f"{self.checklist.counts() if self.checklist.received else 'not sent yet'}.")
+                else:
+                    print(f"\n[Pipeline] Failure detected on check {attempt}!")
+                    print(f"\n--- Error ---\n{error_text}")
+                if attempt > rounds:
+                    break
+
+                notes = [rollback_note, self._pending_text(), self.checklist_note]
+                if ok:
+                    print("\n[Pipeline] Asking the LLM to continue with the checklist...")
+                    prompt = make_prompt(notes=notes, status_text=self._continue_text())
+                    label = f"Round {attempt}/{rounds}: continuing the checklist..."
+                else:
+                    print("\n[Pipeline] Sending the project state and error to the LLM...")
+                    prompt = make_prompt(error_text, notes)
+                    label = f"Attempt {attempt}/{rounds}: querying LLM..."
+
+                progress(f"round {attempt}/{rounds}: waiting for the LLM", attempt=attempt)
+                status, written = await self._ask_apply(prompt, label, root,
+                                                        max_extra_rounds, apply)
+                last_status = status
+                if status == "stop":
+                    return finish(False, with_last_error(
+                        self.stop_reason or "The pipeline stopped.", error_text))
+                if status == "finished":
+                    print("[Pipeline] Finish signal received; checking again.")
+                    continue
+                if not written and not self.tests_updated:
+                    if ok or rollback_note or self.pending_apply_notes:
+                        print("[Pipeline] The reply changed no files; checking again.")
+                        continue
+                    print("[Pipeline] Response could not be applied; stopping.")
+                    return finish(False, with_last_error(
+                        "The repair reply created or changed no files.", error_text))
+                print(f"[Pipeline] Applied changes to: "
+                      f"{[self._rel(p, root) for p in written]} "
+                      f"(+{self.tests_updated} test program(s)).")
+
+            if ok:
+                left = self.checklist.not_done() if self.checklist.received else []
+                print(f"\n[Pipeline] Reached the round limit ({rounds}); the checks pass "
+                      "but the checklist is not done.")
+                return finish(False, (
+                    f"Reached the round limit ({rounds}): the checks pass but the task "
+                    "checklist is not done"
+                    + (": " + "; ".join(left) if left else " (no checklist was sent).")))
+            print(f"\n[Pipeline] Reached maximum retries ({rounds}). "
+                  "Project remains unresolved.")
+            return finish(False, with_last_error(
+                f"Reached maximum retries ({rounds}); the project still fails.",
+                error_text))
+        except BaseException as e:
+            bot.record_run_result(name, False, bot.describe_error(e), folder=str(root))
+            raise
+        finally:
+            if del_chat_after_finish:
+                await bot.delete_current_chat()
+
+    # ------------------------------------------------------------------
+    # The shared document pipeline (LaTeX)
+    # ------------------------------------------------------------------
+    async def _run_rounds(
+        self,
+        title: str,
+        search_root: Path,
+        make_prompt,
+        apply,
+        max_rounds: int = 3,
+        max_extra_rounds: int = 3,
+        del_chat_after_finish: bool = False,
+        resume_url: str | None = None,
+    ) -> bool:
+        """
+        Inputs: title (str) - chat-title suffix; search_root (Path) - where extra
+        files the LLM asks for are searched; make_prompt (callable(int) -> str) -
+        builds round i's prompt (1-based), read from disk at that moment so it
+        holds every earlier round's edits; apply (callable(str) -> list) - applies
+        one reply and returns the files it wrote; max_rounds (int) - number of
+        modification rounds; max_extra_rounds (int) - cap on consecutive
+        extra-file requests per round; del_chat_after_finish (bool);
+        resume_url (str|None) - existing chat to continue.
+        Output: bool - True when every round was applied or the LLM sent
+        "### task finished:"; False if a round stopped (external action skipped,
+        extra-file or reply-format limit reached) or a reply changed no file.
+        Nothing is run or compiled between rounds. A task checklist in a
+        reply is saved too (these prompts do not ask for one).
+        Side effect: while it runs, bot.record_run_progress() keeps
+        log/<time>/meta.json at "status": "running" with "phase" and "round";
+        at the end bot.record_run_result() writes "status" and, on failure,
+        "error". Exceptions (including a Stop / cancel) are recorded as
+        "fail", then re-raised.
+        """
+        bot = self.bot
+        name = self.pipeline_name
+        search_root = Path(search_root)
+        self.checklist = TaskChecklist(self._session_dir())
+        self.checklist_note = ""
+        self._round = 0
+
+        def finish(ok: bool, error: str | None = None) -> bool:
+            """
+            Inputs: ok (bool); error (str|None) - failure reason.
+            Output: bool - ok, after recording it in meta.json.
+            """
+            bot.record_run_result(name, ok, error, folder=str(search_root))
+            return ok
+
+        def progress(phase: str, **fields) -> None:
+            """
+            Inputs: phase (str) - what the run is doing now; fields - extra
+            progress fields (round, ...).
+            Output: None. Writes "status": "running" plus these fields to
+            meta.json (bot.record_run_progress), so a run killed before
+            finish() still shows how far it got. Never raises.
+            """
+            record = getattr(bot, "record_run_progress", None)
+            if record is None:
+                return
+            try:
+                record(name, phase, folder=str(search_root),
+                       checklist=dict(self.checklist.items), **fields)
+            except Exception as e:
+                print(f"[Log] Could not record progress: {e}")
+
+        try:
+            progress("starting the chat")
+            await self._start_session(title, resume_url)
+
+            for i in range(1, max_rounds + 1):
+                progress(f"round {i}/{max_rounds}: waiting for the LLM", round=i)
+                print(f"\n[Pipeline] Round {i}/{max_rounds}: sending the prompt to the LLM...")
+                status, written = await self._ask_apply(
+                    make_prompt(i), f"Round {i}/{max_rounds}: querying LLM...",
+                    search_root, max_extra_rounds, apply)
+                if status == "finished":
+                    return finish(True)
+                if status != "ok":
+                    return finish(False, self.stop_reason or f"Round {i} stopped.")
+                if not written:
+                    print(f"[Pipeline] Round {i} created or changed no files; stopping.")
+                    return finish(False, f"Round {i}: the reply created or changed no files.")
+                print(f"[Pipeline] Round {i} applied to: {[str(p) for p in written]}")
+
+            print(f"\n[Pipeline] All {max_rounds} round(s) applied.")
+            return finish(True)
+        except BaseException as e:
+            bot.record_run_result(name, False, bot.describe_error(e), folder=str(search_root))
+            raise
+        finally:
+            if del_chat_after_finish:
+                await bot.delete_current_chat()

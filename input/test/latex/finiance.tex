@@ -1,0 +1,376 @@
+\documentclass{article}
+\usepackage{amsmath, amssymb, amsthm}
+
+\newtheoremstyle{break}%
+  {10pt}% Space above
+  {10pt}% Space below
+  {\normalfont}% Body font
+  {}% Indent amount
+  {\bfseries}% Theorem head font
+  {}% Punctuation after Theorem head
+  {\newline}% Space after Theorem head (forces a new line)
+  {}% Theorem head spec
+  
+\usepackage{titlesec}
+
+\let\oldsection\section
+\renewcommand{\section}[1]{%
+  \clearpage
+  \oldsection{#1}%
+}
+\theoremstyle{break}
+
+% Define a "definition" environment
+\newtheorem{definition}{Definition}[section]
+% Define a "definition"-style environment for properties
+\newtheorem{Theorem}{Theorem}[section]
+\newtheorem{property}{Property}[section]
+\newtheorem{example}{Example}[section]
+\newtheorem{remark}{Remark}[section]
+\title{financial}
+\author{aaa bbb}
+\date{October 2025}
+
+\begin{document}
+
+\maketitle
+
+\section{pre}
+
+\subsection{GBM}
+\begin{definition}[Geometric Brownian Motion (GBM)]
+A stochastic process $\{S_t\}_{t \geq 0}$ follows geometric Brownian motion if it satisfies the stochastic differential equation
+$$dS_t = \mu S_t \, dt + \sigma S_t \, dW_t$$
+where:
+\begin{itemize}
+\item $\mu \in \mathbb{R}$ is the drift (expected rate of return)
+\item $\sigma > 0$ is the volatility (diffusion coefficient)
+\item $W_t$ is a standard Brownian motion
+\end{itemize}
+\end{definition}
+
+\begin{remark}
+Both the drift and diffusion terms are proportional to $S_t$ itself — this is what distinguishes GBM from plain (arithmetic) Brownian motion. It means percentage changes in $S_t$, rather than absolute changes, have constant mean and variance. This also guarantees $S_t$ stays strictly positive for all $t$, making it suitable for modeling prices.
+\end{remark}
+
+\begin{Theorem}[Closed-Form Solution]
+The SDE above has the explicit solution
+$$S_t = S_0 \exp\left[\left(\mu - \frac{\sigma^2}{2}\right)t + \sigma W_t\right]$$
+obtained by applying It\^o's Lemma to $f(S) = \ln S$.
+\end{Theorem}
+
+\begin{remark}
+Since $W_t \sim \mathcal{N}(0,t)$, the exponent is Gaussian, so $S_t$ is \textbf{lognormally distributed}:
+$$\ln S_t \sim \mathcal{N}\left(\ln S_0 + \left(\mu - \frac{\sigma^2}{2}\right)t,\ \sigma^2 t\right)$$
+\end{remark}
+
+\begin{example}
+Let $S_0 = 100$, $\mu = 0.10$, $\sigma = 0.40$, $t=1$. Then
+$$E[\ln S_1] = \ln 100 + \left(0.10 - \frac{0.40^2}{2}\right)(1) = \ln 100 + 0.02$$
+so the median price is $\text{Median}[S_1] = 100\,e^{0.02} \approx 102.02$, while the mean price is $E[S_1] = 100\,e^{0.10} \approx 110.52$ — illustrating the mean/median gap caused by the $\sigma^2/2$ term.
+\end{example}
+
+\begin{remark}[Discretization for Simulation]
+For simulating GBM paths on a grid with step $\Delta t$, the exact (non-approximate) update is
+$$S_{t+\Delta t} = S_t \exp\left[\left(\mu - \frac{\sigma^2}{2}\right)\Delta t + \sigma\sqrt{\Delta t}\, Z\right], \qquad Z \sim \mathcal{N}(0,1)$$
+This is preferred over Euler-Maruyama discretization of $S_t$ directly, since it introduces no discretization error.
+\end{remark}
+
+
+\subsection{Martinagle}
+
+\begin{definition}[Girsanov Transformation]
+Let $(\Omega, \mathcal{F}, \{\mathcal{F}_t\}_{t \ge 0}, P)$ be a filtered probability space
+supporting a $P$-Brownian motion $W^P_t$. Let $\theta = \{\theta_t\}_{0 \le t \le T}$ be an
+$\{\mathcal{F}_t\}$-adapted process (the \emph{market price of risk}) satisfying the
+Novikov condition
+\[
+    E^P\left[ \exp\left( \tfrac{1}{2}\int_0^T \theta_t^2 \, dt \right) \right] < \infty.
+\]
+Define the process $Z_t$ by
+\[
+    Z_t = \exp\left( -\int_0^t \theta_u \, dW^P_u - \frac{1}{2}\int_0^t \theta_u^2 \, du \right),
+    \qquad 0 \le t \le T.
+\]
+\end{definition}
+
+\begin{Theorem}[Girsanov's Theorem]
+Under the assumptions above, $Z_t$ is a $P$-martingale, and the measure $Q$ defined on
+$\mathcal{F}_T$ by
+\[
+    \frac{dQ}{dP}\bigg|_{\mathcal{F}_T} = Z_T
+\]
+is a probability measure equivalent to $P$. Moreover, the process
+\[
+    W^Q_t := W^P_t + \int_0^t \theta_u \, du, \qquad 0 \le t \le T,
+\]
+is a standard Brownian motion under $Q$.
+\end{Theorem}
+
+\begin{remark}
+Girsanov's Theorem allows you to switch from the real-world measure 
+P to the risk-neutral measure 
+Q in continuous time
+\end{remark}
+
+\begin{remark}[Application to Asset Dynamics]
+If, under $P$,
+\[
+    dS_t = \mu_t S_t \, dt + \sigma_t S_t \, dW^P_t,
+\]
+and $\theta_t = \dfrac{\mu_t - r_t}{\sigma_t}$, then under the associated measure $Q$,
+\[
+    dS_t = r_t S_t \, dt + \sigma_t S_t \, dW^Q_t.
+\]
+\end{remark}
+
+
+\subsection{Market Completeness}
+\begin{definition}[Market Completeness]
+A market is complete if every contingent claim (derivative payoff) can be replicated by a self-financing trading strategy in the existing assets. Under GBM with a single Brownian motion driving a single risky asset, the Black-Scholes market is complete: any payoff $g(S_T)$ can be replicated using $S_t$ and a risk-free bond.
+\end{definition}
+
+\begin{Theorem}[Uniqueness of the No-Arbitrage Price]
+Let $V(t,S)$ solve the Black-Scholes PDE
+$$\frac{\partial V}{\partial t} + rS\frac{\partial V}{\partial S} + \frac{1}{2}\sigma^2 S^2\frac{\partial^2 V}{\partial S^2} - rV = 0$$
+with terminal condition $V(T,S) = \text{Payoff}(S)$. Then $V$ is the unique price consistent with no-arbitrage, regardless of which replicating portfolio or hedging strategy is used to derive or test it.
+\end{Theorem}
+
+\textbf{Proof sketch:}
+\begin{enumerate}
+\item The delta-hedge portfolio $\Pi = V - \Delta S$, with $\Delta = \partial V/\partial S$, eliminates the $dW_t$ term in $d\Pi$ by construction (matching coefficients in It\^o's Lemma).
+\item Since $d\Pi$ has no random term, no-arbitrage forces $d\Pi = r\Pi\,dt$, yielding the PDE above.
+\item The terminal value problem for this PDE has a unique solution (standard parabolic PDE theory), so there is exactly one function $V(t,S)$ satisfying it.
+\item Because the market is complete, any other trading strategy in $S_t$ and the risk-free bond that replicates $\text{Payoff}(S_T)$ must also satisfy the same PDE with the same terminal condition, hence must equal $V$ by uniqueness.
+\item If any portfolio priced the claim at $V' \neq V$, buying the cheaper of $\{V, V'\}$ and selling the more expensive would produce a riskless profit, since both replicate the identical payoff state-by-state. This contradicts no-arbitrage, so $V' = V$. $\blacksquare$
+\end{enumerate}
+
+\begin{corollary}[One Hedge Implies All Hedges Agree]
+If the price $V$ derived from a single delta-hedged portfolio satisfies no-arbitrage, then $V$ automatically satisfies no-arbitrage against every other portfolio constructed from $S_t$ and the risk-free bond.
+\end{corollary}
+
+\begin{remark}
+This "automatic" universality is a direct consequence of completeness: with only one source of randomness ($dW_t$) driving one risky asset, any alternative hedging strategy is itself expressible as a combination of stock and bond, and is therefore governed by the identical PDE and identical no-arbitrage constraint. There is no alternative asset or strategy outside the span of $(S_t, B_t)$ that could expose a different, inconsistent price.
+\end{remark}
+
+\begin{remark}[Where This Breaks Down]
+The uniqueness argument relies entirely on the model's idealized assumptions: continuous trading, no transaction costs, constant $\sigma$, no jumps, and exactly one source of randomness. If volatility is itself stochastic, or the price process jumps, the market is no longer complete --- multiple hedging strategies can then leave different residual risks, and no single price is forced by no-arbitrage alone. This is precisely why real markets exhibit a volatility smile/skew: the completeness assumption underlying this Theorem fails empirically, even though the Theorem is airtight within the idealized Black-Scholes model.
+\end{remark}
+
+
+
+\section{Option}
+
+\subsection{get the no-arbitrage price}
+
+\begin{definition}[European Call Option]
+A European call option gives the holder the right, but not the obligation, to buy the underlying asset at strike price $K$ at maturity $T$. Its payoff is
+$$\text{Payoff}_{\text{call}} = \max(S_T - K, 0)$$
+\end{definition}
+
+\begin{example}
+If $S_T = \$120$ and $K = \$100$, the call payoff is $\max(120-100, 0) = \$20$. If instead $S_T = \$90$, the payoff is $\max(90-100,0) = \$0$ — the holder simply lets the option expire worthless.
+\end{example}
+
+\begin{definition}[European Put Option]
+A European put option gives the holder the right, but not the obligation, to sell the underlying asset at strike price $K$ at maturity $T$. Its payoff is
+$$\text{Payoff}_{\text{put}} = \max(K - S_T, 0)$$
+\end{definition}
+
+\begin{example}
+If $S_T = \$80$ and $K = \$100$, the put payoff is $\max(100-80,0) = \$20$. If $S_T = \$110$, the payoff is $\$0$.
+\end{example}
+
+\begin{definition}[Moneyness]
+An option is:
+\begin{itemize}
+\item \textbf{In-the-money (ITM)}: exercising now would be profitable ($S_0 > K$ for calls, $S_0 < K$ for puts)
+\item \textbf{At-the-money (ATM)}: $S_0 \approx K$
+\item \textbf{Out-of-the-money (OTM)}: exercising now would be unprofitable ($S_0 < K$ for calls, $S_0 > K$ for puts)
+\end{itemize}
+\end{definition}
+
+\begin{example}
+With $S_0 = 100$: a call with $K=90$ is ITM, a call with $K=100$ is ATM, and a call with $K=110$ is OTM. For a put, these labels flip: $K=110$ is ITM, $K=100$ is ATM, $K=90$ is OTM.
+\end{example}
+
+\begin{Theorem}[Black-Scholes Formula for a European Call]
+Under the GBM assumption for $S_t$, the no-arbitrage price of a European call is
+$$C(S_0, t) = S_0\,\Phi(d_1) - Ke^{-rT}\,\Phi(d_2)$$
+where
+$$d_1 = \frac{\ln(S_0/K) + \left(r + \frac{\sigma^2}{2}\right)T}{\sigma\sqrt{T}}, \qquad d_2 = d_1 - \sigma\sqrt{T}$$
+and $\Phi(\cdot)$ is the standard normal CDF.
+\end{Theorem}
+
+\begin{remark}[proof of BS formula]
+
+\begin{enumerate}
+
+\item \textbf{Form a hedged portfolio.} Construct a portfolio $\Pi$ long one derivative $V(t,S)$ and short $\Delta = \frac{\partial V}{\partial S}$ shares of the stock:
+$$\Pi = V - \frac{\partial V}{\partial S} S$$
+
+such that 
+$d\Pi$ has no randomness — i.e., no $dWt$ term
+
+\item \textbf{Apply It\^o's Lemma to $V(t, S_t)$.} Since $S_t$ is an It\^o process,
+$$dV = \left(\frac{\partial V}{\partial t} + \mu S\frac{\partial V}{\partial S} + \frac{1}{2}\sigma^2 S^2 \frac{\partial^2 V}{\partial S^2}\right)dt + \sigma S \frac{\partial V}{\partial S}\,dW_t$$
+
+\item \textbf{Compute $d\Pi$.} Using $d\Pi = dV - \frac{\partial V}{\partial S}\,dS$ and substituting $dS = \mu S\,dt + \sigma S\,dW_t$:
+$$d\Pi = \left(\frac{\partial V}{\partial t} + \frac{1}{2}\sigma^2 S^2\frac{\partial^2 V}{\partial S^2}\right)dt$$
+
+Notice the $\mu S \frac{\partial V}{\partial S}\,dt$ terms cancel between $dV$ and $-\frac{\partial V}{\partial S}\,dS$, and critically, the random term $\sigma S \frac{\partial V}{\partial S}\,dW_t$ cancels entirely. This is the heart of delta hedging: choosing $\Delta = \partial V/\partial S$ makes the portfolio locally riskless.
+
+\item \textbf{Invoke no-arbitrage.} Since $d\Pi$ has no $dW_t$ term, $\Pi$ is instantaneously riskless. A riskless portfolio must earn exactly the risk-free rate, or an arbitrage exists:
+$$d\Pi = r\Pi\,dt$$
+
+\item \textbf{Equate the two expressions for $d\Pi$.}
+$$\left(\frac{\partial V}{\partial t} + \frac{1}{2}\sigma^2 S^2\frac{\partial^2 V}{\partial S^2}\right)dt = r\left(V - S\frac{\partial V}{\partial S}\right)dt$$
+Rearranging gives the Black-Scholes PDE. $\blacksquare$
+
+\end{enumerate}
+\end{remark}
+\begin{example}
+Let $S_0 = 100$, $K = 100$, $T=1$, $r=0.05$, $\sigma=0.20$. Then
+$$d_1 = \frac{0 + (0.05+0.02)(1)}{0.20} = 0.35, \qquad d_2 = 0.35 - 0.20 = 0.15$$
+Using $\Phi(0.35)\approx 0.6368$ and $\Phi(0.15)\approx 0.5596$:
+$$C = 100(0.6368) - 100e^{-0.05}(0.5596) \approx 63.68 - 53.22 = \$10.46$$
+\end{example}
+
+\begin{Theorem}[Black-Scholes Formula for a European Put]
+$$P(S_0,t) = Ke^{-rT}\Phi(-d_2) - S_0\Phi(-d_1)$$
+with $d_1, d_2$ as defined above.
+\end{Theorem}
+
+\begin{example}
+Using the same parameters as above, $\Phi(-0.35)\approx 0.3632$ and $\Phi(-0.15)\approx 0.4404$:
+$$P = 100e^{-0.05}(0.4404) - 100(0.3632) \approx 41.88 - 36.32 = \$5.56$$
+\end{example}
+
+
+
+
+\subsection{estimate Implied Volatility/Implied Variance}
+\begin{definition}[Historical Volatility Estimator]
+In real life $\sigma$ is estimated, we can use historydata to estimate:
+
+Given $n$ observed prices $S_0, S_1, \dots, S_n$ sampled at intervals of length $\Delta t$, compute log-returns
+$$r_i = \ln\left(\frac{S_i}{S_{i-1}}\right)$$
+Then the sample standard deviation of returns is
+$$\hat{\sigma}_{\Delta t} = \sqrt{\frac{1}{n-1}\sum_{i=1}^n (r_i - \bar{r})^2}$$
+and the annualized volatility is
+$$\hat{\sigma}_{\text{annual}} = \hat{\sigma}_{\Delta t} \times \sqrt{\frac{1}{\Delta t}}$$
+\end{definition}
+
+\begin{Theorem}[Put-Call Parity]
+For European options with the same $K$ and $T$ on a non-dividend-paying stock:
+$$C - P = S_0 - Ke^{-rT}$$
+\end{Theorem}
+
+\begin{remark}
+Put-call parity is a model-free, no-arbitrage relationship — it holds regardless of whether GBM is the true price process. It comes from the fact that a call minus a put has the same payoff as a forward contract: $\max(S_T-K,0) - \max(K-S_T,0) = S_T - K$.
+\end{remark}
+
+\begin{example}
+Check consistency: $C - P = 10.46 - 5.56 = 4.90$. And $S_0 - Ke^{-rT} = 100 - 100e^{-0.05} = 100 - 95.12 = 4.88$ (small rounding difference confirms parity holds).
+\end{example}
+
+\begin{definition}[Implied Volatility]
+The implied volatility $\sigma_{\text{imp}}$ is the value of $\sigma$ that, when substituted into the Black-Scholes formula, makes the theoretical price equal the observed market price $C_{\text{mkt}}$:
+$$C_{BS}(S_0, K, T, r, \sigma_{\text{imp}}) = C_{\text{mkt}}$$
+solved numerically (e.g., via Newton-Raphson or bisection), since no closed form exists for $\sigma_{\text{imp}}$.
+\end{definition}
+
+\begin{example}
+Suppose $C_{\text{mkt}} = \$12.00$ for the same $S_0=100, K=100, T=1, r=0.05$ contract. Since BSM with $\sigma=0.20$ gave $\$10.46$ (too low), we increase $\sigma$ and re-solve; suppose $\sigma = 0.235$ reproduces $C_{BS} \approx \$12.00$. Then $\sigma_{\text{imp}} = 23.5\%$ — higher than the $20\%$ historical volatility, suggesting the market is pricing in more uncertainty than recent history shows.
+\end{example}
+
+\begin{definition}[Volatility Smile/Skew]
+Plotting $\sigma_{\text{imp}}$ against strike $K$ (or moneyness $K/S_0$) for options of the same maturity typically produces a non-flat curve, contradicting BSM's assumption of a single constant $\sigma$.
+\end{definition}
+
+\begin{example}
+Typical equity index implied vols by strike (skew pattern):
+$$
+\begin{array}{c|c}
+K/S_0 & \sigma_{\text{imp}} \\ \hline
+0.80 & 28\% \\
+0.90 & 22\% \\
+0.95 & 19\% \\
+1.00 & 17\% \\
+1.05 & 18\% \\
+1.10 & 21\% \\
+1.20 & 25\%
+\end{array}
+$$
+Low-strike (OTM put) implied vols are elevated relative to ATM — a "skew" rather than a symmetric "smile," reflecting demand for downside crash protection.
+\end{example}
+
+\begin{remark}
+The existence of a smile/skew is direct empirical evidence against constant-volatility GBM: if BSM with a single $\sigma$ were the true model, every strike would back out the same implied volatility. Stochastic volatility (Heston) and jump-diffusion (Merton) models were developed specifically to reproduce this pattern.
+\end{remark}
+
+\begin{definition}[The Greeks]
+The Greeks are partial derivatives of the option price with respect to model inputs, used for risk management (hedging sensitivities):
+$$
+\Delta = \frac{\partial C}{\partial S_0} = \Phi(d_1), \qquad
+\Gamma = \frac{\partial^2 C}{\partial S_0^2} = \frac{\phi(d_1)}{S_0\sigma\sqrt{T}}, \qquad
+\text{Vega} = \frac{\partial C}{\partial \sigma} = S_0\phi(d_1)\sqrt{T}
+$$
+where $\phi(\cdot)$ is the standard normal PDF.
+\end{definition}
+
+\begin{example}
+With $d_1 = 0.35$: $\Delta = \Phi(0.35) \approx 0.637$, meaning the call's price moves about $\$0.637$ for every $\$1$ move in $S_0$. Since $\phi(0.35) \approx 0.3752$, Vega $= 100 \times 0.3752 \times \sqrt{1} \approx 37.52$, meaning a 1 percentage point ($0.01$) rise in $\sigma$ increases the call price by about $\$0.375$.
+\end{example}
+
+\begin{remark}
+Delta also has a probabilistic interpretation under the risk-neutral measure: $\Phi(d_2)$ (not $\Phi(d_1)$) is exactly the risk-neutral probability that the call finishes in-the-money, $P^{\mathbb{Q}}(S_T > K)$. $\Phi(d_1)$ is a related but distinct quantity — it is the probability measure change (Radon-Nikodym adjustment) used when the stock itself is the numeraire.
+\end{remark}
+
+\begin{Theorem}[Black-Scholes PDE]
+Under a self-financing, delta-hedged, no-arbitrage replicating portfolio, the price $V(t,S)$ of any derivative on $S_t$ satisfies
+$$\frac{\partial V}{\partial t} + rS\frac{\partial V}{\partial S} + \frac{1}{2}\sigma^2 S^2\frac{\partial^2 V}{\partial S^2} - rV = 0$$
+\end{Theorem}
+
+\begin{remark}
+This PDE holds for \emph{any} European-style derivative on $S_t$ (calls, puts, digital options, etc.) — only the boundary/terminal condition $V(T,S) = \text{Payoff}(S)$ changes. Solving it with the call payoff $V(T,S)=\max(S-K,0)$ recovers the Black-Scholes call formula above.
+\end{remark}
+
+\begin{definition}[Black-Scholes Implied Volatility (Model-Reversed)]
+Given an observed market call price $C_{\text{mkt}}(K,\tau)$ for strike $K$ and maturity $\tau$, the Black-Scholes implied volatility $\sigma_{\text{imp}}(K,\tau)$ is the unique value solving
+$$C_{BS}(S_0, K, \tau, r, \sigma_{\text{imp}}) = C_{\text{mkt}}(K,\tau)$$
+obtained by inverting the Black-Scholes pricing formula
+$$C_{BS} = S_0\Phi(d_1) - Ke^{-r\tau}\Phi(d_2)$$
+numerically (e.g.\ via Newton-Raphson), since no closed-form inverse exists.
+\end{definition}
+
+\begin{remark}
+This quantity is inherently \textbf{model-dependent}: it is only well-defined because Black-Scholes assumes a single constant $\sigma$ generates the price. Since $\sigma_{\text{imp}}$ is solved separately for each $(K,\tau)$ pair, it in general varies across strikes and maturities, producing the volatility smile/skew and term structure --- a direct symptom of the constant-$\sigma$ assumption being false in real markets, even though the inversion procedure itself remains mechanically well-defined at each point.
+\end{remark}
+
+\begin{definition}[Model-Free Implied Variance]
+The risk-neutral expected variance of log-returns over $[0,T]$ can be recovered from a continuum of European option prices across all strikes via
+$$E^{\mathbb{Q}}\left[\int_0^T \sigma_t^2\,dt\right] = \frac{2e^{rT}}{T}\left(\int_0^{S_0}\frac{P(K)}{K^2}\,dK + \int_{S_0}^\infty \frac{C(K)}{K^2}\,dK\right)$$
+where $P(K)$ and $C(K)$ are market prices of out-of-the-money puts (for $K<S_0$) and calls (for $K>S_0$).
+\end{definition}
+
+\begin{remark}
+This formula makes no assumption about the underlying's dynamics --- it holds under stochastic volatility, jumps, or any other price process, not just GBM. It is the theoretical basis of the VIX and similar volatility indices, and of variance swap pricing, since it is derived purely from static replication of the log-contract payoff $\ln(S_T/S_0)$ using a strip of vanilla options, with no reference to Black-Scholes or any particular SDE for $S_t$.
+\end{remark}
+
+\begin{example}
+Suppose S\&P 500 options at a given maturity show implied volatilities (from the BS-reversal definition) ranging from $15\%$ at high strikes to $28\%$ at deep out-of-the-money low strikes --- there is no single "the" implied vol. Integrating all of these option prices together via the model-free variance formula instead yields one aggregate number, say $\sqrt{\text{implied variance}} \approx 19\%$, which is what a VIX-style calculation reports for that maturity.
+\end{example}
+
+\begin{remark}[Black-Scholes Implied Volatility versus Model-Free Implied Variance]
+\begin{itemize}
+\item \textbf{Assumptions}: $\sigma_{\text{imp}}$ requires trusting the Black-Scholes/GBM framework to even define the inversion; model-free implied variance requires no model of the underlying's dynamics at all.
+\item \textbf{Inputs used}: $\sigma_{\text{imp}}$ is computed from a \emph{single} option price at one $(K,\tau)$; model-free implied variance is computed by integrating over a \emph{continuum of strikes} at a fixed maturity.
+\item \textbf{Output shape}: $\sigma_{\text{imp}}$ produces a curve/surface $\sigma_{\text{imp}}(K,\tau)$ that varies by strike (the smile/skew); model-free implied variance produces a single aggregate number per maturity.
+\end{itemize}
+
+Implied variance in the more important of the two.
+\end{remark}
+
+
+\end{document}

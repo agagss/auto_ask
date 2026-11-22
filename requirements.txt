@@ -1,0 +1,20 @@
+# Python packages Agent Console needs. launcher/setup.sh installs them into <project>/.venv
+# (only again when this file changes). Add a package here when the code starts using one.
+
+gradio>=5            # the web UI (gui/gui.py)
+playwright>=1.45     # drives ChatGPT / Claude / Gemini in Chrome; the web agent's page tests
+pathspec>=0.12       # gitignore-style patterns (Include / Ignore, project sync)
+duckdb>=1.1          # table queries on .csv / .xlsx / .parquet / database files (local/table_helper.py)
+docker>=7            # container runs for agents given a docker_config (C#, Python)
+playsound3           # the pause alert sound
+
+# tree-sitter and one grammar per language (local/script_manager/*_script_helper.py)
+tree-sitter>=0.23
+tree-sitter-python
+tree-sitter-c
+tree-sitter-cpp
+tree-sitter-c-sharp
+tree-sitter-go
+tree-sitter-java
+tree-sitter-javascript
+tree-sitter-rust
