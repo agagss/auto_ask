@@ -1,0 +1,66 @@
+\documentclass[12pt]{article}
+
+% Packages
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{geometry}
+
+\geometry{margin=1in}
+
+% Theorem environments
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{definition}{Definition}[section]
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{example}{Example}[section]
+\newtheorem{remark}{Remark}[section]
+
+\title{Raft Consensus: A Deep-Dive Manual}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{System Model}\label{sec:model}
+
+\begin{definition}[Server states]\label{def:states}
+[states] Every server is a follower, a candidate or a leader. Time is divided into
+numbered terms; each term starts with an election.
+\end{definition}
+
+\begin{remark}[TODO]
+[todo] Failure model (crash-stop, message loss, no Byzantine faults), timing assumptions
+and the replicated state machine are still missing.
+\end{remark}
+
+\section{Leader Election}\label{sec:election}
+
+\begin{definition}[Winning an election]\label{def:win}
+[win] A candidate becomes leader when it receives votes from at least half of the
+servers in the cluster for its term.
+\end{definition}
+
+\begin{remark}[TODO]
+[todo] Randomised election timeouts, the vote-granting rule and split votes.
+\end{remark}
+
+\section{Log Replication}\label{sec:replication}
+
+\begin{definition}[Log Matching Property]\label{def:logmatch}
+[log matching] If two logs contain an entry with the same index, then that entry
+stores the same command, and the logs are identical in all preceding entries.
+\end{definition}
+
+\begin{remark}[TODO]
+[todo] AppendEntries, the consistency check, commit index and how followers' logs
+are repaired.
+\end{remark}
+
+\section{Safety}\label{sec:safety}
+
+\begin{remark}[TODO]
+[todo] The five safety properties with proofs.
+\end{remark}
+
+\end{document}

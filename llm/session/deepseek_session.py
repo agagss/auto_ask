@@ -63,7 +63,7 @@ class DeepSeekSession(ChatSession):
     # TODO: unverified (the sidebar and its menus were not in the HTML).
     SIDEBAR_CHAT_LINK = "a[href*='/chat/s/']"
     MENU_DELETE = re.compile(r"^\s*delete\s*$", re.I)
-    CONFIRM_DELETE = re.compile(r"^\s*delete\s*$", re.I)
+    CONFIRM_DELETE = re.compile(r"^\s*delete(\s+chat)?\s*$", re.I)
 
     # DeepSeek has no project/workspace file storage.
     SUPPORTS_PROJECT_FILES = False
@@ -505,10 +505,15 @@ class DeepSeekSession(ChatSession):
 
         try:
             dialog = page.locator("[role='dialog'], [role='alertdialog']").last
-            if await dialog.count():
-                confirm = dialog.get_by_role("button", name=self.CONFIRM_DELETE).last
-            else:
-                confirm = page.get_by_role("button", name=self.CONFIRM_DELETE).last
+            try:
+                await dialog.wait_for(state="visible", timeout=5000)
+                scope = dialog
+            except Exception:
+                scope = page
+            # The red confirm button (ds-button--error), else by its text.
+            confirm = scope.locator("[role='button'].ds-button--error").or_(
+                scope.get_by_role("button", name=self.CONFIRM_DELETE)).last
+        
             await confirm.wait_for(state="visible", timeout=5000)
             await confirm.click()
         except Exception as exc:

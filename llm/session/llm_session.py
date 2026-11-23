@@ -145,7 +145,8 @@ class ChatSession(ReplyProtocol, ABC):
         self._coding_agent: PythonAgent | None = None
         self._latex_agent: LatexAgent | None = None
 
-        # Per-session log folder: log/<chat_start_time>/
+        # Per-session log folder: log/<chat_start_time>/ until the first run() names
+        # it after its task: log/<chat_start_time>_<task>/ (_name_session_dir).
         self.chat_start_time = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.log_root = Path(log_dir)
         self.session_dir = self.log_root / self.chat_start_time
@@ -154,6 +155,9 @@ class ChatSession(ReplyProtocol, ABC):
         # each exchange is appended to the file once and not held in memory.
         self._history_rounds = 0
         self.run_status: dict = {}             # current/last pipeline state, merged into meta.json
+        # Result of the last delete_current_chat (meta.json "chat_delete"); None = no
+        # delete was tried in this session.
+        self.delete_status: dict | None = None
         # The Include list (local/ignore_rules.py syntax): the only files the LLM sees
         # (tree, pasted files, extra-file requests); None = every file not ignored.
         self.context_include: list[str] | None = None
@@ -164,6 +168,7 @@ class ChatSession(ReplyProtocol, ABC):
         # Every version of the files the LLM asks for or changes (log/<time>/file_history/);
         # meta.json "files_given" shows which versions were sent to the chat.
         self.file_history = FileHistory(self.session_dir)
+        self._session_named = False            # run() gave the log folder its task name
         self._last_chat_url: str | None = None # chat URL at the last exchange
         # Replies the chat holds (see "Reply rounds"); read from the resume token the
         # first time it is needed while a page is open.
@@ -191,6 +196,55 @@ class ChatSession(ReplyProtocol, ABC):
     def session_meta_path(self) -> Path:
         """Inputs: none. Output: Path - log/<chat_start_time>/meta.json."""
         return self.session_dir / "meta.json"
+
+    # Characters of the task kept in a run's log folder name (log_folder_name).
+    LOG_NAME_TASK_CHARS = 10
+
+    @classmethod
+    def log_folder_name(cls, start_time: str, task: str | None) -> str:
+        """
+        Inputs: start_time (str) - "YYYYMMDD_HHMMSS"; task (str | None) - the run's task.
+        Output: str - the run's log folder name, "<start_time>_<task>". In the task,
+        every run of characters that are not letters, digits, "_" or "-" (spaces,
+        "/", ":", line breaks ...) becomes one "_"; a task longer than
+        LOG_NAME_TASK_CHARS keeps its first LOG_NAME_TASK_CHARS characters followed
+        by "_and_more". No task (e.g. a project sync): start_time alone.
+        """
+        slug = re.sub(r"[^\w\-]+", "_", (task or "").strip()).strip("_")
+        if len(slug) > cls.LOG_NAME_TASK_CHARS:
+            slug = slug[:cls.LOG_NAME_TASK_CHARS].rstrip("_") + "_and_more"
+        return f"{start_time}_{slug}" if slug else start_time
+
+    def _name_session_dir(self, task: str | None) -> None:
+        """
+        Inputs: task (str | None) - the run's task.
+        Output: None. Once per session (its first run): moves the log folder from
+        log/<time>/ to log/<time>_<task>/ (log_folder_name; "_2", "_3" ... added when
+        that name is taken) and points session_dir, log_dir and the file history at
+        it. Nothing changes when the name stays the same or the folder cannot be
+        renamed (the error is printed, never raised).
+        """
+        if self._session_named:
+            return
+        self._session_named = True
+        name = self.log_folder_name(self.chat_start_time, task)
+        old, new = self.session_dir, self.log_root / name
+        if new == old:
+            return
+        n = 2
+        while new.exists():
+            new, n = self.log_root / f"{name}_{n}", n + 1
+        try:
+            if old.exists():
+                old.rename(new)
+        except OSError as e:
+            print(f"[Log] Could not rename {old} to {new}: {e}; keeping {old}.")
+            return
+        self.session_dir = new
+        self.log_dir = str(new)
+        self.file_history.dir = new / "file_history"
+        self.file_history.index_path = self.file_history.dir / "index.json"
+        print(f"[Log] Run folder: {new}")
 
     def _install_chat_logging(self) -> None:
         """
@@ -234,9 +288,11 @@ class ChatSession(ReplyProtocol, ABC):
         Output: dict - the content of log/<time>/meta.json: session fields
         (start time, title, bot, round_idx, chat URL) plus the pipeline
         state from run_status ("pipeline", "status" - "running" while a run is
-        going, then "success"/"fail" - "error" on failure, ...) and
+        going, then "success"/"fail" - "error" on failure, ...),
         "files_given": {full path: {"<version>": {"status", "hash"}}} for every
-        file the LLM asked for (see local/file_history.py).
+        file the LLM asked for (see local/file_history.py), and "chat_delete" (the
+        last delete_current_chat result: url, deleted, verified, error, at) once a
+        delete was tried.
         The URL is the one seen at the last exchange, so deleting the chat
         afterwards does not overwrite it.
         """
@@ -255,6 +311,8 @@ class ChatSession(ReplyProtocol, ABC):
         given = self.file_history.files_given()
         if given:
             meta["files_given"] = given
+        if self.delete_status is not None:
+            meta["chat_delete"] = self.delete_status
         return meta
 
     def _write_session_meta(self) -> None:
@@ -789,7 +847,9 @@ class ChatSession(ReplyProtocol, ABC):
         folder - the task and the question; the rule for that reply is in the default
         prompt, BASE_AGENT_PROMPT). When the chat's protocol is the combined one (COMBINED_MARK in
         agent_skill) the chosen agent's own protocol is not sent again.
-        Side effect: meta.json gets "status": "running" (with "phase") as soon
+        Side effect: the session's first run names its log folder after the task,
+        log/<time>_<task>/ (_name_session_dir), before anything is written to it.
+        meta.json gets "status": "running" (with "phase") as soon
         as the run starts, updated by the agent as it goes, then "success" /
         "fail" and, on failure, "error". Code agents record their own
         detailed reason; for any other agent (or an error before one starts)
@@ -798,6 +858,7 @@ class ChatSession(ReplyProtocol, ABC):
         (the agents delete their own chat in their finally blocks).
         """
         self.run_status = {}
+        self._name_session_dir(task)
         self.context_include = list(include) if include else None
         self.context_exclude = None if exclude is None else list(exclude)
         self.context_files = [str(f) for f in files or []]
@@ -1290,7 +1351,7 @@ class ChatSession(ReplyProtocol, ABC):
         Output: int - its characters that are not whitespace, counted without
         building a second copy of the text.
         """
-        return len(text) - sum(text.count(c) for c in " \t\n\r\f\v ")
+        return len(text) - sum(text.count(c) for c in " \t\n\r\f\v ")
 
     async def _composer_text(self, composer) -> str:
         """
@@ -1468,24 +1529,119 @@ class ChatSession(ReplyProtocol, ABC):
         """ """
         raise NotImplementedError
 
+    # After a successful delete, delete_current_chat opens the chat's old URL again
+    # to check it really is gone (verify_chat_deleted), for every LLM. False = trust
+    # the provider's delete without checking (set on the class or on one bot).
+    VERIFY_DELETE = True
+
+    async def verify_chat_deleted(self, url: str) -> bool | None:
+        """
+        Inputs: url (str) - the URL the deleted chat had.
+        Output: bool | None - True when the chat can no longer be resumed: opening
+        the URL redirects to another path within CHECK_REDIRECT_TIMEOUT_MS, or the
+        page keeps the address but shows no message turn within HISTORY_WAIT_SEC
+        (the same test a resume uses: _really_resumed); False when it still opens
+        with its messages (the delete did not work); None when it cannot be told
+        (the URL could not be opened, or the site did not redirect and the session
+        has no message selector, _history_selector). Every outcome is printed as a
+        "[Pipeline] Delete check:" line. Afterwards a new chat is opened
+        (_open_new_chat), so the session is never left on the old chat. Never raises.
+        """
+        result = None
+        try:
+            self.ensure_running()
+            print(f"[Pipeline] Delete check: opening the old chat URL {url}")
+            await self.page.goto(url, wait_until="domcontentloaded")
+            await self.page.wait_for_timeout(self.CHECK_REDIRECT_TIMEOUT_MS)
+            wanted = urlparse(url).path.rstrip("/")
+            actual = urlparse(self.page.url).path.rstrip("/")
+            if wanted != actual:
+                print(f"[Pipeline] Delete check: OK - the old URL redirects to "
+                      f"{self.page.url}, so the chat is gone.")
+                result = True
+            elif self._history_selector() is None:
+                print("[Pipeline] Delete check: UNKNOWN - the old URL still opens and "
+                      f"{self.__class__.__name__} has no message selector "
+                      "(HISTORY_SELECTOR) to tell an empty page from the chat.")
+            elif await self._chat_has_history():
+                print("[Pipeline] Delete check: FAILED - the old URL still opens WITH "
+                      "its messages, so the chat was NOT deleted.")
+                result = False
+            else:
+                print(f"[Pipeline] Delete check: OK - the old URL opens but shows no "
+                      f"messages after {self.HISTORY_WAIT_SEC}s, so the chat is gone.")
+                result = True
+        except Exception as e:
+            print(f"[Pipeline] Delete check: UNKNOWN - could not open {url}: {e}")
+        await self._open_new_chat()
+        return result
+
+    def _record_delete(self, status: dict) -> None:
+        """
+        Inputs: status (dict) - {"url", "deleted", "verified", "error", "at"} of the
+        delete just tried.
+        Output: None. Keeps it in self.delete_status, writes it into
+        log/<time>/meta.json as "chat_delete" and prints one summary line
+        ("[Pipeline] Chat delete result: ..."). Never raises.
+        """
+        self.delete_status = status
+        self._write_session_meta()
+        check = {True: "checked - the old URL no longer opens the chat",
+                 False: "checked - the old URL STILL opens the chat",
+                 None: "not checked"}[status.get("verified")]
+        state = "deleted" if status.get("deleted") else "NOT deleted"
+        line = f"[Pipeline] Chat delete result: {state} ({check})"
+        if status.get("error"):
+            line += f" - {status['error']}"
+        print(line)
+
     async def delete_current_chat(self) -> bool:
-            """
-            Inputs: none.
-            Output: bool - True if the chat was deleted from Recents, False if the
-            deletion failed. After a successful deletion the chat's local record
-            folder log/<chat title>/ is removed too (_delete_chat_record), so the next
-            run starts a new chat at once. Never raises, so it is safe in a `finally`
-            block and won't hide the original exception.
-            """
-            try:
-                print("[Pipeline] Deleting the conversation from Recents...")
-                await self.delete_current_chat_from_recents()
-                print("[Pipeline] Conversation deleted from Recents.")
-            except Exception as e:
-                print(f"[Pipeline] Could not delete the conversation from Recents: {e}")
-                return False
-            self._delete_chat_record()
-            return True
+        """
+        Inputs: none.
+        Output: bool - True if the chat was deleted, False if the deletion failed.
+        Deletes the open chat with the provider's delete_current_chat_from_recents.
+        With VERIFY_DELETE (default) the chat's old URL is then opened again
+        (verify_chat_deleted): when it still shows the chat's messages the delete
+        counts as failed. The result is printed ("[Pipeline] Chat delete result:")
+        and written into log/<time>/meta.json as "chat_delete" (url, deleted,
+        verified: true / false / null = not checked, error, at). After a successful
+        deletion the chat's local record folder log/<chat title>/ is removed too
+        (_delete_chat_record), so the next run starts a new chat at once; after a
+        failed one it is kept, so the chat can still be resumed. Never raises, so
+        it is safe in a `finally` block and won't hide the original exception.
+        """
+        url = None
+        try:
+            if self.page is not None and not self.page.is_closed():
+                url = self.page.url
+        except Exception:
+            pass
+        status = {"url": url, "deleted": False, "verified": None, "error": None,
+                  "at": datetime.now().isoformat(timespec="seconds")}
+
+        try:
+            print("[Pipeline] Deleting the conversation from Recents...")
+            await self.delete_current_chat_from_recents()
+            print("[Pipeline] Conversation deleted from Recents.")
+        except Exception as e:
+            print(f"[Pipeline] Could not delete the conversation from Recents: {e}")
+            status["error"] = str(e) or e.__class__.__name__
+            self._record_delete(status)
+            return False
+
+        status["deleted"] = True
+        if self.VERIFY_DELETE and url and urlparse(url).path.strip("/"):
+            status["verified"] = await self.verify_chat_deleted(url)
+        if status["verified"] is False:
+            status["deleted"] = False
+            status["error"] = ("the delete reported success, but the old chat URL "
+                               "still opens with its messages")
+            self._record_delete(status)
+            return False
+
+        self._record_delete(status)
+        self._delete_chat_record()
+        return True
 
     def _delete_chat_record(self) -> None:
         """
@@ -2570,12 +2726,22 @@ class ChatSession(ReplyProtocol, ABC):
             print(f"[Sync] dry run: {result}")
             return result
 
-        if todo or del_other_files_in_repo:
+        if todo or del_other_files_in_repo or (self.VERIFY_UNCHANGED_REMOTE
+                                               and result["unchanged"]):
             self.ensure_running()
 
             await self._open_project_files(project_url)
             remote_names = await self._list_project_files()
             remote = set(remote_names)
+
+            # "Unchanged" by the manifest but no longer in the project (deleted by
+            # hand on the site): upload them again.
+            gone = [rel for rel in result["unchanged"] if self.remote_name(rel) not in remote]
+            for rel in gone:
+                print(f"[Sync] {rel}: unchanged locally but missing in the project; re-uploading.")
+                path = (root / rel).resolve()
+                todo.append((rel, self.remote_name(rel), path, self._sha256(path)))
+            result["unchanged"] = [r for r in result["unchanged"] if r not in gone]
 
             extras: list[str] = []
             if del_other_files_in_repo:

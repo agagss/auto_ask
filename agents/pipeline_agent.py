@@ -776,16 +776,19 @@ class PipelineAgent(ReplyProtocol):
         Inputs: root (Path) - resolved working folder; target_path (Path|None);
         include_source (bool) - put target_path's full code in the prompt;
         include_cascade (bool) - put every source file's declarations in the
-        prompt; error_text (str) - latest failure output; project files whose
-        name appears in it also get their full code.
+        prompt; error_text (str) - latest failure output; kept for the callers
+        but no longer used: files named in the error are NOT sent in full (the
+        error shows file and line, the structure shows the declarations, and the
+        LLM asks for the parts it needs with '### extra file needed').
         Output: str - the context block, read from disk now so it reflects
         earlier edits. It always starts with "### Structure of the target folder".
         An empty (or not yet created) folder: EMPTY_FOLDER_STRUCTURE ("(nothing -
         the folder is empty)") and EMPTY_FOLDER_NOTE (create the files, do not ask
         for any). A folder with files but none of PROJECT_EXTS: its tree, and a
         note that there is no such file yet. A missing target file is stated
-        explicitly. Every file in bot.context_files (the run's input files,
-        relative to root, any type) is sent in full too, right after the target file.
+        explicitly. Only the target file (include_source) and every file in
+        bot.context_files (the run's input files, relative to root, any type) are
+        sent in full.
         """
         files = self.project_files(root)
         exts = "/".join(self.PROJECT_EXTS)
@@ -822,16 +825,14 @@ class PipelineAgent(ReplyProtocol):
         if target_path and target_path.exists() and include_source:
             full.append(target_path)
         full += [p for p in inputs if p not in full]
-        for f in files:
-            if f not in full and error_text and f.name in error_text:
-                full.append(f)
         for f in full:
             parts.append(f"### Current code of `{self._rel(f, root)}`:\n"
                          + f.read_text(encoding="utf-8", errors="replace"))
 
         if len(full) < len(files):
-            parts.append("Other files' code is not included. If you need to see a "
-                         "file first, ask with '### extra file needed'.")
+            parts.append("Other files' code is not included (also not the files named in "
+                         "the error). If you need to see a file first, ask with "
+                         "'### extra file needed'.")
         return "\n\n".join(parts)
 
     # ------------------------------------------------------------------

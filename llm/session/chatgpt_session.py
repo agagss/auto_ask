@@ -1010,40 +1010,148 @@ class ChatGPTSession(ChatSession):
             self.chrome_process = None
 
 
-    async def delete_current_chat_from_recents(self) -> None:
+    # ------------------------------------------------------------------
+    # Chat deletion (sidebar: "Chat actions" -> Delete -> confirm)
+    # ------------------------------------------------------------------
+    # The chat list in the left sidebar only shows the newest chats and loads older
+    # ones as it is scrolled, so a chat further down is not in the page at first.
+    # While looking for the chat to delete, the mouse is moved onto the sidebar and
+    # the list is scrolled down step by step for at most SIDEBAR_SCROLL_TIMEOUT_SEC.
+    SIDEBAR_SCROLL_TIMEOUT_SEC = 30
+    SIDEBAR_SCROLL_STEP_PX = 600        # mouse-wheel distance per step
+    SIDEBAR_SCROLL_PAUSE_SEC = 0.4      # wait after each step (older chats load)
+    # The sidebar itself (the first visible one is used) and its "open" button for a
+    # collapsed sidebar. Unverified guesses apart from "nav".
+    SIDEBAR_SELECTORS = [
+        "nav[aria-label='Chat history']",
+        "#stage-slideover-sidebar nav",
+        "nav",
+    ]
+    SIDEBAR_OPEN_BUTTONS = [
+        "button[aria-label='Open sidebar']",
+        "button[data-testid='open-sidebar-button']",
+    ]
+
+    def _current_conversation_id(self) -> str:
         """
-        Delete the currently open ChatGPT conversation from Recents.
-
-        Inputs:
-            None.
-
-        Output:
-            None on success.
-            Raises RuntimeError if the conversation cannot be identified,
-            deleted, or verified as removed from Recents.
+        Inputs: none (uses self.page.url).
+        Output: str - the conversation ID of the open chat, the part after "/c/"
+        (works for normal chats, /c/<id>, and project chats, /g/<project>/c/<id>).
+        Raises RuntimeError when the URL is not a conversation URL.
         """
-
-
-        page = self.page
-
-        # 1. Identify the current conversation from the URL.
-        current_url = page.url
+        current_url = self.page.url
         path_parts = urlparse(current_url).path.strip("/").split("/")
 
-        if len(path_parts) < 2 or path_parts[-2] != "c":
+        if len(path_parts) < 2 or path_parts[-2] != "c" or not path_parts[-1]:
             raise RuntimeError(
                 "Cannot delete the current conversation: "
                 f"the current URL is not a conversation URL: {current_url}"
             )
+        return path_parts[-1]
 
-        conversation_id = path_parts[-1]
+    async def _sidebar_box(self) -> dict | None:
+        """
+        Inputs: none.
+        Output: dict | None - the bounding box {x, y, width, height} of the first
+        visible SIDEBAR_SELECTORS element; when none is visible, the sidebar is
+        opened with a SIDEBAR_OPEN_BUTTONS button (if there is one) and looked for
+        again. None when no sidebar can be found. Never raises.
+        """
+        for attempt in range(2):
+            for selector in self.SIDEBAR_SELECTORS:
+                try:
+                    loc = self.page.locator(selector).first
+                    if await loc.count() and await loc.is_visible():
+                        box = await loc.bounding_box()
+                        if box and box["width"] > 0 and box["height"] > 0:
+                            return box
+                except Exception:
+                    continue
+            if attempt:
+                break
+            for selector in self.SIDEBAR_OPEN_BUTTONS:
+                try:
+                    button = self.page.locator(selector).first
+                    if await button.count() and await button.is_visible():
+                        print("[ChatGPT] Sidebar is closed; opening it.")
+                        await button.click()
+                        await self.page.wait_for_timeout(800)
+                        break
+                except Exception:
+                    continue
+        return None
 
-        if not conversation_id:
+    async def _find_sidebar_chat(self, chat_item, conversation_id: str) -> None:
+        """
+        Inputs: chat_item (Locator) - the chat's sidebar entry; conversation_id (str) -
+        for the log and the error.
+        Output: None once chat_item is visible (scrolled into view). If it is not
+        visible at once: moves the mouse onto the middle of the left sidebar
+        (_sidebar_box) and scrolls it down with the mouse wheel,
+        SIDEBAR_SCROLL_STEP_PX per step and SIDEBAR_SCROLL_PAUSE_SEC apart, checking
+        after every step, for at most SIDEBAR_SCROLL_TIMEOUT_SEC. Raises
+        RuntimeError when the chat is still not found then (or no sidebar exists).
+        """
+        async def visible() -> bool:
+            """Inputs: none. Output: bool - chat_item is in the page and visible."""
+            try:
+                if await chat_item.count() and await chat_item.is_visible():
+                    await chat_item.scroll_into_view_if_needed(timeout=3000)
+                    return True
+            except Exception:
+                pass
+            return False
+
+        if await visible():
+            return
+
+        box = await self._sidebar_box()
+        if box is None:
             raise RuntimeError(
-                "Cannot delete the current conversation: "
-                "the conversation ID is empty."
-            )
+                "The ChatGPT sidebar was not found (closed or a changed layout), so "
+                f"conversation {conversation_id} could not be looked for in it.")
+        if await visible():                  # opening the sidebar may have shown it
+            return
 
+        x = box["x"] + box["width"] / 2
+        y = box["y"] + box["height"] / 2
+        await self.page.mouse.move(x, y)
+        print(f"[ChatGPT] Conversation {conversation_id} not in view; scrolling the "
+              f"sidebar down for up to {self.SIDEBAR_SCROLL_TIMEOUT_SEC}s.")
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.SIDEBAR_SCROLL_TIMEOUT_SEC
+        steps = 0
+        while loop.time() < deadline:
+            self.ensure_running()
+            await self.page.mouse.move(x, y)  # keep the wheel over the sidebar
+            await self.page.mouse.wheel(0, self.SIDEBAR_SCROLL_STEP_PX)
+            steps += 1
+            await asyncio.sleep(self.SIDEBAR_SCROLL_PAUSE_SEC)
+            if await visible():
+                print(f"[ChatGPT] Found conversation {conversation_id} in the sidebar "
+                      f"after {steps} scroll step(s).")
+                return
+
+        raise RuntimeError(
+            "The current conversation was not found in the ChatGPT sidebar after "
+            f"scrolling it for {self.SIDEBAR_SCROLL_TIMEOUT_SEC}s. "
+            f"Conversation ID: {conversation_id}")
+
+    async def delete_current_chat_from_recents(self) -> None:
+        """
+        Inputs: none.
+        Output: None on success. Deletes the open ChatGPT conversation through the
+        sidebar: finds its entry (_find_sidebar_chat: scrolls the sidebar down for
+        up to SIDEBAR_SCROLL_TIMEOUT_SEC when it is not in view), opens its
+        "Chat actions" menu, clicks "Delete" and the confirm button, then waits
+        until no link to it is left. Raises RuntimeError if the conversation cannot
+        be identified, a step fails, or it is still listed after 20 s.
+        """
+        page = self.page
+
+        # 1. Identify the current conversation from the URL.
+        conversation_id = self._current_conversation_id()
         conversation_key = f"chatgpt:conversation:{conversation_id}"
 
         print(
@@ -1051,23 +1159,14 @@ class ChatGPTSession(ChatSession):
             f"{conversation_id} from Recents."
         )
 
-        # 2. Locate the exact conversation in the sidebar.
+        # 2. Locate the exact conversation in the sidebar (scrolling it if needed).
         chat_item = page.locator(
             "[data-sidebar-chatgpt-conversation-key="
             f'"{conversation_key}"'
             "]"
-        )
+        ).first
 
-        try:
-            await chat_item.wait_for(
-                state="visible",
-                timeout=10000,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                "The current conversation was not found in the ChatGPT sidebar. "
-                f"Conversation ID: {conversation_id}"
-            ) from exc
+        await self._find_sidebar_chat(chat_item, conversation_id)
 
         # 3. Open the conversation's three-dot menu.
         try:
@@ -1112,7 +1211,7 @@ class ChatGPTSession(ChatSession):
                 "Could not locate or click Delete in the conversation menu."
             ) from exc
 
-                # 5. Confirm deletion in the confirmation dialog.
+        # 5. Confirm deletion in the confirmation dialog.
         try:
             confirm_button = page.locator(
                 "[data-testid='delete-conversation-confirm-button']"
@@ -1146,11 +1245,12 @@ class ChatGPTSession(ChatSession):
                 f"{conversation_id}. Check the browser state. Cause: {exc}"
             ) from exc
 
-        # 6. Verify that the conversation disappears from Recents.
+        # 6. Verify that the conversation disappears from Recents. "$=" also matches
+        #    project chats, whose links are /g/<project>/c/<id>.
         for _ in range(40):
             try:
                 remaining = page.locator(
-                    f"a[href='/c/{conversation_id}']"
+                    f"a[href$='/c/{conversation_id}']"
                 )
 
                 if await remaining.count() == 0:

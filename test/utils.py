@@ -1,21 +1,17 @@
 import argparse
 import asyncio
 import shutil
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
-from llm.session.chatgpt_session import ChatGPTSession
-from llm.session.claude_session import ClaudeSession
-from llm.session.gemini_session import GeminiSession
-from llm.session.deepseek_session import DeepSeekSession
+from local import runner
 
-# --bot name -> factory for a logged-in session (also the CLI choices).
-BOTS = {
-    "chatgpt": lambda: ChatGPTSession(login_to_chatgpt=True),
-    "claude": lambda: ClaudeSession(login_to_claude=True),
-    "gemini": lambda: GeminiSession(login_to_gemini=True),
-    "deepseek": lambda: DeepSeekSession(login_to_deepseek=True),
-}
+# --bot name -> LLM name of local/runner.py (also the CLI choices).
+BOTS = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini", "deepseek": "DeepSeek"}
+
+# Keys of run_test's pipeline_kwargs that are cfg fields, not extra bot.run arguments.
+CFG_KWARGS = {"folder_name", "target_filename", "max_rounds", "del_chat_after_finish"}
+
 
 def make_title(name: str) -> str:
     """
@@ -27,14 +23,16 @@ def make_title(name: str) -> str:
     secs = now.hour * 3600 + now.minute * 60 + now.second
     return f"{name}_{now:%Y_%m_%d}_{secs}"
 
+
 def make_bot(name: str):
-    """Inputs: name (str) - a key of BOTS ("chatgpt", "claude", "gemini", "deepseek").
-    Output: a fresh session. Raises ValueError for an unknown name.
     """
-    try:
-        return BOTS[name]()
-    except KeyError:
-        raise ValueError(f"Unsupported bot name: {name}") from None
+    Inputs: name (str) - a key of BOTS ("chatgpt", "claude", "gemini", "deepseek").
+    Output: a fresh logged-in session, made by runner.make_bot (the same factory the GUI
+    and the command line use). Raises ValueError for an unknown name.
+    """
+    if name not in BOTS:
+        raise ValueError(f"Unsupported bot name: {name}")
+    return runner.make_bot({"llm": BOTS[name], "login": True, "prompt": "", "title": ""})
 
 
 async def hold_then_clean(*folders) -> None:
@@ -54,40 +52,74 @@ async def hold_then_clean(*folders) -> None:
         print(f"[Test] Deleted {p}")
 
 
+def test_cfg(bot_name: str, out_dir, task: str, title: str = "", **pipeline_kwargs) -> dict:
+    """
+    Inputs: bot_name (str) - a key of BOTS; out_dir (str|Path) - test output folder;
+    task (str); title (str) - chat-title prefix ("" = untitled); pipeline_kwargs - what
+    the tests used to pass to bot.run(): folder_name (the project folder; default: the
+    target file's folder, else out_dir), target_filename (relative to folder_name, or a
+    path when folder_name is not given), max_rounds, and any other bot.run argument
+    (include_source, timeout, output_folder, run_cmd, extra_prompt, ...).
+    Output: dict - a cfg for runner.run_job, built by runner.build_cfg with the GUI's
+    defaults (combined prompt, Ignore defaults for the folder's languages, login on,
+    6 retries) and the chat deleted when the run ends. The other bot.run arguments go
+    to cfg["run_kwargs"]. Raises ValueError when the values are not valid.
+    """
+    if bot_name not in BOTS:
+        raise ValueError(f"Unsupported bot name: {bot_name}")
+    folder = pipeline_kwargs.get("folder_name")
+    target = pipeline_kwargs.get("target_filename")
+    if folder is None:                       # as before: the target file's folder
+        if target:
+            path = Path(target).expanduser().resolve()
+            folder, target = path.parent, str(path)
+        else:
+            folder = out_dir
+    root = str(Path(folder).expanduser().resolve())
+    cfg, error = runner.build_cfg(
+        BOTS[bot_name], task.strip() + "\n", root, "", make_title(title) if title else "",
+        runner.default_prompt(), login=True, headless=False,
+        delete_chat=pipeline_kwargs.get("del_chat_after_finish", True),
+        rounds=pipeline_kwargs.get("max_rounds", 3), retries=6,
+        ignore_s=runner.default_ignore(runner.input_kinds(root)))
+    if error:
+        raise ValueError(error)
+    if target:
+        cfg["target"] = str(target)
+    cfg["run_kwargs"] = {k: v for k, v in pipeline_kwargs.items() if k not in CFG_KWARGS}
+    return cfg
+
+
 async def run_test(bot_name: str, out_dir, task: str, title: str = "",
                    setup=None, after=None, **pipeline_kwargs) -> bool:
     """
     Inputs: bot_name (str) - a key of BOTS; out_dir (str|Path) - test output
     folder; task (str); title (str) - chat-title prefix ("" = untitled);
     setup, after (callable|None) - run before / after the pipeline;
-    pipeline_kwargs - forwarded to bot.run().
-    Output: bool - the pipeline result. The remote chat is deleted and the
-    browser stopped, pass or fail.
+    pipeline_kwargs - as in test_cfg.
+    Output: bool - the pipeline result. The run goes through runner.run_logged, the
+    same path as the GUI and `python -m local.runner`: its log is
+    log/<time>_<task>/ (console.log, run.json, meta.json, ...) and shows up in the
+    GUI's 📜 Show log. The remote chat is deleted and the browser stopped, pass or
+    fail. An error that ends the run is raised (after it is logged).
     """
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     if setup:
         setup()
 
-    bot = make_bot(bot_name)
-    if title:
-        bot.chat_title = make_title(title)
-    try:
-        ok = await bot.run(task=task.strip() + "\n", **pipeline_kwargs)
-        print("success:", ok)
-        if after:
-            after()
-        await hold_then_clean(out_dir)
-        return ok
-    finally:
-        # delete the remote chat from Recents, pass or fail
-        await bot.delete_current_chat()
-        await bot.stop()
+    cfg = test_cfg(bot_name, out_dir, task, title, **pipeline_kwargs)
+    status, _ = await runner.run_logged(cfg, source="test", raise_errors=True)
+    ok = status == "success"
+    print("success:", ok)
+    if after:
+        after()
+    await hold_then_clean(out_dir)
+    return ok
 
 
-
-def cli(default_task: str, runner) -> None:
+def cli(default_task: str, runner_fn) -> None:
     """
-    Inputs: default_task (str); runner (async callable(bot_name, task)).
+    Inputs: default_task (str); runner_fn (async callable(bot_name, task)).
     Output: None. Parses --bot / --task-file and runs the test.
     """
     ap = argparse.ArgumentParser()
@@ -96,4 +128,4 @@ def cli(default_task: str, runner) -> None:
     args = ap.parse_args()
     task = (Path(args.task_file).read_text(encoding="utf-8")
             if args.task_file else default_task)
-    asyncio.run(runner(args.bot, task))
+    asyncio.run(runner_fn(args.bot, task))

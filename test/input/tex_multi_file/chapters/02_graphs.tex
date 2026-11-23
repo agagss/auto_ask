@@ -1,0 +1,23 @@
+\section{Graphs}\label{sec:graphs}
+
+\begin{definition}[Graph]\label{def:graph}
+[graph] A graph $G=(V,E)$ is a finite set of vertices $V$ and a set $E$ of unordered
+pairs of distinct vertices, the edges. A weighted graph also has $w: E \to \mathbb{R}$.
+\end{definition}
+
+\begin{theorem}[Handshake lemma]\label{thm:handshake}
+[handshake] In every graph, $\sum_{v \in V} \deg(v) = 2|E|$.
+\end{theorem}
+
+\begin{proof}
+[proof] Every edge has two endpoints, so it adds exactly 2 to the sum of degrees.
+\end{proof}
+
+\begin{theorem}[Odd-degree vertices]\label{thm:handshake}
+[odd degree] Every graph has an even number of vertices of odd degree.
+\end{theorem}
+
+\begin{proof}
+[proof] By Theorem~\ref{thm:handshake} the sum of all degrees is even, and the vertices
+of even degree add an even amount.
+\end{proof}

@@ -424,8 +424,18 @@ CODE_WINDOW_PROMPT = (
     "''' README '''\n"
     "...code...\n"
     "```\n"
-    "if the content has a line starting with ```, open and close that window "
-    "with more backticks than any run inside it, e.g. ````\n"
+    "LONGER FENCE: if the content has a line starting with ``` (e.g. a Markdown "
+    "file with code blocks), open AND close that window with more backticks than "
+    "any run inside it, e.g. ````; a ``` line inside a ``` window ENDS the window "
+    "there, so the file is cut off and the rest is lost. Example:\n"
+    "````\n"
+    "### This is a modified code:docs/setup.md\n"
+    "''' README '''\n"
+    "# Setup\n"
+    "```bash\n"
+    "dotnet build\n"
+    "```\n"
+    "````\n"
     "inside content never start a line with '### This is a' or '### Test case' "
     "(indent it), so it is never read as a header\n"
     "Output source code with actual line breaks. Preserve all characters exactly.\n"
@@ -479,8 +489,17 @@ CODE_WINDOW_PROMPT_ZH = (
     "''' README '''\n"
     "...code...\n"
     "```\n"
-    "如果内容中有以 ``` 开头的行，就用比内容中任何一串反引号都多的反引号来开始和结束这个"
-    "窗口，例如 ````\n"
+    "更长的围栏（LONGER FENCE）：如果内容中有以 ``` 开头的行（例如带代码块的 Markdown "
+    "文件），就用比内容中任何一串反引号都多的反引号来开始和结束这个窗口，例如 ````；"
+    "``` 窗口里的一行 ``` 会在那里结束窗口，文件被截断，后面的内容全部丢失。例如：\n"
+    "````\n"
+    "### This is a modified code:docs/setup.md\n"
+    "''' README '''\n"
+    "# Setup\n"
+    "```bash\n"
+    "dotnet build\n"
+    "```\n"
+    "````\n"
     "内容中绝不要有以 '### This is a' 或 '### Test case' 开头的行（请缩进），这样它就永远"
     "不会被当作标题行\n"
     "输出源代码时使用真实的换行。所有字符都要原样保留。\n"
@@ -521,7 +540,11 @@ FORMAT_FIX_PROMPT = (
     "'### This is a new img file:', '### This is a file deletion:' or "
     "'### This is a file move:'.\n"
     "Every code window must open with a bare ``` line, and its header must be "
-    "the next line, inside the window (not on the ``` line, not above it), e.g.\n"
+    "the next line, inside the window (not on the ``` line, not above it). When "
+    "the file's content itself has lines starting with ``` (e.g. a Markdown file "
+    "with code blocks), open AND close that window with 4 backticks ```` instead, "
+    "or the first ``` line in the content ends the window and cuts the file off. "
+    "E.g.\n"
     "```\n"
     "### This is a newfile code:utils/helpers.py\n"
     "''' README '''\n"
@@ -925,7 +948,16 @@ REPLY FORMAT
 ''' README: what this part is / what changed '''
 ...code...
 ```
-- content with a line starting with ``` needs a longer fence (````); never start a content line with "### This is a" or "### Test case" (indent it)
+- LONGER FENCE: when a file's content has lines starting with ``` (a Markdown file with code blocks, docs, prompts), open AND close its window with 4 backticks ````. A ``` line inside a ``` window ENDS the window right there: the file is cut off at that line and everything after it is lost. Example:
+````
+### This is a modified code:docs/setup.md
+''' README: how to build '''
+# Setup
+```bash
+dotnet build
+```
+````
+- never start a content line with "### This is a" or "### Test case" (indent it)
 - paths are relative to the project folder; real line breaks; every character exactly as meant
 - under every code header put a README as ''' ... ''' (it is not written into the file); test windows have none
 
@@ -977,7 +1009,7 @@ WEB (.html .css browser .js): a static site served from the project folder and o
 GO (.go): a module with go.mod (standard library unless the task names a module; never write go.sum); a package = a folder, imported as module path + folder (the module path comes with the project state); the program run is the package main folder with func main(); go build ./... must pass; unused imports/variables are errors; return error values, no os.Exit/log.Fatal outside main; input ends when bufio.Scanner.Scan() is false - stop then; all titles are top level: [function|struct|interface|type, n] and [method, Receiver.n] (never nested: [[method, Cache.Get]]); [[imports]] = the whole import block (modified = send it complete); const/var blocks and init() need a whole-file rewrite; test = file of package autotest with func TestXxx(t *testing.T) and t.Errorf("expected %v, got %v", want, got), run as go test -v <file> from the project folder: import project packages by path, exported names only (package main cannot be imported)
 LEAN 4 (.lean): titles [def|theorem|structure|instance|..., n] (lemma = theorem), everything inside namespace X ... end X is nested under [namespace, X], [[imports]] = after the last import; checked with lake build (Lake project) or lean <file>; no test windows
 LATEX (.tex): titles from the document hierarchy: [section, title], [subsection, title], environments [theorem, name] or untitled [proof]; a replaced node includes its \\\\section{...} line or \\\\begin...\\\\end; %%%[] appends at the end of the document body; layout: article 12pt with inputenc, amsmath, amssymb, amsthm, geometry (margin 1in) and the environments theorem, definition, lemma, example, remark, proof (numbered per section); no text outside an environment; start every section and environment with a short [tag] or {tag} saying what is inside; concise; never compiled
-MARKDOWN (.md) / TEXT (.txt): whole files only (newfile; modified = the complete file; added = text appended at the end); Markdown is GitHub-flavoured: one # title, headings in order, fenced code with a language; text uses no Markdown and keeps the file's layout
+MARKDOWN (.md) / TEXT (.txt): whole files only (newfile; modified = the complete file; added = text appended at the end); Markdown is GitHub-flavoured: one # title, headings in order, fenced code with a language (so a .md file with code blocks always goes in a 4-backtick ```` window, see LONGER FENCE); text uses no Markdown and keeps the file's layout
 """ + IMAGE_PROMPT + FILE_OPS_PROMPT
 
 COMBINED_AGENT_PROMPT_ZH = COMBINED_MARK + """（适用于所有文件类型）- 本对话接下来都使用它。所有 ### 标题行、''' README '''、%%%、[kind, name] 都保持英文原样（程序会读取它们）。
@@ -991,7 +1023,16 @@ COMBINED_AGENT_PROMPT_ZH = COMBINED_MARK + """（适用于所有文件类型）-
 ''' README: 这部分是什么 / 改了什么 '''
 ...code...
 ```
-- 内容中有以 ``` 开头的行时，用更长的围栏（````）；内容行绝不以 "### This is a" 或 "### Test case" 开头（请缩进）
+- 更长的围栏（LONGER FENCE）：当文件内容中有以 ``` 开头的行时（带代码块的 Markdown 文件、文档、提示词），这个窗口的开始和结束都必须用 4 个反引号 ````。``` 窗口里的一行 ``` 会在那里结束窗口：文件在这一行被截断，后面的内容全部丢失。例如：
+````
+### This is a modified code:docs/setup.md
+''' README: 如何构建 '''
+# Setup
+```bash
+dotnet build
+```
+````
+- 内容行绝不以 "### This is a" 或 "### Test case" 开头（请缩进）
 - 路径相对于项目文件夹；使用真实换行；字符原样保留
 - 每个代码标题行下先写 ''' ... ''' README（不会写入文件）；测试窗口不需要
 
@@ -1043,5 +1084,5 @@ WEB (.html .css 浏览器 .js)：静态网站，从项目文件夹提供并在�
 GO (.go)：带 go.mod 的模块（除非任务指定模块，否则只用标准库；绝不写 go.sum）；一个包 = 一个文件夹，以模块路径 + 文件夹导入（模块路径随项目状态给出）；被运行的程序是带 func main() 的 package main 文件夹；go build ./... 必须通过；未使用的导入/变量是错误；返回 error 值，main 之外不要 os.Exit/log.Fatal；bufio.Scanner.Scan() 为 false 即输入结束 - 此时退出；所有标题都是顶层：[function|struct|interface|type, n] 和 [method, Receiver.n]（绝不嵌套：[[method, Cache.Get]]）；[[imports]] = 整个 import 块（modified 要发送完整块）；const/var 块和 init() 需整文件重写；测试 = package autotest 的文件，含 func TestXxx(t *testing.T) 和 t.Errorf("expected %v, got %v", want, got)，从项目文件夹以 go test -v <file> 运行：按路径导入项目包，只用导出名（package main 不能导入）
 LEAN 4 (.lean)：标题 [def|theorem|structure|instance|..., n]（lemma = theorem），namespace X ... end X 中的内容都嵌套在 [namespace, X] 下，[[imports]] = 最后一个 import 之后；用 lake build（Lake 项目）或 lean <file> 检查；没有测试窗口
 LATEX (.tex)：标题来自文档层级：[section, 标题]、[subsection, 标题]、环境 [theorem, 名称] 或无标题的 [proof]；替换的节点包含其 \\\\section{...} 行或 \\\\begin...\\\\end；%%%[] 追加到正文末尾；版式：article 12pt，使用 inputenc、amsmath、amssymb、amsthm、geometry（页边距 1in），以及 theorem、definition、lemma、example、remark、proof 环境（按 section 编号）；文字不要放在环境之外；每个 section 和环境开头写一个简短的 [标签] 或 {标签} 说明内容；简洁；不会被编译
-MARKDOWN (.md) / 文本 (.txt)：只能整文件修改（newfile；modified = 完整文件；added = 追加到末尾）；Markdown 用 GitHub 风格：一个 # 标题、标题层级按顺序、代码块写明语言；文本不用 Markdown，保持文件原有版式
+MARKDOWN (.md) / 文本 (.txt)：只能整文件修改（newfile；modified = 完整文件；added = 追加到末尾）；Markdown 用 GitHub 风格：一个 # 标题、标题层级按顺序、代码块写明语言（所以带代码块的 .md 文件总是放在 4 个反引号的 ```` 窗口中，见 LONGER FENCE）；文本不用 Markdown，保持文件原有版式
 """ + IMAGE_PROMPT_ZH + FILE_OPS_PROMPT_ZH

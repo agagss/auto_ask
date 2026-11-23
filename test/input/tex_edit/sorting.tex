@@ -1,0 +1,41 @@
+\documentclass[12pt]{article}
+
+% Packages
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{geometry}
+
+\geometry{margin=1in}
+
+% Theorem environments
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{definition}{Definition}[section]
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{example}{Example}[section]
+\newtheorem{remark}{Remark}[section]
+
+\begin{document}
+
+\section{Comparison Sorting}
+
+\begin{definition}[Comparison sort]
+A sorting algorithm that reads the input only by comparing pairs of elements.
+\end{definition}
+
+\begin{theorem}[Lower bound]
+Every comparison sort needs $\Omega(n)$ comparisons in the worst case.
+\end{theorem}
+
+\subsection{Merge Sort}
+
+\begin{definition}[Merge sort]
+Split the list in two halves, sort each half recursively, then merge them.
+\end{definition}
+
+\begin{theorem}[Running time of merge sort]
+Merge sort runs in $O(n \log n)$ time on every input.
+\end{theorem}
+
+\end{document}
