@@ -1,38 +1,24 @@
-import ast
 import asyncio
-import json
 import re
-import subprocess
-import sys
-from urllib.parse import urlparse
-from abc import ABC, abstractmethod
 from pathlib import Path
-from time import sleep
-from playwright.async_api import async_playwright
-from contextlib import ExitStack, contextmanager
 
 from .llm_session import ChatSession
-
-@contextmanager
-def flat_named(path: Path, name: str):
-    """
-    Inputs: path (Path) - the real file; name (str) - flat name, e.g. 'aa__bb__c.txt'.
-    Output: yields the Path under the flat name (same folder); always renames
-    back to the original name on exit, even if the upload fails.
-    Raises FileExistsError if the flat name is already taken.
-    """
-    tmp = path.with_name(name)
-    if tmp.exists() and tmp != path:
-        raise FileExistsError(tmp)
-    path.rename(tmp)
-    try:
-        yield tmp
-    finally:
-        tmp.rename(path)
 
 class ClaudeSession(ChatSession):
     BASE_URL = "https://claude.ai"
     NEW_CHAT_URL = "https://claude.ai/new"
+    START_URL = NEW_CHAT_URL
+    HOST = "claude.ai"
+    LOGIN_ALWAYS = True               # claude.ai has no guest mode
+
+    # A chat's address: https://claude.ai/chat/<id>.
+    CHAT_ID_RE = re.compile(r"/chat/([^/]+)")
+    CHAT_URL_PATH = "/chat/{id}"
+
+    DEFAULT_DEBUG_PORT = 9223         # ChatGPTSession uses 9222, so both can run together
+    # Its own profile, so it never locks out ChatGPT's Chrome (or the other way round);
+    # made once as a copy of ChatGPT's (ChatSession._seed_profile), keeping its sign-ins.
+    PROFILE_DIR_NAME = "playwright-chrome-claude"
 
     NEW_TURN_TIMEOUT_SEC = 300       # wait for the reply to the sent prompt to start
     RESPONSE_TIMEOUT_MS = 900000     # wait for that reply to finish
@@ -44,6 +30,7 @@ class ClaudeSession(ChatSession):
         "[contenteditable='true'][role='textbox']",
         "fieldset div[contenteditable='true']",
     ]
+    COMPOSER_PICK = "last"
 
     SEND_BUTTON_SELECTORS = [
         "button[aria-label='Send message']",
@@ -55,10 +42,14 @@ class ClaudeSession(ChatSession):
         "button[aria-label*='Stop']",
     ]
 
+    # New layout: the reply's action bar is div[data-testid='message-actions']
+    # (role=toolbar) and its Copy button has only aria-label="Copy" (no testid).
     COPY_BUTTON_SELECTORS = [
+        "[data-testid='message-actions'] button[aria-label='Copy']",
         "button[data-testid='action-bar-copy']",
         "button[aria-label='Copy']",
     ]
+    MESSAGE_ACTIONS = "[data-testid='message-actions']"
 
     # One element per reply; data-is-streaming is "true" while generating. A turn
     # holding a user message is never counted, so reply number k is the k-th match.
@@ -67,12 +58,22 @@ class ClaudeSession(ChatSession):
     # that shows none of these was deleted or not found.
     HISTORY_SELECTOR = "[data-is-streaming], [data-testid='user-message']"
 
+    # The reply = the first reply after your last message (wait_reply_after_prompt).
+    USER_MSG_SELECTOR = "[data-testid='user-message']"
+    REPLY_MSG_SELECTOR = MESSAGE_SELECTOR
+    # The reply's own Copy button, in its action bar (code-block buttons are "Copy to
+    # clipboard", never matched). There, with no Stop button = the reply is done.
+    REPLY_COPY_SELECTOR = ("[data-testid='message-actions'] button[aria-label='Copy'], "
+                           "button[data-testid='action-bar-copy']")
+    STOP_BUTTON_APPEAR_TIMEOUT_MS = 10000   # after sending: give Stop this long to show up
+    SEND_CONFIRM_SEC = 60                   # wait for proof that the prompt went out
+
     def __init__(
         self,
         headless: bool = False,
         login_to_claude: bool = False,
         profile_dir: str | Path | None = None,
-        debug_port: int = 9223,  # ChatGPTSession uses 9222, so both can run together
+        debug_port: int | None = None,
         agent_skill: str | None = None,
         chat_title: str | None = None,
         login_wait_sec: int = 300,
@@ -84,14 +85,14 @@ class ClaudeSession(ChatSession):
         """
         Inputs: headless (bool), login_to_claude (bool, True = launch Chrome
         with a persistent profile and attach over CDP so the login survives),
-        profile_dir (str|Path|None), debug_port (int), agent_skill (str|None),
-        chat_title (str|None), login_wait_sec (int, manual-login wait),
-        project_name (str|None) - project mode: run the chat inside the
-        claude.ai project of this name (found or created, see open_project_chat);
-        project_sync (list[str]|None) - expand_patterns patterns of the files
-        uploaded to that project first; project_sync_root (str|Path|None) -
-        folder the patterns are relative to (None = current folder);
-        project_sync_exclude (list[str]|None) - names/globs never synced
+        profile_dir (str|Path|None), debug_port (int|None, None = 9223),
+        agent_skill (str|None), chat_title (str|None), login_wait_sec (int,
+        manual-login wait), project_name (str|None) - project mode: run the chat
+        inside the claude.ai project of this name (found or created, see
+        open_project_chat); project_sync (list[str]|None) - expand_patterns patterns
+        of the files uploaded to that project first; project_sync_root
+        (str|Path|None) - folder the patterns are relative to (None = current
+        folder); project_sync_exclude (list[str]|None) - names/globs never synced
         (None = SEARCH_SKIP_DIRS).
         Output: None (configures the instance).
         """
@@ -99,19 +100,11 @@ class ClaudeSession(ChatSession):
             headless=headless,
             agent_skill=agent_skill,
             chat_title=chat_title,
+            login=login_to_claude,
+            profile_dir=profile_dir,
+            debug_port=debug_port,
         )
-
-        self.login_to_claude = login_to_claude
-
-        self.profile_dir = (
-            Path(profile_dir)
-            if profile_dir
-            else Path.home() / ".config" / "playwright-chrome"
-        )
-
-        self.debug_port = debug_port
         self.login_wait_sec = login_wait_sec
-        self.chrome_process = None
 
         # Project mode (None = normal chats).
         self.project_name = " ".join((project_name or "").split()) or None
@@ -124,31 +117,14 @@ class ClaudeSession(ChatSession):
     async def _initialize_provider(self):
         """
         Inputs: none.
-        Output: None. Starts Playwright, opens claude.ai (persistent Chrome
-        over CDP if login_to_claude, else a fresh Chromium; both honour
-        self.headless) and waits for login (_wait_for_login).
-        In project mode it then finds/creates the project, syncs the files and
-        leaves the page on the project, ready for a new chat (open_project_chat).
+        Output: None. Opens claude.ai and waits for the sign-in
+        (ChatSession._initialize_provider), gives the page a moment (logging in may
+        reload it into a different layout), then in project mode finds/creates the
+        project, syncs the files and leaves the page on the project, ready for a new
+        chat (open_project_chat).
         """
-        await self.open_browser(
-            login=self.login_to_claude,
-            host="claude.ai",
-            tag="Claude",
-        )
-
-        print("[Claude] Navigating to Claude...")
-
-        await self.page.goto(
-            self.NEW_CHAT_URL,
-            wait_until="domcontentloaded",
-        )
-
-        await self._wait_for_login()
-        print("[Claude] Session active.")
-
-        # Logging in may reload the page into a different layout.
+        await super()._initialize_provider()
         await self.page.wait_for_timeout(1500)
-
         if self.project_name:
             await self.open_project_chat()
 
@@ -176,38 +152,6 @@ class ClaudeSession(ChatSession):
 
         return False
 
-    async def get_composer(self):
-        """
-        Inputs: none.
-        Output: Playwright Locator of the visible message composer.
-        Raises RuntimeError if none is found.
-        """
-        self.ensure_running()
-
-        last_error = None
-
-        for selector in self.COMPOSER_SELECTORS:
-            try:
-                locator = self.page.locator(selector).last
-
-                await locator.wait_for(
-                    state="visible",
-                    timeout=5000,
-                )
-
-                print(f"[Claude] Composer found: {selector}")
-
-                return locator
-
-            except Exception as exc:
-                last_error = exc
-
-        raise RuntimeError(
-            "Claude composer not found. "
-            f"Current URL: {self.page.url}. "
-            f"Last error: {last_error}"
-        )
-
     async def send_prompt(self, prompt_text: str) -> str:
         """
         Inputs: prompt_text (str).
@@ -218,47 +162,26 @@ class ClaudeSession(ChatSession):
         """
         self.ensure_running()
 
-        # Wait until the composer is visible and editable again.
         composer = await self.get_composer()
-
-        for _ in range(60):
-            try:
-                if (
-                    await composer.is_visible()
-                    and await composer.is_editable()
-                ):
-                    break
-            except Exception:
-                pass
-
-            await asyncio.sleep(1)
-        else:
-            raise RuntimeError(
-                "Claude composer did not become ready for the next prompt."
-            )
+        await self.wait_composer_ready(composer)
 
         print("[Claude] Prompt length:", len(prompt_text))
 
         # The reply to this prompt is reply number index + 1 on the page.
         index = await self.reply_slot(self.MESSAGE_SELECTOR, "reply")
 
-        # Insert the complete prompt. fill() focuses the composer and replaces what is
-        # in it, so no click / Ctrl+A / Backspace is needed.
+        # Insert the complete prompt (ChatSession._insert_prompt: chunked paste; it
+        # clears the composer first and raises if the prompt did not land, so no
+        # separate check, which could block 30 s on a frozen page, is needed).
         composer = await self._insert_prompt(composer, prompt_text)
-
-        # Verify Playwright actually put the prompt into the editor.
-        current_text = await composer.inner_text()
-
-        if not current_text.strip():
-            raise RuntimeError(
-                "Prompt was not inserted into the Claude composer."
-            )
 
         print("[Claude] Prompt filled.")
 
-
         # check pause (after fill, before clicking send)
         await self.pause_before_next_send(composer)
+
+        # Your messages already in the page: none of them is this prompt.
+        before = await self.mark_old_prompts()
 
         sent = False
 
@@ -284,62 +207,130 @@ class ClaudeSession(ChatSession):
 
         print(f"[Claude] Prompt submitted; waiting for reply #{index + 1}.")
 
-        # Wait for this prompt's reply to appear (it streams from then on).
+        async def prompt_shown() -> bool:
+            """Inputs: none. Output: bool - more messages of yours than before the send."""
+            return await self._count(self.USER_MSG_SELECTOR) > before
+
+        # Proof it went out: the composer emptied (checked first), else Stop / your message.
         try:
-            await self.wait_nth(self.MESSAGE_SELECTOR, index,
-                                self.NEW_TURN_TIMEOUT_SEC * 1000, "the Claude reply")
+            how = await self.wait_prompt_sent(
+                composer, self.SEND_CONFIRM_SEC,
+                also=[("stop button", self._generating), ("your message shown", prompt_shown)],
+                blocked=self._raise_if_blocked)
+        except RuntimeError as exc:
+            raise RuntimeError(f"Claude prompt was not answered: {exc}") from exc
+        print(f"[Claude] Prompt sent ({how}).")
+
+        # The reply = the first reply after your last message (scrolled to the bottom);
+        # done = no Stop button AND its own Copy button is there.
+        try:
+            turn, copy = await self.wait_reply_after_prompt(
+                prompt_text, before, self.REPLY_COPY_SELECTOR,
+                start_timeout_ms=self.NEW_TURN_TIMEOUT_SEC * 1000,
+                timeout_ms=self.RESPONSE_TIMEOUT_MS,
+                appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS,
+                blocked=self._raise_if_blocked, what=f"Claude reply #{index + 1}")
         except RuntimeError as exc:
             raise RuntimeError(f"Claude prompt was not answered: {exc}") from exc
 
-        return await self.get_response(index, prompt_text)
+        return await self.get_response(index, prompt_text, turn=turn, copy=copy)
+
+    # Banners claude.ai shows instead of a reply (length / usage limits, errors).
+    REPLY_BLOCKED_RE = re.compile(
+        r"maximum length|length limit|too long|usage limit|reached your limit|"
+        r"message limit|out of (free )?messages|something went wrong|"
+        r"response was interrupted|capacity constraints",
+        re.I,
+    )
+    RESEND_AFTER_SEC = 20          # prompt still in the composer this long -> click Send again
+
+    async def _composer_text(self, composer) -> str:
+        """
+        Inputs: composer (Locator) - the chat input.
+        Output: str - its current text, stripped ("" if it cannot be read).
+        """
+        try:
+            return (await composer.inner_text(timeout=2000)).strip()
+        except Exception:
+            return ""
+
+    async def _blocking_banner(self) -> str | None:
+        """
+        Inputs: none.
+        Output: str|None - text of a visible alert/banner matching REPLY_BLOCKED_RE
+        (a length/usage limit or an error shown instead of a reply), else None.
+        """
+        loc = self.page.locator(
+            "[role='alert'], [role='status'], [data-testid*='error' i], "
+            "[class*='error' i], [class*='banner' i]"
+        ).filter(has_text=self.REPLY_BLOCKED_RE)
+        try:
+            n = await loc.count()
+            for i in range(n):
+                el = loc.nth(i)
+                if await el.is_visible():
+                    return " ".join((await el.inner_text()).split())[:300]
+        except Exception:
+            pass
+        return None
+
+    async def _raise_if_blocked(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Raises RuntimeError("claude.ai says: ...") when a blocking
+        banner is shown (_blocking_banner), so a limit or an error stops the wait at
+        once instead of timing out.
+        """
+        banner = await self._blocking_banner()
+        if banner:
+            raise RuntimeError(f"claude.ai says: {banner}")
 
     async def get_response(self, index: int | None = None,
-                           prompt_text: str | None = None) -> str:
+                           prompt_text: str | None = None,
+                           turn=None, copy=None) -> str:
         """
-        Inputs: index (int | None) - 0-based index of the reply to read (None = the
-        newest one); prompt_text (str | None) - the prompt it answers, used to make
-        sure the prompt itself was not copied.
-        Output: str — that reply, read through ITS Copy button (clipboard) so code
-        fences survive; falls back to the reply's inner_text. Waits up to
-        RESPONSE_TIMEOUT_MS until that reply stops streaming and no stop button is
-        shown. Sets round_idx to index + 1 (finish_round).
+        Inputs: index (int | None) - 0-based reply number (logging and round_idx;
+        None = the newest reply); prompt_text (str | None) - the prompt it answers,
+        used to make sure the prompt itself was not copied; turn, copy (Locator |
+        None) - the reply and its Copy button found by send_prompt
+        (wait_reply_after_prompt: already finished).
+        Output: str — that reply, read through its Copy button (copy_with_button) so
+        code fences survive; falls back to the reply's text (_read_turn_text).
+        Without `turn` (called on its own): the reply at position index, waited for
+        until no Stop button is shown AND its own Copy button is there
+        (wait_reply_done). The reply is pinned by its data-turn-key before it is
+        read. Sets round_idx to index + 1 (finish_round).
         """
         self.ensure_running()
 
         if index is None:
-            index = max(await self._count(self.MESSAGE_SELECTOR) - 1, 0)
+            index = (self.round_idx if turn is not None
+                     else max(await self._count(self.MESSAGE_SELECTOR) - 1, 0))
 
-        turn = await self.wait_nth(self.MESSAGE_SELECTOR, index,
-                                   self.RESPONSE_TIMEOUT_MS, "the Claude reply")
+        if turn is None:
+            turn = await self.wait_nth(self.MESSAGE_SELECTOR, index,
+                                       self.RESPONSE_TIMEOUT_MS, "the Claude reply")
+            await self.wait_reply_done(turn.locator(self.REPLY_COPY_SELECTOR).first,
+                                       self.RESPONSE_TIMEOUT_MS,
+                                       what=f"Claude reply #{index + 1}")
+        print(f"[Claude] Reply #{index + 1} finished.")
+        await self.refresh_reply_marks()      # the marks again, in case of a redraw
 
-        # Wait for THIS reply to finish streaming, then for the stop button to go.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.RESPONSE_TIMEOUT_MS / 1000
-        while True:
-            self.ensure_running()
+        # Pin the reply by its data-turn-key (div[data-testid='assistant-message']
+        # carries it): nth(index) can point elsewhere or at nothing once claude.ai
+        # re-renders the list, the key stays with this reply.
+        try:
+            key = await turn.get_attribute("data-turn-key", timeout=5000)
+        except Exception:
+            key = None
+        if key:
+            pinned = self.page.locator(f"[data-turn-key='{key}']").first
             try:
-                if await turn.get_attribute("data-is-streaming") == "false":
-                    break
+                await pinned.wait_for(state="attached", timeout=5000)
+                turn = pinned
+                print(f"[Claude] Reply #{index + 1} pinned by data-turn-key.")
             except Exception:
                 pass
-            if loop.time() > deadline:
-                raise RuntimeError(f"Claude reply #{index + 1} was still streaming after "
-                                   f"{self.RESPONSE_TIMEOUT_MS / 1000:.0f}s.")
-            await asyncio.sleep(1)
-        await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS)
-        print(f"[Claude] Reply #{index + 1} finished.")
-
-        await self.page.context.grant_permissions(
-            [
-                "clipboard-read",
-                "clipboard-write",
-            ],
-            origin=self.BASE_URL,
-        )
-
-        await self.page.evaluate(
-            "navigator.clipboard.writeText('')"
-        )
 
         # Hover this reply so its action bar (Copy) is rendered.
         try:
@@ -350,26 +341,26 @@ class ClaudeSession(ChatSession):
 
         # Its Copy button: inside the reply, else (for the newest reply only) the
         # page's last one, which then belongs to it.
-        is_last = await self._count(self.MESSAGE_SELECTOR) == index + 1
+        # "<=": claude.ai may re-render the turn after streaming, so for a moment
+        # fewer turns match; the reply we waited for is then still the newest one.
+        is_last = await self._count(self.MESSAGE_SELECTOR) <= index + 1
         copy_button = None
 
         for selector in self.COPY_BUTTON_SELECTORS:
-            for locator in ([turn.locator(selector).last]
+            for locator in (([copy] if copy is not None else [])
+                            + [turn.locator(selector).last]
+                            # The action bar may sit after the turn instead of in it:
+                            # take the first toolbar following the reply (newest only,
+                            # so it cannot be a later reply's toolbar).
+                            + ([turn.locator(
+                                f"xpath=following::*[@data-testid='message-actions'][1]"
+                                f"//button[@aria-label='Copy']").first] if is_last else [])
                             + ([self.page.locator(selector).last] if is_last else [])):
                 try:
-                    await locator.wait_for(
-                        state="visible",
-                        timeout=5000,
-                    )
-
+                    await locator.wait_for(state="visible", timeout=5000)
                     copy_button = locator
-
-                    print(
-                        f"[Claude] Copy button found: {selector}"
-                    )
-
+                    print(f"[Claude] Copy button found: {selector}")
                     break
-
                 except Exception:
                     continue
             if copy_button is not None:
@@ -377,18 +368,7 @@ class ClaudeSession(ChatSession):
 
         text = ""
         if copy_button is not None:
-            await self.settle_before_copy(f"reply #{index + 1}")
-            await copy_button.click(force=True)
-
-            for _ in range(50):
-                text = (await self.page.evaluate(
-                    "navigator.clipboard.readText()"
-                )).strip()
-
-                if text:
-                    break
-
-                await asyncio.sleep(0.1)
+            text = await self.copy_with_button(copy_button, f"reply #{index + 1}")
 
         if not text:
             print(
@@ -396,7 +376,7 @@ class ClaudeSession(ChatSession):
                 "falling back to inner_text."
             )
 
-            text = (await turn.inner_text()).strip()
+            text = await self._read_turn_text(turn, index)
 
             if not text:
                 raise RuntimeError(
@@ -412,165 +392,57 @@ class ClaudeSession(ChatSession):
         self.finish_round(index)
         return text
 
-    async def ensure_chat(self, chat_title: str) -> bool:
+    async def _read_turn_text(self, turn, index: int) -> str:
         """
-        Inputs: chat_title (str).
-        Output: bool — True. Clicks the sidebar chat whose text equals
-        chat_title, otherwise stays on the current new chat.
+        Inputs: turn (Locator) - the reply located while it streamed; index (int)
+        - its 0-based reply index.
+        Output: str - the reply's visible text, stripped ("" if none found).
+        claude.ai can replace a reply's element once it finishes, which leaves
+        `turn` (nth(index)) pointing at nothing and inner_text() hanging 30 s.
+        So: try `turn` for 5 s; then wait up to 10 s for nth(index) to come back;
+        then take the newest matching reply; then the newest [data-is-streaming]
+        element of any kind. Prints which one was used.
         """
-        self.ensure_running()
-
-        if not await self.is_logged_in():
-            return True
-
-        print(f"[Claude] Looking for chat: '{chat_title}'")
-
-        links = self.page.locator("a[href^='/chat/']")
-
-        try:
-            await links.first.wait_for(
-                state="attached",
-                timeout=5000,
-            )
-        except Exception:
-            pass
-
-        for i in range(await links.count()):
-            candidate = links.nth(i)
-
+        async def grab(loc, what, timeout):
             try:
-                text = (await candidate.inner_text()).strip()
-
-                if text == chat_title and await candidate.is_visible():
-                    print(f"[Claude] Resuming chat: '{chat_title}'")
-
-                    await candidate.click()
-                    await self.page.wait_for_timeout(500)
-
-                    return True
-
+                await loc.wait_for(state="attached", timeout=timeout)
+                t = (await loc.inner_text(timeout=5000)).strip()
+                if t:
+                    print(f"[Claude] Reply #{index + 1} read from {what}.")
+                return t
             except Exception:
-                continue
+                return ""
 
-        print(f"[Claude] Chat '{chat_title}' not found.")
-        print("[Claude] Using the current new chat.")
+        text = await grab(turn, "its own element", 5000)
+        if text:
+            return text
 
-        return True
+        count = await self._count(self.MESSAGE_SELECTOR)
+        print(f"[Claude] Reply #{index + 1} element is gone ({count} replies match "
+              f"now); looking for it again.")
+        msgs = self.page.locator(self.MESSAGE_SELECTOR)
+        text = await grab(msgs.nth(index), "a re-rendered element", 10000)
+        if text:
+            return text
+        if count:
+            text = await grab(msgs.last, "the newest reply", 3000)
+            if text:
+                return text
+        return await grab(self.page.locator("[data-is-streaming]").last,
+                          "the newest message turn", 3000)
 
     async def _resume_chat(self, chat_title: str) -> bool:
         """
         Inputs: chat_title (str).
-        Output: bool — True if log/<chat_title>/meta.json held a valid
-        conversation id and the page navigated to it; False otherwise.
-        Always False in project mode: every project run starts a new chat
-        inside the project (the page is already on the project).
+        Output: bool — as ChatSession._resume_chat, but always False in project
+        mode: every project run starts a new chat inside the project (the page is
+        already on the project).
         """
-        self.ensure_running()
-
         if self.project_name:
             print(f"[Claude] Project mode: starting a new chat in project "
                   f"'{self.project_name}'.")
             return False
-
-        meta_file = Path("log") / chat_title / "meta.json"
-
-        if not meta_file.exists():
-            print(
-                f"[Claude] No saved chat found for '{chat_title}'."
-            )
-            return False
-
-        try:
-            with open(meta_file, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-
-            urlid = meta.get("urlid")
-
-            if not urlid:
-                print(
-                    f"[Claude] No conversation ID found for "
-                    f"'{chat_title}'."
-                )
-                return False
-
-            url = f"{self.BASE_URL}/chat/{urlid}"
-
-            print(
-                f"[Claude] Resuming chat '{chat_title}': {url}"
-            )
-
-            await self.page.goto(url)
-            await self.page.wait_for_load_state("domcontentloaded")
-            # Give a deleted chat time to redirect away (see CHECK_REDIRECT_TIMEOUT_MS).
-            await self.page.wait_for_timeout(self.CHECK_REDIRECT_TIMEOUT_MS)
-
-            if f"/chat/{urlid}" in self.page.url:
-                print(f"[Claude] Chat '{chat_title}' resumed.")
-                return True
-
-            print(
-                f"[Claude] Saved chat '{chat_title}' "
-                f"is no longer valid."
-            )
-            return False
-
-        except (OSError, json.JSONDecodeError) as e:
-            print(
-                f"[Claude] Could not resume chat '{chat_title}': {e}"
-            )
-            return False
-
-    async def _save_chat_token(self, chat_title: str) -> bool:
-        """
-        Inputs: chat_title (str).
-        Output: bool — True if the conversation id from the current URL (and
-        round_idx) was written to log/<chat_title>/meta.json.
-        """
-        self.ensure_running()
-
-        current_url = self.page.url
-
-        if "/chat/" not in current_url:
-            print("[Claude] No conversation ID in current URL.")
-            return False
-
-        urlid = current_url.split("/chat/", 1)[1].split("/", 1)[0]
-        urlid = urlid.split("?", 1)[0]
-
-        if not urlid:
-            print("[Claude] Could not determine conversation ID.")
-            return False
-
-        meta_dir = Path("log") / chat_title
-        meta_file = meta_dir / "meta.json"
-
-        try:
-            meta_dir.mkdir(parents=True, exist_ok=True)
-
-            meta = {}
-
-            if meta_file.exists():
-                try:
-                    with open(meta_file, "r", encoding="utf-8") as f:
-                        meta = json.load(f)
-                except json.JSONDecodeError:
-                    pass
-
-            meta["urlid"] = urlid
-            meta["round_idx"] = self.round_idx
-
-            with open(meta_file, "w", encoding="utf-8") as f:
-                json.dump(meta, f, indent=4)
-
-            print(
-                f"[Claude] Saved chat '{chat_title}' "
-                f"with ID '{urlid}'."
-            )
-            return True
-
-        except OSError as e:
-            print(f"[Claude] Could not save chat token: {e}")
-            return False
+        return await super()._resume_chat(chat_title)
 
 
 
@@ -764,9 +636,13 @@ class ClaudeSession(ChatSession):
     # sync project
     # --------------------------
     SUPPORTS_PROJECT_FILES = True
-    PROJECT_FILE_EXTS = (".py", ".txt", ".md", ".json", ".csv", ".tex", ".cs", ".js", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".pdf")
+    PROJECT_FILE_EXTS = ChatSession.TEXT_PROJECT_EXTS
 
     PROJECT_UPLOAD_INPUT = "input[data-testid='project-doc-upload']"
+    # Empty project: no "Show files/context" button yet, only "Add files", whose
+    # menu is: Upload from device > / Add text content / GitHub.
+    PROJECT_ADD_FILES = "button[aria-label='Add files']"
+    PROJECT_UPLOAD_FROM_DEVICE = re.compile(r"^\s*upload from device\s*$", re.I)
     # Any of these opens the project's file list (claude.ai has used both layouts).
     PROJECT_SHOW_FILES = (
         "button[aria-label='Show files']",     # older layout: "Files" dialog
@@ -783,12 +659,6 @@ class ClaudeSession(ChatSession):
         "[role='region'][aria-label='Context files'] tbody > tr > td:first-child > button[aria-label]",
     )
 
-    PROJECT_ADD_SOURCES = (
-        "section[data-chatgpt-file-drop-target='true'] "
-        "button:has-text('Add sources')"
-    )
-
-    PROJECT_UPLOAD_INPUT = "input[data-testid='project-doc-upload']"
     # The project's file list, recognised by what it holds first (the upload
     # input, the "Context files" table) and by its heading only as a fallback,
     # because the heading text and level change between layouts.
@@ -799,30 +669,35 @@ class ClaudeSession(ChatSession):
     )
     # The same list when it opens as a side panel instead of a [role=dialog].
     PROJECT_FILES_PANEL = "[role='region'][aria-label='Context files']"
-    PROJECT_DIALOG_CLOSE = "button[aria-label='Close']"
     # A folder row's name button is labelled "Open folder <name>", not a filename.
     PROJECT_FOLDER_LABEL_PREFIX = "Open folder "
 
     async def _open_project_files(self, project_url):
         """
         Inputs: project_url (str|None) - project page to open (None = current page).
-        Output: None. Opens the project, clicks whichever PROJECT_SHOW_FILES button
-        the page has ('Show files' or 'Show context') and waits for the
-        Files/Context dialog. Raises RuntimeError if neither button or the
-        dialog appears.
+        Output: None, or False for an empty project (only "Add files" is shown, so
+        there is no list to open yet). Opens the project, clicks whichever
+        PROJECT_SHOW_FILES button the page has ('Show files' or 'Show context') and
+        waits for the Files/Context dialog. Raises RuntimeError if neither button
+        or the dialog appears.
         """
         if project_url:
             await self.page.goto(project_url, wait_until="domcontentloaded")
             await self.page.wait_for_timeout(1500)
 
-        # One CSS union: waits for whichever layout shows up, no serial timeouts.
+        # One CSS union: waits for the files button OR the empty-project "Add files".
         button = self.page.locator(", ".join(self.PROJECT_SHOW_FILES)).first
+        either = self.page.locator(
+            ", ".join(self.PROJECT_SHOW_FILES + (self.PROJECT_ADD_FILES,))).first
         try:
-            await button.wait_for(state="visible", timeout=15000)
+            await either.wait_for(state="visible", timeout=15000)
         except Exception as e:
             raise RuntimeError(
                 f"[Claude] No project files button found (tried {self.PROJECT_SHOW_FILES}): {e}"
             )
+        if not await button.is_visible():
+            print("[Claude] Project has no files yet (only 'Add files' is shown).")
+            return False
         label = await button.get_attribute("aria-label")
         opened = self.page.locator(f"{self.PROJECT_DIALOG}, {self.PROJECT_FILES_PANEL}").first
 
@@ -890,21 +765,88 @@ class ClaudeSession(ChatSession):
                          f"heading={p['heading']!r} upload_input={p['upload']}")
         return "\n".join(lines)
 
+    async def _upload_first_project_file(self, item):
+        """
+        Inputs: item - one (remote_name, local_path) pair.
+        Output: None. Empty-project path: clicks 'Add files' -> 'Upload from device'
+        (and the submenu's file entry if one opens), feeds the file chooser this one
+        file, then waits until the normal Show files/context button appears.
+        Raises RuntimeError if the menu, chooser or button never appears.
+        """
+        name = item[0]
+        payload = self._upload_payload([item])[0]
+
+        await self.page.locator(self.PROJECT_ADD_FILES).first.click()
+        device = self.page.get_by_role("menuitem", name=self.PROJECT_UPLOAD_FROM_DEVICE).first
+        try:
+            await device.wait_for(state="visible", timeout=5000)
+        except Exception as e:
+            raise RuntimeError(f"[Claude] 'Add files' menu has no 'Upload from device': {e}")
+
+        chooser = asyncio.ensure_future(
+            self.page.wait_for_event("filechooser", timeout=15000))
+        await device.click()
+        await self.page.wait_for_timeout(800)
+        if not chooser.done():
+            # "Upload from device" has a submenu (aria-haspopup): pick its file entry.
+            sub = (self.page.get_by_role("menuitem")
+                   .filter(has_text=re.compile(r"file", re.I))
+                   .filter(has_not_text=re.compile(r"folder", re.I))).last
+            if await sub.count():
+                await sub.click()
+        try:
+            fc = await chooser
+        except Exception as e:
+            await self.page.keyboard.press("Escape")
+            raise RuntimeError(f"[Claude] 'Upload from device' opened no file chooser: {e}")
+        await fc.set_files(payload)
+        print(f"[Claude] First project file uploaded via 'Add files': {name}")
+
+        try:
+            await self.page.locator(", ".join(self.PROJECT_SHOW_FILES)).first.wait_for(
+                state="visible", timeout=30000)
+        except Exception as e:
+            raise RuntimeError(
+                f"[Claude] Uploaded {name} but no files button appeared: {e}\n"
+                + await self._describe_open_panels())
+
     async def _upload_project_files(self, items):
         """
         Inputs: items - (remote_name, local_path) pairs.
         Output: None. Uploads to PROJECT FILES only: assumes the Files dialog is
         open (see _open_project_files), sets the dialog's own hidden input
-        (data-testid=project-doc-upload) and never touches the chat composer.
-        Raises RuntimeError if the dialog or its input is missing.
+        (data-testid=project-doc-upload) and never touches the chat composer. An
+        empty project gets its first file through 'Add files'
+        (_upload_first_project_file); empty local files are skipped (claude.ai
+        rejects them). Raises RuntimeError if the dialog or its input is missing.
         """
-        import mimetypes
+        items = list(items)
+        empty = [n for n, p in items if p.stat().st_size == 0]
+        if empty:
+            print(f"[Claude] Skipping empty file(s), claude.ai rejects them: {empty}")
+            items = [(n, p) for n, p in items if p.stat().st_size > 0]
+        if not items:
+            return
+
+        list_open = (await self.page.locator(self.PROJECT_DIALOG).first.is_visible()
+                     or await self.page.locator(self.PROJECT_FILES_PANEL).first.is_visible())
+        if (not list_open
+                and await self.page.locator(self.PROJECT_ADD_FILES).first.is_visible()):
+            await self._upload_first_project_file(items[0])
+            items = items[1:]
+            await self._open_project_files(None)   # the same button again, old method
+            if not items:
+                return
 
         dialog = self.page.locator(self.PROJECT_DIALOG).first
         if await dialog.is_visible():
             inp = dialog.locator(self.PROJECT_UPLOAD_INPUT)
         elif await self.page.locator(self.PROJECT_FILES_PANEL).first.is_visible():
             # Side-panel layout (no [role=dialog]): the page's own project-upload input.
+            inp = self.page.locator(self.PROJECT_UPLOAD_INPUT)
+        elif await self.page.locator("[role='dialog'], [role='region'], aside").filter(
+                has=self.page.locator(self.PROJECT_UPLOAD_INPUT)).first.is_visible():
+            # Empty-project layout: the panel has no "Context files" table yet.
             inp = self.page.locator(self.PROJECT_UPLOAD_INPUT)
         else:
             raise RuntimeError(
@@ -918,13 +860,7 @@ class ClaudeSession(ChatSession):
                 + await self._describe_open_panels()
             )
 
-        payload = [
-            {"name": n,
-            "mimeType": mimetypes.guess_type(n)[0] or "text/plain",
-            "buffer": p.read_bytes()}
-            for n, p in items
-        ]
-
+        payload = self._upload_payload(items)
         for start in range(0, len(payload), 10):
             batch = payload[start:start + 10]
             await inp.set_input_files(batch)
@@ -1023,22 +959,6 @@ class ClaudeSession(ChatSession):
             print(f"[Claude] Deleted project file: {name}")
 
 
-
-    async def stop(self):
-        """
-        Inputs: none.
-        Output: None. Closes Playwright/browser and terminates Chrome.
-        """
-        await super().stop()
-
-        if self.chrome_process:
-            try:
-                self.chrome_process.terminate()
-            except Exception:
-                pass
-
-            self.chrome_process = None
-
     async def delete_current_chat_from_recents(self) -> None:
         """
         Inputs: none.
@@ -1051,16 +971,7 @@ class ClaudeSession(ChatSession):
         page = self.page
 
         # 1. Identify the current conversation from the URL (/chat/<id>).
-        current_url = page.url
-        path_parts = urlparse(current_url).path.strip("/").split("/")
-
-        if len(path_parts) < 2 or path_parts[-2] != "chat" or not path_parts[-1]:
-            raise RuntimeError(
-                "Cannot delete the current conversation: "
-                f"the current URL is not a conversation URL: {current_url}"
-            )
-
-        conversation_id = path_parts[-1]
+        conversation_id = self._current_chat_id()
         print(f"[Claude] Preparing to delete conversation {conversation_id} from Recents.")
 
         # 2. Locate the exact conversation in the sidebar.
@@ -1114,16 +1025,4 @@ class ClaudeSession(ChatSession):
             ) from exc
 
         # 6. Verify it disappeared from Recents.
-        for _ in range(40):
-            try:
-                if await page.locator(link_selector).count() == 0:
-                    print(f"[Claude] Successfully deleted conversation {conversation_id} from Recents.")
-                    return
-            except Exception:
-                pass
-            await asyncio.sleep(0.5)
-
-        raise RuntimeError(
-            "Deletion was requested, but the conversation could not be "
-            f"verified as removed from Recents: {conversation_id}"
-        )
+        await self._wait_link_gone(link_selector, conversation_id)

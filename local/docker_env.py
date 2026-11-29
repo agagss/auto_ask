@@ -21,9 +21,17 @@ With "Run in Docker" (bot.run_in_docker) a code agent's check works like this:
 
   * ensure_image() builds an image from those files: the Dockerfile is generated in
     log/<time>/docker/<kind>-<hash>/ (never in the project) and the image is tagged with a
-    hash of everything that goes into it, so it is only rebuilt when docker/ changes.
-    A file that cannot be read, or a build that fails, is a failed check whose text tells
-    the LLM which docker/ file to fix.
+    hash of everything that goes into it (the runtime version and the apt packages), so
+    it is only rebuilt when those change. A version set in the GUI (bot.docker_versions,
+    "Runtime version: Manual") wins over docker/<lang>-version.txt. A file that cannot
+    be read, or a build that fails, is a failed check whose text tells the LLM which
+    docker/ file to fix.
+  * Python and Node packages are NOT in the image: DockerRunner.install_packages puts
+    docker/requirements.txt (pip --target) and docker/npm-packages.txt (a node_modules)
+    into the runner's cache folder, deps/py-<hash> / deps/npm-<hash>, the hash being the
+    image plus the package list. A folder is made once and reused by every project with
+    the same image and list, so projects that differ only in their packages share one
+    image; the checks get it on PYTHONPATH / NODE_PATH and PATH.
   * DockerRunner is installed into local/safe_run.guarded_run for the check, so every
     build / program / test / test-suite run of the agent becomes one `docker run --rm`:
     the project folder is mounted at the SAME path (every host path the agents pass stays
@@ -86,8 +94,11 @@ AGENT_KINDS = {"PythonAgent": "python", "JsAgent": "javascript", "CppAgent": "cp
                "CSharpAgent": "csharp", "JavaAgent": "java", "GoAgent": "go",
                "LeanAgent": "lean", "WebAgent": "web"}
 
-TEMPLATE_VERSION = "1"              # bump when the Dockerfile templates change
+TEMPLATE_VERSION = "2"              # bump when the Dockerfile templates change
 BUILD_TIMEOUT = 1800                # seconds for one image build (first builds pull a base)
+DEPS_DIR = "deps"                   # in a runner's cache folder: the installed packages
+DEPS_TIMEOUT = 1800                 # seconds for one pip / npm install of a package list
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 PULL_TIMEOUT = 1800
 BUILD_TAIL_CHARS = 3000
 CACHE_ROOT = (Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
@@ -137,8 +148,12 @@ BUILD_FAILED_NOTE = (
 CONTAINER_MEMORY_NOTE = ("\n[runner] The container was killed (exit code 137): most likely "
                          "it used more than {limit} MB of memory.")
 MISSING_HINT = ("\n\n(This check ran in Docker, where nothing is installed automatically: "
-                "add {what} to docker/{file}; the image is rebuilt from docker/ before "
-                "the next check.)")
+                "add {what} to docker/{file}; it is installed from docker/ before the "
+                "next check.)")
+DEPS_FAILED_NOTE = (
+    "The packages in docker/{file} could not be installed for this {label} project, so "
+    "nothing was run. Check the package names and versions there. End of the {tool} "
+    "output:\n{tail}")
 
 # kind -> (pattern whose group 1 names what is missing, docker file, what to add)
 MISSING_PATTERNS = {
@@ -239,19 +254,26 @@ def _lines(path: Path) -> list[str]:
     return out
 
 
-def read_spec(root: str | Path, kind: str) -> tuple[dict, list[str]]:
+def read_spec(root: str | Path, kind: str,
+              versions: dict | None = None) -> tuple[dict, list[str]]:
     """
-    Inputs: root (str | Path) - the project folder; kind (str) - one of IMAGE_KINDS.
+    Inputs: root (str | Path) - the project folder; kind (str) - one of IMAGE_KINDS;
+    versions (dict | None) - {kind: version} set in the GUI (Runtime version: Manual).
     Output: (spec, problems) - spec = {"kind", "version", "apt" (list), "npm" (list),
-    "requirements" (str)} read from root/docker/ (defaults where a file is missing);
-    problems lists every unusable line as "docker/<file>: ...".
+    "requirements" (str), "pinned" (bool: the version came from versions)} read from
+    root/docker/ (defaults where a file is missing); a version in versions is used as it
+    is and the version file is not read; problems lists every unusable line as
+    "docker/<file>: ...".
     """
     folder = Path(root) / DOCKER_DIR
     problems: list[str] = []
     version = DEFAULT_VERSIONS[kind]
     vfile = VERSION_FILES[kind]
-    lines = _lines(folder / vfile)
-    if len(lines) > 1:
+    pinned = str((versions or {}).get(kind) or "").strip()
+    lines = [] if pinned else _lines(folder / vfile)
+    if pinned:
+        version = pinned
+    elif len(lines) > 1:
         problems.append(f"docker/{vfile}: holds {len(lines)} lines; write one version "
                         f"only, e.g. {DEFAULT_VERSIONS[kind]}")
     elif lines and not VERSION_RE.match(lines[0]):
@@ -285,33 +307,57 @@ def read_spec(root: str | Path, kind: str) -> tuple[dict, list[str]]:
         except OSError:
             requirements = ""
     return {"kind": kind, "version": version, "apt": apt, "npm": npm,
-            "requirements": requirements}, problems
+            "requirements": requirements, "pinned": bool(pinned)}, problems
+
+
+def requirement_lines(text: str | None) -> list[str]:
+    """
+    Inputs: text (str | None) - docker/requirements.txt as read by read_spec.
+    Output: list[str] - its requirement lines, stripped, without blank lines and
+    comments (a line starting with #, or the part after " #"); [] = nothing to install.
+    """
+    out = []
+    for raw in (text or "").splitlines():
+        line = re.split(r"\s+#", raw.strip(), maxsplit=1)[0].strip()
+        if line and not line.startswith("#"):
+            out.append(line)
+    return out
+
+
+def package_lists(root: str | Path, kinds) -> tuple[list[str], list[str]]:
+    """
+    Inputs: root (str | Path) - the project folder; kinds (Iterable[str]) - the docker
+    kinds whose checks run in the image.
+    Output: (requirements, npm) - the lines of docker/requirements.txt when "python" is
+    one of them, the entries of docker/npm-packages.txt when "javascript" is; [] when
+    the language is not there or lists nothing. Unusable lines were reported by
+    ensure_image already (read_spec), so they are left out here.
+    """
+    kinds = set(kinds or ())
+    reqs = (requirement_lines(read_spec(root, "python")[0]["requirements"])
+            if "python" in kinds else [])
+    npm = read_spec(root, "javascript")[0]["npm"] if "javascript" in kinds else []
+    return reqs, npm
 
 
 def dockerfile(spec: dict) -> str:
     """
     Inputs: spec (dict) - from read_spec().
     Output: str - the Dockerfile: the language's base image, the apt packages (from
-    apt-packages.list in the build folder), the language's own packages, and a /cache
-    folder every user may write to (it is replaced by the cache mount at run time).
+    apt-packages.list in the build folder), pytest for Python, and a /cache folder every
+    user may write to (it is replaced by the cache mount at run time). Python and Node
+    packages are installed at check time instead (DockerRunner.install_packages).
     """
     kind, v = spec["kind"], spec["version"]
     lines = [f"FROM {BASE_IMAGES[kind].format(v=v)}",
              "ENV DEBIAN_FRONTEND=noninteractive",
-             "COPY apt-packages.list npm-packages.list requirements.txt /tmp/agent/",
+             "COPY apt-packages.list /tmp/agent/",
              "RUN set -e; if [ -s /tmp/agent/apt-packages.list ]; then apt-get update; "
              "xargs -a /tmp/agent/apt-packages.list apt-get install -y --no-install-recommends; "
              "rm -rf /var/lib/apt/lists/*; fi"]
     if kind == "python":
-        lines += ["RUN pip install --no-cache-dir --disable-pip-version-check pytest "
-                  "-r /tmp/agent/requirements.txt",
+        lines += ["RUN pip install --no-cache-dir --disable-pip-version-check pytest",
                   "ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1"]
-    elif kind == "javascript":
-        lines += ["RUN set -e; mkdir -p /opt/node_deps; cd /opt/node_deps; "
-                  "npm init -y >/dev/null; if [ -s /tmp/agent/npm-packages.list ]; then "
-                  "xargs -a /tmp/agent/npm-packages.list npm install --no-audit --no-fund; "
-                  "fi; chmod -R a+rX /opt/node_deps",
-                  "ENV NODE_PATH=/opt/node_deps/node_modules"]
     elif kind == "csharp":
         lines += ["ENV DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 "
                   "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1"]
@@ -376,28 +422,51 @@ def _image_exists(tag: str) -> bool:
     return _run(["docker", "image", "inspect", tag], 60).returncode == 0
 
 
-def ensure_image(kind: str, root: str | Path, work_dir: str | Path) -> tuple[str | None, str]:
+_IMAGE_PATHS: dict[str, str] = {}
+
+
+def image_path(tag: str) -> str:
+    """
+    Inputs: tag (str) - an image name.
+    Output: str - the PATH the image sets (its ENV), remembered per tag; DEFAULT_PATH
+    when it cannot be read. A container started with -e PATH=... loses the image's PATH,
+    so DockerRunner puts this one after the package bin folders.
+    """
+    if tag not in _IMAGE_PATHS:
+        proc = _run(["docker", "image", "inspect", "-f",
+                     "{{range .Config.Env}}{{println .}}{{end}}", tag], 60)
+        found = [line[5:] for line in (proc.stdout or "").splitlines()
+                 if line.startswith("PATH=")] if proc.returncode == 0 else []
+        _IMAGE_PATHS[tag] = (found or [DEFAULT_PATH])[-1]
+    return _IMAGE_PATHS[tag]
+
+
+def ensure_image(kind: str, root: str | Path, work_dir: str | Path,
+                 versions: dict | None = None) -> tuple[str | None, str]:
     """
     Inputs: kind (str) - a docker kind; root (str | Path) - the project folder;
-    work_dir (str | Path) - where build folders go (log/<time>/docker).
+    work_dir (str | Path) - where build folders go (log/<time>/docker); versions (dict |
+    None) - {kind: version} set in the GUI, used instead of docker/<lang>-version.txt.
     Output: (tag, problem) - the image to run in and "", or (None, text for the LLM)
     when docker/ has unusable lines or the build failed; (None, "") for kinds without an
-    image. The image is tagged agent-console-<kind>:<hash of the build files> and only
-    built when that tag is missing. Raises DockerUnavailable when Docker cannot be used.
+    image. The image is tagged agent-console-<kind>:<hash of the build files> (the
+    version and the apt packages, never the Python / Node package lists) and only built
+    when that tag is missing. Raises DockerUnavailable when Docker cannot be used.
     """
     if kind not in IMAGE_KINDS:
         return None, ""
     problem = docker_problem()
     if problem:
         raise DockerUnavailable(problem)
-    spec, problems = read_spec(root, kind)
+    spec, problems = read_spec(root, kind, versions)
     if problems:
         return None, SPEC_PROBLEM_NOTE.format(problems="\n".join(f"- {p}" for p in problems))
+    if spec["pinned"]:
+        print(f"[Docker] {LABELS[kind]} {spec['version']} (set in the GUI; "
+              f"docker/{VERSION_FILES[kind]} is not used).")
 
     files = {"Dockerfile": dockerfile(spec),
-             "apt-packages.list": "".join(f"{p}\n" for p in spec["apt"]),
-             "npm-packages.list": "".join(f"{p}\n" for p in spec["npm"]),
-             "requirements.txt": spec["requirements"]}
+             "apt-packages.list": "".join(f"{p}\n" for p in spec["apt"])}
     digest = hashlib.sha256(TEMPLATE_VERSION.encode())
     for name in sorted(files):
         digest.update(f"\0{name}\0{files[name]}".encode("utf-8"))
@@ -473,6 +542,8 @@ class DockerRunner:
         self.root = Path(root).resolve()
         self.kind = kind
         self.cache = CACHE_ROOT / kind
+        # Container paths added to these variables in every container (install_packages).
+        self.env_paths: dict[str, list[str]] = {"PYTHONPATH": [], "NODE_PATH": [], "PATH": []}
         for sub in ("home", *KIND_DIRS.get(kind, ())):
             (self.cache / sub).mkdir(parents=True, exist_ok=True)
         for rel in KIND_FILES.get(kind, ()):
@@ -485,6 +556,88 @@ class DockerRunner:
     def _inside_mounts(self, path: Path, mounts: list[Path]) -> bool:
         """Inputs: path (Path); mounts (list[Path]). Output: bool - path is one of them or inside one."""
         return any(path == m or m in path.parents for m in mounts)
+
+    def _deps_folder(self, prefix: str, items: list[str], tool: str, file: str, label: str,
+                     install) -> tuple[str | None, str]:
+        """
+        Inputs: prefix (str) - "py" / "npm"; items (list[str]) - the package list; tool,
+        file, label (str) - for the failure note ("pip", "requirements.txt", "Python");
+        install (callable) - install(container folder) -> argument list of the command
+        that installs the list into that (new, empty) folder.
+        Output: (container folder, "") - /cache/deps/<prefix>-<hash>, made now when it
+        was not there yet (into a temporary folder, renamed when the install worked, so a
+        failed or stopped install never leaves a half-filled folder); (None, note for the
+        LLM) when the install failed. The hash covers the image and the list.
+        """
+        digest = hashlib.sha256(f"{self.image}\0{prefix}\0".encode())
+        digest.update("\n".join(items).encode("utf-8"))
+        name = f"{prefix}-{digest.hexdigest()[:16]}"
+        deps = self.cache / DEPS_DIR
+        if (deps / name / ".complete").is_file():
+            return f"/cache/{DEPS_DIR}/{name}", ""
+        tmp = f"{name}.tmp-{os.getpid()}-{next(self._counter)}"
+        (deps / tmp).mkdir(parents=True, exist_ok=True)
+        print(f"[Docker] Installing {len(items)} {label} package(s) from docker/{file} "
+              f"into {deps / name} (once per package list) ...")
+        cmd, _ = self.command(install(f"/cache/{DEPS_DIR}/{tmp}"), cwd=self.cache)
+        proc = _run(cmd, DEPS_TIMEOUT)
+        if proc.returncode != 0:
+            shutil.rmtree(deps / tmp, ignore_errors=True)
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-BUILD_TAIL_CHARS:]
+            print(f"[Docker] Installing the {label} packages failed:\n{tail[-800:]}")
+            return None, DEPS_FAILED_NOTE.format(file=file, label=label, tool=tool, tail=tail)
+        (deps / tmp / ".complete").touch()
+        try:
+            os.replace(deps / tmp, deps / name)
+        except OSError:                       # another run made the same folder meanwhile
+            shutil.rmtree(deps / tmp, ignore_errors=True)
+        return f"/cache/{DEPS_DIR}/{name}", ""
+
+    def install_packages(self, requirements: list[str] | None = None,
+                         npm: list[str] | None = None) -> str:
+        """
+        Inputs: requirements (list[str] | None) - docker/requirements.txt lines
+        (package_lists); npm (list[str] | None) - docker/npm-packages.txt entries.
+        Output: str - "" when they are ready, else the note for the LLM (the install
+        failed). Python packages go into /cache/deps/py-<hash> (pip install --target, so
+        it works with the image's own interpreter and keeps its pytest), Node packages
+        into /cache/deps/npm-<hash>/node_modules; both are made once per image and list
+        (_deps_folder) and added to PYTHONPATH / NODE_PATH and PATH (their bin folders) of
+        every container this runner starts. An empty list installs nothing.
+        """
+        if requirements:
+            folder, problem = self._deps_folder(
+                "py", list(requirements), "pip", "requirements.txt", "Python",
+                lambda out: ["sh", "-c", 'printf "%s\\n" "$@" > "$0/.requirements.txt" && '
+                             'python -m pip install --disable-pip-version-check '
+                             '--no-warn-script-location --target "$0" -r '
+                             '"$0/.requirements.txt"', out, *requirements])
+            if problem:
+                return problem
+            self.env_paths["PYTHONPATH"].append(folder)
+            self.env_paths["PATH"].append(f"{folder}/bin")
+        if npm:
+            folder, problem = self._deps_folder(
+                "npm", list(npm), "npm", "npm-packages.txt", "Node",
+                lambda out: ["sh", "-c", 'cd "$0" && npm init -y >/dev/null && '
+                             'npm install --no-audit --no-fund "$@"', out, *npm])
+            if problem:
+                return problem
+            self.env_paths["NODE_PATH"].append(f"{folder}/node_modules")
+            self.env_paths["PATH"].append(f"{folder}/node_modules/.bin")
+        return ""
+
+    def _extra_env(self) -> dict[str, str]:
+        """
+        Inputs: none.
+        Output: dict - the variables install_packages set up: PYTHONPATH / NODE_PATH
+        (its folders joined with ":") and PATH (its bin folders before the image's own
+        PATH, image_path); only the ones that have folders.
+        """
+        extra = {k: ":".join(v) for k, v in self.env_paths.items() if v and k != "PATH"}
+        if self.env_paths["PATH"]:
+            extra["PATH"] = ":".join([*self.env_paths["PATH"], image_path(self.image)])
+        return extra
 
     def command(self, args, cwd=None, env: dict | None = None, shell: bool = False,
                 max_memory_mb: int = 0, interactive: bool = False) -> tuple[list[str], str]:
@@ -515,7 +668,10 @@ class DockerRunner:
         if first.is_absolute() and not self._inside_mounts(first, mounts):
             cmd[0] = first.name
 
-        name = f"agent-console-{self.kind}-{os.getpid()}-{next(self._counter)}"
+        # Docker allows only [a-zA-Z0-9][a-zA-Z0-9_.-] in a container name; a combined
+        # image's kind ("javascript+python") has a "+", so every other character becomes "_".
+        safe_kind = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self.kind).strip("_.-") or "run"
+        name = f"agent-console-{safe_kind}-{os.getpid()}-{next(self._counter)}"
         docker = ["docker", "run", "--rm", "--init", "--name", name, "--pids-limit", "1024",
                   "-w", str(workdir)]
         for m in mounts:
@@ -531,10 +687,15 @@ class DockerRunner:
         if max_memory_mb:
             docker += ["--memory", f"{int(max_memory_mb)}m",
                        "--memory-swap", f"{int(max_memory_mb)}m"]
+        extra = self._extra_env()
         for key, value in (env or {}).items():
             if (key in SKIP_ENV or key in kind_env or os.environ.get(key) == value
                     or "\n" in str(value)):
                 continue
+            if key in extra:                  # the agent's PYTHONPATH first, then the packages
+                value = ":".join(p for p in (str(value), extra.pop(key)) if p)
+            docker += ["-e", f"{key}={value}"]
+        for key, value in extra.items():
             docker += ["-e", f"{key}={value}"]
         if interactive:
             docker.append("-i")

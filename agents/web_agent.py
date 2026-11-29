@@ -2,6 +2,7 @@ import contextlib
 import functools
 import json
 import re
+import sys
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -273,6 +274,13 @@ class WebAgent(PipelineAgent):
     MAX_CONSOLE_LINES = 40
     CONNECT_TIMEOUT_MS = 60_000           # connecting to the Playwright server in Docker
 
+    # A browser that cannot be started (not downloaded for this Playwright version,
+    # Playwright missing, Docker unusable) is not something the LLM can fix: the check
+    # fails with BROWSER_MISSING_MARK first, which ENV_FAILURE_PATTERNS matches, so the
+    # pipeline stops the run with the install command instead of asking the LLM.
+    BROWSER_MISSING_MARK = "[Web] The browser for the page checks could not be started:"
+    ENV_FAILURE_PATTERNS = (re.compile(r"^" + re.escape(BROWSER_MISSING_MARK), re.MULTILINE),)
+
     NO_ENTRY_MESSAGE = ("No page to open was found in the target folder: add an "
                         "index.html, or a ### Test case window.")
 
@@ -482,8 +490,12 @@ class WebAgent(PipelineAgent):
         try:
             return browser_type.launch(headless=self.headless)
         except Exception as e:
-            raise RuntimeError(f"Could not launch {self.browser_name}: {e}\n"
-                               f"Try: playwright install {self.browser_name}") from e
+            raise RuntimeError(
+                f"Could not launch {self.browser_name}: {e}\n"
+                f"Install it for this Python (the one running Agent Console):\n"
+                f"    {sys.executable} -m playwright install {self.browser_name}\n"
+                "(needed again after every Playwright update), or tick \"Run in Docker\" "
+                "to use the Playwright image instead.") from e
 
     @contextmanager
     def _browser_session(self, root: Path):
@@ -525,8 +537,27 @@ class WebAgent(PipelineAgent):
         if self._find_entry(root, target_path, tests) is None and not tests:
             return super()._check_project(root, target_path, tests, timeout)
         self._test_targets.clear()
-        with self._browser_session(root):
+        session = contextlib.ExitStack()
+        try:
+            session.enter_context(self._browser_session(root))
+        except RuntimeError as e:            # no browser: an environment problem
+            return self._browser_missing(e)
+        with session:
             return super()._check_project(root, target_path, tests, timeout)
+
+    def _browser_missing(self, exc: Exception) -> tuple[bool, str]:
+        """
+        Inputs: exc (Exception) - why the browser could not be started (_open_browser,
+        _browser_session).
+        Output: (False, text) - a failed check (an entry failure in self.last_check)
+        whose text starts with BROWSER_MISSING_MARK and says what to install, so the
+        pipeline ends the run as an environment problem (ENV_FAILURE_PATTERNS) rather
+        than sending it to the LLM or raising.
+        """
+        text = f"{self.BROWSER_MISSING_MARK}\n{exc}"
+        print(f"\n{text}")
+        self.last_check = {"entry_failed": True, "failed_ids": set(), "suite_failed": False}
+        return False, text
 
     def _short(self, text: str) -> str:
         """Inputs: text (str). Output: str - with the local server URL removed ('app.js:3:5')."""

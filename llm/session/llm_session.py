@@ -1,10 +1,14 @@
 import asyncio
+import ast
 from abc import ABC, abstractmethod
 from pathlib import Path
 import json
 from datetime import datetime
 import hashlib
+import uuid
+import mimetypes
 import traceback
+import threading
 import fnmatch
 from collections.abc import Iterable
 from local.script_manager import ScriptRegistry
@@ -22,13 +26,290 @@ from playwright.async_api import async_playwright
 
 from local.reply_protocol import ReplyProtocol
 from local.file_history import FileHistory
-from local.task_checklist import DONE, parse_checklist, split_checklist
 from local import file_outline, table_helper
-from llm.protocols.protocol_mixin import (BASE_AGENT_PROMPT, COMBINED_MARK, SKILL_SETUP_NOTE,
-                                          EMPTY_FOLDER_STRUCTURE, ROUTE_MARK,
-                                          ROUTE_QUESTION, ROUTE_QUESTION_FULL)
+from llm.protocols.protocol_mixin import (BASE_AGENT_PROMPT, LAST_PART_NOTE, SKILL_SETUP_NOTE,
+                                          WAIT_SIGNAL, reminder_prompt)
 from agents.python_agent import PythonAgent
 from agents.latex_agent import LatexAgent
+
+
+# ----------------------------------------------------------------------
+# Task checklist: the LLM's "### This is current task_checklist.json" window
+# ----------------------------------------------------------------------
+# Read from every reply the pipeline uses and kept in memory on the session
+# (ChatSession.task_checklist); meta.json holds it as "checklist" (the current
+# {task: status}) and "checklist_history" (one entry per update). No other file
+# is written. The agents cannot import this module (it imports them), so they
+# reach these helpers through their bot (bot.parse_checklist, bot.new_checklist)
+# and ReplyProtocol.split_checklist.
+
+# The checklist window's header, e.g. "### This is current task_checklist.json".
+# Also accepted: "the current", "task checklist", no ".json", a trailing ":" or
+# "###", and the JSON starting on the header line itself ("rest").
+CHECKLIST_HEADER_RE = re.compile(
+    r"^[ \t]*###[ \t]*(?:this[ \t]+is[ \t]+)?(?:the[ \t]+)?current[ \t]+"
+    r"task[_ \t]?checklist(?:\.json)?[ \t]*:?(?P<rest>[^\r\n]*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+# Opening fence of a code window (same rule as ReplyProtocol.FENCE_OPEN_RE).
+_CHECKLIST_FENCE_RE = re.compile(r"^[ \t]{0,3}(?P<fence>`{3,}|~{3,})(?P<info>[^\r\n]*)$")
+
+DONE, WORKING, TODO = "done", "working", "todo"
+STATUS_ALIASES = {
+    "done": DONE, "completed": DONE, "complete": DONE, "finished": DONE,
+    "passed": DONE, "ok": DONE, "yes": DONE, "true": DONE,
+    "working": WORKING, "in progress": WORKING, "inprogress": WORKING,
+    "doing": WORKING, "ongoing": WORKING, "wip": WORKING, "started": WORKING,
+    "todo": TODO, "to do": TODO, "pending": TODO, "not started": TODO,
+    "open": TODO, "planned": TODO, "no": TODO, "false": TODO,
+}
+
+
+def normalize_status(value) -> str:
+    """
+    Inputs: value (str|bool|dict) - a checklist value as the LLM wrote it
+    ("Done", "in-progress", True, {"status": "todo"}, ...).
+    Output: str - "done", "working" or "todo" for known spellings; any other
+    text is returned exactly as written, only stripped (it counts as not done),
+    so names such as _project_config or multi_agent.py keep their underscores.
+    """
+    if isinstance(value, dict):
+        value = value.get("status", "")
+    if isinstance(value, bool):
+        return DONE if value else TODO
+    text = str(value).strip()
+    key = re.sub(r"[-_]+", " ", text).strip().lower()
+    return STATUS_ALIASES.get(key, text or TODO)
+
+
+def _json_span(text: str, start: int) -> int:
+    """
+    Inputs: text (str); start (int) - index of a "{".
+    Output: int - index just past the matching "}" (quotes of both kinds and
+    backslash escapes are respected); len(text) if it is never closed.
+    """
+    depth, quote, i = 0, "", start
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def _header_rest(m: re.Match) -> str:
+    """
+    Inputs: m (re.Match) - a CHECKLIST_HEADER_RE match.
+    Output: str - what followed the header on its line (the start of the JSON
+    when the LLM wrote it there), without a trailing "###"; "" if nothing.
+    """
+    rest = m.group("rest").strip()
+    if rest.endswith("###"):
+        rest = rest[:-3].rstrip()
+    return rest + "\n" if rest else ""
+
+
+def _checklist_in_window(info: str, body: list[str], out: list[str]) -> str | None:
+    """
+    Inputs: info (str) - the opening fence's info string; body (list[str]) -
+    the window's lines (with line endings); out (list[str]) - text kept so far
+    (its last header line is removed when it belongs to this window).
+    Output: str|None - the raw checklist text if this window is the task
+    checklist, else None. The header may be the window's first line, on the
+    fence line (```### This is current task_checklist.json) or the last line
+    above the window (a Markdown heading); in the last two cases the window
+    must hold a JSON object.
+    """
+    first = next((k for k, line in enumerate(body) if line.strip()), None)
+    if first is not None:
+        hm = CHECKLIST_HEADER_RE.match(body[first].rstrip("\r\n"))
+        if hm:
+            return _header_rest(hm) + "".join(body[first + 1:])
+
+    looks_like_json = "".join(body).lstrip().startswith("{")
+    if not looks_like_json:
+        return None
+
+    hm = CHECKLIST_HEADER_RE.match(info.strip())
+    if hm:
+        return _header_rest(hm) + "".join(body)
+
+    k = len(out) - 1
+    while k >= 0 and not out[k].strip():
+        k -= 1
+    if k >= 0:
+        hm = CHECKLIST_HEADER_RE.match(out[k].rstrip("\r\n"))
+        if hm:
+            del out[k:]
+            return _header_rest(hm) + "".join(body)
+    return None
+
+
+def split_checklist(text: str) -> tuple[str, str | None]:
+    """
+    Inputs: text (str) - raw LLM reply.
+    Output: (rest, raw) - rest is the reply with every task-checklist window
+    removed (so the code parser never sees it); raw is the text of the last
+    checklist found (header removed, JSON not yet parsed), or None.
+    Without any code fence in the reply, a bare header line followed by a
+    {...} object is taken (and removed) instead.
+    """
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    raw: str | None = None
+    fenced = False
+    i = 0
+    while i < len(lines):
+        m = _CHECKLIST_FENCE_RE.match(lines[i].rstrip("\r\n"))
+        if not m or (m.group("fence")[0] == "`" and "`" in m.group("info")):
+            out.append(lines[i])
+            i += 1
+            continue
+
+        fenced = True
+        fence = m.group("fence")
+        closing = re.compile(
+            r"^[ \t]{0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*$"
+        )
+        j = i + 1
+        while j < len(lines) and not closing.match(lines[j].rstrip("\r\n")):
+            j += 1
+        body = lines[i + 1:j]
+        found = _checklist_in_window(m.group("info"), body, out)
+        if found is not None:
+            raw = found
+        else:
+            # The checklist written at the end of a code window: cut it off,
+            # so it never ends up inside the file.
+            cut = next((k for k, line in enumerate(body)
+                        if CHECKLIST_HEADER_RE.match(line.rstrip("\r\n"))), None)
+            if cut is None:
+                out.extend(lines[i:j + 1])
+            else:
+                hm = CHECKLIST_HEADER_RE.match(body[cut].rstrip("\r\n"))
+                raw = _header_rest(hm) + "".join(body[cut + 1:])
+                out.extend([lines[i], *body[:cut], *lines[j:j + 1]])
+        i = j + 1
+
+    if fenced:
+        return "".join(out), raw
+
+    m = CHECKLIST_HEADER_RE.search(text)
+    if not m:
+        return text, None
+    brace = text.find("{", m.start("rest"))
+    if brace < 0:
+        return text[:m.start()] + text[m.end():], m.group("rest")
+    end = _json_span(text, brace)
+    return text[:m.start()] + text[end:], text[brace:end]
+
+
+def parse_checklist(raw: str) -> tuple[dict[str, str] | None, str | None]:
+    """
+    Inputs: raw (str) - text from split_checklist().
+    Output: (items, None) with items {task: "done"|"working"|"todo"|other}
+    in the LLM's order, or (None, reason) when it is not a non-empty JSON
+    object. Single-quoted (Python-style) dicts are accepted too.
+    """
+    s = (raw or "").strip()
+    brace = s.find("{")
+    if brace < 0:
+        return None, "the checklist window holds no JSON object"
+    chunk = s[brace:_json_span(s, brace)]
+    try:
+        data = json.loads(chunk)
+    except ValueError:
+        try:
+            data = ast.literal_eval(chunk)
+        except (ValueError, SyntaxError) as e:
+            return None, f"the checklist is not valid JSON ({e})"
+    if not isinstance(data, dict) or not data:
+        return None, 'the checklist must be a non-empty JSON object {"task": "status"}'
+    return {str(k).strip(): normalize_status(v) for k, v in data.items()}, None
+
+
+class TaskChecklist:
+    """
+    The LLM's own task list for one run, kept in memory only. The newest
+    checklist window replaces the list (items may be added or dropped mid-run);
+    every update is added to self.history as a diff. on_change (the session's
+    _write_session_meta) is called after every update, so meta.json's
+    "checklist" and "checklist_history" are always current.
+    """
+
+    def __init__(self, on_change=None):
+        """
+        Inputs: on_change (callable|None) - called with no arguments after every
+        update (ChatSession passes _write_session_meta).
+        Output: None. Starts empty.
+        """
+        self.items: dict[str, str] = {}
+        self.history: list[dict] = []
+        self.received = False
+        self.on_change = on_change
+
+    def update(self, items: dict[str, str], round_no: int,
+               exchange: int | None = None) -> dict:
+        """
+        Inputs: items (dict) - parsed checklist {task: status}; round_no (int) -
+        the pipeline round (attempt) the reply belongs to; exchange (int|None) -
+        the chat exchange number (history.jsonl "round"), which also counts the
+        resend / fix replies of a round.
+        Output: dict - the history entry {"round", "exchange", "time", "added":
+        {task: status}, "removed": [task], "changed": {task: [old, new]}}. The
+        list is replaced, the entry appended to self.history, then on_change is
+        called (its errors are printed, never raised). Replaying the entries in
+        order rebuilds every earlier state of the list.
+        """
+        old = self.items
+        entry = {
+            "round": round_no,
+            "exchange": exchange,
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "added": {k: v for k, v in items.items() if k not in old},
+            "removed": [k for k in old if k not in items],
+            "changed": {k: [old[k], v] for k, v in items.items()
+                        if k in old and old[k] != v},
+        }
+        self.items = dict(items)
+        self.received = True
+        self.history.append(entry)
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception as e:
+                print(f"[Checklist] Could not record the checklist: {e}")
+        return entry
+
+    def all_done(self) -> bool:
+        """Inputs: none. Output: bool - the list is non-empty and every item is "done"."""
+        return bool(self.items) and all(v == DONE for v in self.items.values())
+
+    def not_done(self) -> list[str]:
+        """Inputs: none. Output: list[str] - items whose status is not "done", in order."""
+        return [k for k, v in self.items.items() if v != DONE]
+
+    def counts(self) -> str:
+        """Inputs: none. Output: str - e.g. "3/5 done"."""
+        done = sum(v == DONE for v in self.items.values())
+        return f"{done}/{len(self.items)} done"
+
+    def as_json(self) -> str:
+        """Inputs: none. Output: str - the current list as indented JSON."""
+        return json.dumps(self.items, indent=2, ensure_ascii=False)
+
 
 class ChatSession(ReplyProtocol, ABC):
     """
@@ -41,15 +322,56 @@ class ChatSession(ReplyProtocol, ABC):
         LatexAgent  (self.latex_agent)  - LaTeX document pipeline
         MarkdownAgent / TextAgent             - whole-file .md / .txt documents
     Logic shared by all of them is in ReplyProtocol.
+
+    A session sets, besides its selectors: BASE_URL, HOST, CHAT_ID_RE and
+    CHAT_URL_PATH (how a chat's address looks), DEFAULT_DEBUG_PORT and
+    PROFILE_DIR_NAME (its persistent Chrome), and LOGIN_ALWAYS when the site has no
+    guest mode.
     """
     PROJECT_FILE_EXTS: tuple | None = None   # None = allow everything
+    # Text and code files the claude.ai and chatgpt.com project storages take.
+    TEXT_PROJECT_EXTS = (".py", ".txt", ".md", ".json", ".csv", ".tex", ".cs", ".js",
+                         ".java", ".go", ".rs", ".c", ".cpp", ".h", ".pdf")
+
+    # Site of the session: BASE_URL is opened at start-up (START_URL when set), HOST
+    # picks a tab already open on the site.
+    BASE_URL: str = ""
+    START_URL: str | None = None
+    HOST: str = ""
+    # True for sites with no guest mode: _initialize_provider waits for a sign-in
+    # even when the session was made with login off.
+    LOGIN_ALWAYS = False
+
+    # The persistent Chrome (login mode): its debug port and its profile folder
+    # ~/.config/<PROFILE_DIR_NAME>, used when the session gets no profile_dir.
+    DEFAULT_DEBUG_PORT = 9222
+    PROFILE_DIR_NAME = "playwright-chrome"
+    # The template profile (ChatGPT's own): a session whose ~/.config/<PROFILE_DIR_NAME>
+    # does not exist yet gets a copy of it the first time it starts Chrome
+    # (_seed_profile), so it starts signed in wherever the template is. Every LLM then
+    # has its own profile folder and Chrome, and two LLMs never lock each other out.
+    TEMPLATE_PROFILE_DIR_NAME = "playwright-chrome"
+    # Names (at any depth) left out of that copy: Chrome's lock files and caches,
+    # which are rebuilt by themselves and make up most of a profile's size.
+    PROFILE_SEED_SKIP = ("SingletonLock", "SingletonSocket", "SingletonCookie",
+                         "lockfile", "Cache", "Code Cache", "GPUCache",
+                         "CacheStorage", "ShaderCache", "GrShaderCache",
+                         "DawnCache", "Crashpad")
+    # File written into a finished copy; a profile folder without it is copied anew.
+    SEED_MARK = ".seeded_from_template"
+
+    # How a chat's address looks: CHAT_ID_RE finds the chat id in a URL path
+    # (chat_id_from_url), CHAT_URL_PATH builds the path back from an id
+    # ("/c/{id}"; chat_url_for). None = the session has no chat addresses.
+    CHAT_ID_RE: re.Pattern | None = None
+    CHAT_URL_PATH: str | None = None
 
     # Milliseconds to wait after opening a saved chat's URL (resume) before checking
     # where the page ended up. A deleted or inaccessible chat is redirected by the
     # site (to its home / new-chat page), sometimes only after the page has loaded
     # (a client-side redirect); checking too early would take the dead chat for a
-    # resumed one, so no agent prompt would be sent. Used by _resume_from_url and
-    # every session's _resume_chat. Raise it on a slow connection.
+    # resumed one, so no agent prompt would be sent. Used by _goto_and_check and
+    # _resume_chat. Raise it on a slow connection.
     CHECK_REDIRECT_TIMEOUT_MS = 5000
 
     PAUSE_HOTKEYS_JS = r"""
@@ -115,13 +437,27 @@ class ChatSession(ReplyProtocol, ABC):
         chat_title: str | None = None,
         max_retries: int = 6,
         log_dir: str = "log",
+        login: bool = False,
+        profile_dir: str | Path | None = None,
+        debug_port: int | None = None,
     ):
         """
         Inputs: headless (bool), agent_skill (str|None), chat_title (str|None),
-        max_retries (int, repair attempts), log_dir (str, diff/metadata dir).
+        max_retries (int, repair attempts), log_dir (str, diff/metadata dir),
+        login (bool) - True = persistent Chrome profile over CDP (keeps the sign-in),
+        False = a fresh Chromium; profile_dir (str|Path|None) - that profile (None =
+        ~/.config/<PROFILE_DIR_NAME>); debug_port (int|None) - its CDP port (None =
+        DEFAULT_DEBUG_PORT).
         Output: None (configures the instance).
         """
         self.headless = headless
+        self.login = bool(login)
+        self.profile_dir = (Path(profile_dir) if profile_dir
+                            else Path.home() / ".config" / self.PROFILE_DIR_NAME)
+        # Only the default profile folder is seeded from the template (_seed_profile);
+        # a profile_dir given by the caller is used as it is.
+        self._seed_from_template = not profile_dir
+        self.debug_port = debug_port if debug_port is not None else self.DEFAULT_DEBUG_PORT
 
         self.running = True
         self.initialized = False
@@ -149,7 +485,9 @@ class ChatSession(ReplyProtocol, ABC):
         # it after its task: log/<chat_start_time>_<task>/ (_name_session_dir).
         self.chat_start_time = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.log_root = Path(log_dir)
-        self.session_dir = self.log_root / self.chat_start_time
+        # Reserved (created) at once, so two sessions started in the same second never
+        # share a folder: the second gets log/<time>_2/ (_reserve_session_dir).
+        self.session_dir = self._reserve_session_dir(self.log_root, self.chat_start_time)
         self.log_dir = str(self.session_dir)   # diffs written via log_dir land here too
         # Exchanges logged so far (lines in history.jsonl). Only the count is kept:
         # each exchange is appended to the file once and not held in memory.
@@ -165,8 +503,8 @@ class ChatSession(ReplyProtocol, ABC):
         self.context_exclude: list[str] | None = None
         # The run's input files (relative to the working folder): sent in full with every prompt.
         self.context_files: list[str] = []
-        # Every version of the files the LLM asks for or changes (log/<time>/file_history/);
-        # meta.json "files_given" shows which versions were sent to the chat.
+        # Every version of the files the LLM asks for or changes, and which versions were
+        # sent to the chat (log/<time>/file_history/index.json).
         self.file_history = FileHistory(self.session_dir)
         self._session_named = False            # run() gave the log folder its task name
         self._last_chat_url: str | None = None # chat URL at the last exchange
@@ -175,8 +513,32 @@ class ChatSession(ReplyProtocol, ABC):
         self._round_idx = 0
         self._round_loaded = False
         self._round_finished = False           # the session called finish_round this send
-        self.last_insert_method: str | None = None   # "paste" / "fill()" / "insert_text"
+        self.last_insert_method: str | None = None   # "chunked paste"
+        # Every chat URL this run used, oldest first (remember_chat_url): a chat that
+        # was full is replaced by a new one, and delete_current_chat deletes them all.
+        # Also written to log/<time>/meta.json as "chat_urls".
+        self.chat_urls: list[str] = []
+        # What "### I need: session task / current task list / folder hierarchy" is
+        # answered with (_need_blocks); set by the agent that runs the task.
+        self.session_task: str | None = None
+        self.task_list_provider = None          # () -> str | None (checklist JSON)
+        self.folder_hierarchy_provider = None   # () -> str (the folder tree)
+        # Whole tracebacks of the last check that were sent shortened ({"label", "text"});
+        # the answer to "### I need: full traceback". Reset by the pipeline before a check.
+        self.full_tracebacks: list[dict] = []
+        # The running pipeline's task checklist (new_checklist); in meta.json as
+        # "checklist" and "checklist_history". None before a pipeline starts one.
+        self.task_checklist: TaskChecklist | None = None
         self._install_chat_logging()
+
+    def _tag(self) -> str:
+        """Inputs: none. Output: str - log prefix: the class name without "Session"."""
+        return self.__class__.__name__.removesuffix("Session")
+
+    @staticmethod
+    def _url_path(url: str | None) -> str:
+        """Inputs: url (str|None). Output: str - its path without a trailing "/"."""
+        return urlparse(url or "").path.rstrip("/")
 
 
     # ------------------------------------------------------------------
@@ -214,6 +576,29 @@ class ChatSession(ReplyProtocol, ABC):
         if len(slug) > cls.LOG_NAME_TASK_CHARS:
             slug = slug[:cls.LOG_NAME_TASK_CHARS].rstrip("_") + "_and_more"
         return f"{start_time}_{slug}" if slug else start_time
+
+    @staticmethod
+    def _reserve_session_dir(root: Path, start_time: str) -> Path:
+        """
+        Inputs: root (Path) - the log folder; start_time (str) - "YYYYMMDD_HHMMSS".
+        Output: Path - a NEW, empty folder root/<start_time>/ for this session, created
+        here: when another session (in this process or another one) already has that
+        name, root/<start_time>_2/, _3, ... (mkdir without exist_ok is atomic, so two
+        sessions can never get the same one). When it cannot be created (read-only
+        folder), root/<start_time> as before - the first write then reports the error.
+        """
+        name, n = start_time, 1
+        while n < 1000:
+            path = root / name
+            try:
+                path.mkdir(parents=True, exist_ok=False)
+                return path
+            except FileExistsError:
+                n += 1
+                name = f"{start_time}_{n}"
+            except OSError:
+                break
+        return root / start_time
 
     def _name_session_dir(self, task: str | None) -> None:
         """
@@ -288,11 +673,12 @@ class ChatSession(ReplyProtocol, ABC):
         Output: dict - the content of log/<time>/meta.json: session fields
         (start time, title, bot, round_idx, chat URL) plus the pipeline
         state from run_status ("pipeline", "status" - "running" while a run is
-        going, then "success"/"fail" - "error" on failure, ...),
-        "files_given": {full path: {"<version>": {"status", "hash"}}} for every
-        file the LLM asked for (see local/file_history.py), and "chat_delete" (the
+        going, then "success"/"fail" - "error" on failure, ...), and "chat_delete" (the
         last delete_current_chat result: url, deleted, verified, error, at) once a
-        delete was tried.
+        delete was tried. The files the LLM asked for or changed, and which versions
+        were sent, are in log/<time>/file_history/index.json (local/file_history.py).
+        Once a pipeline started a task checklist (new_checklist): "checklist" (the
+        current {task: status}) and "checklist_history" (every update, as a diff).
         The URL is the one seen at the last exchange, so deleting the chat
         afterwards does not overwrite it.
         """
@@ -306,11 +692,12 @@ class ChatSession(ReplyProtocol, ABC):
             "bot": self.__class__.__name__,
             "round_idx": self._round_idx,
             "url": url,
+            "chat_urls": list(self.chat_urls),
         }
         meta.update(self.run_status)
-        given = self.file_history.files_given()
-        if given:
-            meta["files_given"] = given
+        if self.task_checklist is not None:
+            meta["checklist"] = dict(self.task_checklist.items)
+            meta["checklist_history"] = list(self.task_checklist.history)
         if self.delete_status is not None:
             meta["chat_delete"] = self.delete_status
         return meta
@@ -327,6 +714,19 @@ class ChatSession(ReplyProtocol, ABC):
         except (OSError, TypeError, ValueError) as e:
             print(f"[Log] Could not write meta.json: {e}")
 
+    # The checklist parser, for the agents (they cannot import this module).
+    parse_checklist = staticmethod(parse_checklist)
+
+    def new_checklist(self) -> TaskChecklist:
+        """
+        Inputs: none.
+        Output: TaskChecklist - a new, empty checklist for the pipeline that is
+        starting, kept in self.task_checklist (replacing an earlier run's). Every
+        update rewrites meta.json at once (on_change = _write_session_meta).
+        """
+        self.task_checklist = TaskChecklist(on_change=self._write_session_meta)
+        return self.task_checklist
+
     def _log_exchange(self, prompt: str, answer: str) -> None:
         """
         Inputs: prompt (str) - text sent; answer (str) - raw reply.
@@ -341,6 +741,7 @@ class ChatSession(ReplyProtocol, ABC):
 
         if self.page and not self.page.is_closed():
             self._last_chat_url = self.page.url
+            self.remember_chat_url(self.page.url, write=False)   # meta is written below
 
         try:
             self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -376,13 +777,47 @@ class ChatSession(ReplyProtocol, ABC):
         Inputs: what (str) - name used in the log line.
         Output: None. Waits COPY_SETTLE_SEC (nothing when it is 0 or less), then
         checks the session is still running. Every session calls it right before it
-        clicks a reply's Copy button.
+        clicks a reply's Copy button (copy_with_button).
         """
         if self.COPY_SETTLE_SEC > 0:
             print(f"[Round] Copy button of the {what} is there; waiting "
                   f"{self.COPY_SETTLE_SEC:g}s before clicking it.")
             await asyncio.sleep(self.COPY_SETTLE_SEC)
         self.ensure_running()
+
+    async def copy_with_button(self, button, what: str = "reply") -> str:
+        """
+        Inputs: button (Locator) - a reply's (or code block's) Copy button; what (str)
+        - name used in the log.
+        Output: str - what the button put on the clipboard, stripped (read_clipboard:
+        this tab's copy capture); "" when it gave nothing or could not be clicked.
+        Grants the clipboard permissions, clears this tab's copy, scrolls to and hovers
+        the button, waits COPY_SETTLE_SEC (settle_before_copy), clicks it without
+        needing focus (click_unfocused), then reads the copy for up to 5 s. Raises
+        only when the session stops (ensure_running).
+        """
+        try:
+            await self.page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+        except Exception:
+            pass
+        try:
+            await self.page.evaluate("navigator.clipboard.writeText('')")
+        except Exception:
+            pass
+        try:
+            await button.scroll_into_view_if_needed(timeout=5000)
+            await button.hover(timeout=5000)
+        except Exception:
+            pass
+        await self.settle_before_copy(what)
+        if not await self.click_unfocused(button):
+            return ""
+        for _ in range(50):
+            text = (await self.read_clipboard()).strip()
+            if text:
+                return text
+            await asyncio.sleep(0.1)
+        return ""
 
     @property
     def round_idx(self) -> int:
@@ -396,22 +831,22 @@ class ChatSession(ReplyProtocol, ABC):
             self._load_round_idx()
         return self._round_idx
 
-    def _token_path(self) -> Path | None:
+    def _token_path(self, chat_title: str | None = None) -> Path | None:
         """
-        Inputs: none.
-        Output: Path | None - log/<chat title>/meta.json (the resume token, the file
-        every session's _save_chat_token / _resume_chat uses), or None when the
-        session has no chat title.
+        Inputs: chat_title (str|None) - None = self.chat_title.
+        Output: Path | None - log/<chat title>/meta.json (the resume token, written by
+        _save_chat_token and read by _resume_chat), or None when there is no chat title.
         """
-        return Path("log") / self.chat_title / "meta.json" if self.chat_title else None
+        title = chat_title or self.chat_title
+        return Path("log") / title / "meta.json" if title else None
 
-    def _read_token(self) -> dict:
+    def _read_token(self, chat_title: str | None = None) -> dict:
         """
-        Inputs: none.
+        Inputs: chat_title (str|None) - None = self.chat_title.
         Output: dict - the resume token's content; {} when there is none or it cannot
         be read.
         """
-        path = self._token_path()
+        path = self._token_path(chat_title)
         if path is None or not path.is_file():
             return {}
         try:
@@ -462,9 +897,7 @@ class ChatSession(ReplyProtocol, ABC):
             return
         token["round_idx"] = self._round_idx
         try:
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(token, indent=4), encoding="utf-8")
-            tmp.replace(path)
+            self._atomic_write_json(path, token)
         except OSError as exc:
             print(f"[Round] Could not save round_idx: {exc}")
 
@@ -566,6 +999,270 @@ class ChatSession(ReplyProtocol, ABC):
             if loop.time() > deadline:
                 print(f"[Round] Still generating after {timeout_ms / 1000:.0f}s.")
                 return
+            await asyncio.sleep(self.REPLY_POLL_SEC)
+
+    # ------------------------------------------------------------------
+    # One rule for every session: when a prompt counts as sent, and when a
+    # reply counts as done
+    # ------------------------------------------------------------------
+    SEND_CONFIRM_SEC = 60     # wait_prompt_sent: default time for proof of a send
+
+    async def wait_prompt_sent(self, composer, timeout_sec: float | None = None,
+                               also=None, blocked=None, what: str = "prompt") -> str:
+        """
+        Inputs: composer (Locator) - the prompt box the prompt was just sent from;
+        timeout_sec (float|None) - most time to wait (None = SEND_CONFIRM_SEC);
+        also (list[tuple[str, async callable -> bool]]|None) - further proofs, each
+        with a name for the log, checked in order AFTER the composer (a Stop button,
+        a new turn, ...); blocked (async callable|None) - called on every check while
+        the prompt is not sent yet; it raises to stop the wait (e.g. a limit banner);
+        what (str) - name used in the error.
+        Output: str - the proof seen first: "composer empty" (always checked first),
+        else the name of the first `also` check that returned True. Checked every
+        REPLY_POLL_SEC. Raises RuntimeError after timeout_sec (the prompt is still in
+        the composer), whatever `blocked` raises, or when the session stops.
+        """
+        timeout_sec = self.SEND_CONFIRM_SEC if timeout_sec is None else timeout_sec
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_sec
+        while True:
+            self.ensure_running()
+            if not await self._composer_text(composer):
+                return "composer empty"
+            for name, check in also or ():
+                try:
+                    if await check():
+                        return name
+                except Exception:
+                    pass
+            if blocked is not None:
+                await blocked()
+            if loop.time() >= deadline:
+                raise RuntimeError(
+                    f"{self._tag()} {what} was not sent: it is still in the composer "
+                    f"after {timeout_sec:g}s.")
+            await asyncio.sleep(self.REPLY_POLL_SEC)
+
+    async def wait_reply_done(self, copy_button, timeout_ms: int, appear_ms: int = 0,
+                              what: str = "reply") -> None:
+        """
+        Inputs: copy_button (Locator) - the reply's OWN Copy button (a lazy locator,
+        looked up again on every check); timeout_ms (int) - most time to wait;
+        appear_ms (int) - first give a Stop button this long to show up (cut short
+        as soon as the Copy button is there); what (str) - name used in the error.
+        Output: None once, in the same check, no Stop button is visible
+        (_generating) AND copy_button is in the page. Checked every REPLY_POLL_SEC.
+        Raises RuntimeError after timeout_ms, saying which of the two was missing,
+        or when the session stops.
+        """
+        async def copy_there() -> bool:
+            """Inputs: none. Output: bool - copy_button is in the page."""
+            try:
+                return bool(await copy_button.count())
+            except Exception:
+                return False
+
+        loop = asyncio.get_running_loop()
+        appear_end = loop.time() + appear_ms / 1000
+        while (loop.time() < appear_end and not await self._generating()
+               and not await copy_there()):
+            self.ensure_running()
+            await asyncio.sleep(self.REPLY_POLL_SEC)
+
+        deadline = loop.time() + timeout_ms / 1000
+        while True:
+            self.ensure_running()
+            generating = await self._generating()
+            copy = await copy_there()
+            if not generating and copy:
+                return
+            if loop.time() > deadline:
+                missing = " and ".join(
+                    m for m, bad in (("the Stop button is still shown", generating),
+                                     ("its Copy button is not there", not copy)) if bad)
+                raise RuntimeError(f"{what} not finished after "
+                                   f"{timeout_ms / 1000:.0f}s: {missing}.")
+            await asyncio.sleep(self.REPLY_POLL_SEC)
+
+    # ------------------------------------------------------------------
+    # The reply = the first reply after YOUR last message (never a position)
+    # ------------------------------------------------------------------
+    # Set per session: one element per message you sent / per reply. A session that
+    # sets both uses mark_old_prompts (right before sending) and
+    # wait_reply_after_prompt: the chat is scrolled to the bottom, the last message
+    # of yours is found, and the reply is the first reply after it in page order -
+    # so turns the site redraws, drops while out of view, or loads in above can
+    # never make an older reply count.
+    USER_MSG_SELECTOR: str | None = None
+    REPLY_MSG_SELECTOR: str | None = None
+    ANCHOR_MATCH_CHARS = 80              # prompt characters compared with your message
+    OLD_PROMPT_ATTR = "data-py-old-prompt"
+    ANCHOR_ATTR = "data-py-reply"
+    ANCHOR_COPY_ATTR = "data-py-reply-copy"
+
+    # (args) -> dict. Both modes first scroll the chat's scroll box to the bottom.
+    # mode "mark": marks every message of yours in the page as old -> {count}.
+    # mode "find": the last message of yours must be new (not marked old) and hold
+    # this prompt (its first ANCHOR_MATCH_CHARS non-space characters, markdown signs
+    # ignored) or come with more messages than before the send; the reply is the
+    # first reply element after it; its Copy button is the first copy match inside
+    # the reply or after it. Both are marked with `tag` -> {state, copy}.
+    ANCHOR_REPLY_JS = r"""
+        (a) => {
+        const all = document.querySelectorAll(a.user + ', ' + a.reply);
+        const lastEl = all[all.length - 1];
+        for (let el = lastEl && lastEl.parentElement; el && el !== document.body;
+             el = el.parentElement) {
+            const s = getComputedStyle(el);
+            if (/(auto|scroll)/.test(s.overflowY) && el.scrollHeight > el.clientHeight) {
+                el.scrollTop = el.scrollHeight;
+                break;
+            }
+        }
+        const users = [...document.querySelectorAll(a.user)];
+        if (a.mode === 'mark') {
+            users.forEach(u => u.setAttribute(a.old, '1'));
+            return {count: users.length};
+        }
+        for (const attr of [a.mark, a.markCopy])
+            document.querySelectorAll('[' + attr + '="' + a.tag + '"]')
+                .forEach(e => e.removeAttribute(attr));
+        const last = users[users.length - 1];
+        if (!last) return {state: 'no message of yours in the page'};
+        const squash = s => (s || '').replace(/[\s*_`#>|~-]+/g, '');
+        const want = squash(a.prompt).slice(0, a.n);
+        // "includes", not "startsWith": Gemini puts a hidden "You said <first line…>"
+        // label before the prompt text inside user-query.
+        const shown = !!want && squash(last.innerText).includes(want);
+        if (last.hasAttribute(a.old) || !(shown || users.length > a.before))
+            return {state: 'your message is not shown yet'};
+        const follows = (x, y) =>
+            !!(x.compareDocumentPosition(y) & Node.DOCUMENT_POSITION_FOLLOWING) && !x.contains(y);
+        const r = [...document.querySelectorAll(a.reply)]
+            .find(el => follows(last, el) && !el.contains(last));
+        if (!r) return {state: 'no reply after your message yet'};
+        r.setAttribute(a.mark, a.tag);
+        const c = [...document.querySelectorAll(a.copy)]
+            .find(el => r.contains(el) || follows(r, el));
+        if (c) c.setAttribute(a.markCopy, a.tag);
+        return {state: 'ok', copy: !!c};
+        }
+        """
+
+    async def _anchor_js(self, **args) -> dict:
+        """
+        Inputs: args - mode ("mark" / "find") and, for "find", copy, prompt, before,
+        tag; the selectors and attribute names are filled in here.
+        Output: dict - what ANCHOR_REPLY_JS returned; {"state": "page unreadable
+        (...)"} when the page cannot be read. Never raises.
+        """
+        args.update(user=self.USER_MSG_SELECTOR, reply=self.REPLY_MSG_SELECTOR,
+                    n=self.ANCHOR_MATCH_CHARS, old=self.OLD_PROMPT_ATTR,
+                    mark=self.ANCHOR_ATTR, markCopy=self.ANCHOR_COPY_ATTR)
+        args.setdefault("copy", "button")
+        args.setdefault("prompt", "")
+        args.setdefault("before", 0)
+        args.setdefault("tag", "")
+        try:
+            return await self.page.evaluate(self.ANCHOR_REPLY_JS, args) or {}
+        except Exception as e:
+            return {"state": f"page unreadable ({type(e).__name__})"}
+
+    async def mark_old_prompts(self) -> int:
+        """
+        Inputs: none.
+        Output: int - messages of yours now in the page (USER_MSG_SELECTOR), after
+        scrolling the chat to the bottom and marking each of them as old
+        (OLD_PROMPT_ATTR), so none of them can be taken for the prompt about to be
+        sent. Call right before sending. 0 when the session sets no
+        USER_MSG_SELECTOR / REPLY_MSG_SELECTOR or the page cannot be read.
+        Never raises.
+        """
+        if not (self.USER_MSG_SELECTOR and self.REPLY_MSG_SELECTOR):
+            return 0
+        return int((await self._anchor_js(mode="mark")).get("count") or 0)
+
+    async def refresh_reply_marks(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Runs the last wait_reply_after_prompt search once more, so its
+        reply / Copy locators point at the current elements again after the site
+        redrew them. Never raises.
+        """
+        look = getattr(self, "_reply_look", None)
+        if look is not None:
+            try:
+                await look()
+            except Exception:
+                pass
+
+    async def wait_reply_after_prompt(self, prompt_text: str | None, before: int,
+                                      copy_selector: str, start_timeout_ms: int,
+                                      timeout_ms: int, appear_ms: int = 0,
+                                      blocked=None, what: str = "reply"):
+        """
+        Inputs: prompt_text (str|None) - the prompt just sent; before (int) - what
+        mark_old_prompts returned before sending; copy_selector (str) - CSS of a
+        reply's own Copy button; start_timeout_ms (int) - most time for the reply to
+        appear; timeout_ms (int) - most time for it to finish; appear_ms (int) -
+        first give a Stop button this long to show up (cut short once the Copy
+        button is there); blocked (async callable|None) - called while no reply is
+        there yet, raises to stop (a limit banner); what (str) - name for the log.
+        Output: (reply, copy) - Locators of the reply and its Copy button, once, in
+        the same check, no Stop button is visible and the Copy button is there. On
+        every check (REPLY_POLL_SEC) the chat is scrolled to the bottom and the
+        reply is found again as the first reply after your last message
+        (ANCHOR_REPLY_JS), so a redraw only delays it. Raises RuntimeError on a
+        timeout (with the last state seen), whatever `blocked` raises, or when the
+        session stops.
+        """
+        tag = uuid.uuid4().hex[:12]
+        reply = self.page.locator(f'[{self.ANCHOR_ATTR}="{tag}"]').first
+        copy = self.page.locator(f'[{self.ANCHOR_COPY_ATTR}="{tag}"]').first
+
+        async def look() -> dict:
+            """Inputs: none. Output: dict - one ANCHOR_REPLY_JS search (marks again)."""
+            return await self._anchor_js(mode="find", copy=copy_selector,
+                                         prompt=prompt_text or "", before=int(before),
+                                         tag=tag)
+
+        self._reply_look = look
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + start_timeout_ms / 1000
+        res = await look()
+        while res.get("state") != "ok":
+            self.ensure_running()
+            if blocked is not None:
+                await blocked()
+            if loop.time() > deadline:
+                raise RuntimeError(f"no {what} appeared within "
+                                   f"{start_timeout_ms / 1000:.0f}s ({res.get('state')}).")
+            await asyncio.sleep(self.REPLY_POLL_SEC)
+            res = await look()
+        print(f"[{self._tag()}] {what} found: the first reply after your last message.")
+
+        appear_end = loop.time() + appear_ms / 1000
+        while (loop.time() < appear_end and not res.get("copy")
+               and not await self._generating()):
+            self.ensure_running()
+            await asyncio.sleep(self.REPLY_POLL_SEC)
+            res = await look()
+
+        deadline = loop.time() + timeout_ms / 1000
+        while True:
+            self.ensure_running()
+            res = await look()
+            generating = await self._generating()
+            if res.get("state") == "ok" and res.get("copy") and not generating:
+                return reply, copy
+            if loop.time() > deadline:
+                missing = " and ".join(
+                    m for m, bad in (("the Stop button is still shown", generating),
+                                     ("its Copy button is not there", not res.get("copy")),
+                                     (f"the reply is gone ({res.get('state')})",
+                                      res.get("state") != "ok")) if bad)
+                raise RuntimeError(f"{what} not finished after "
+                                   f"{timeout_ms / 1000:.0f}s: {missing}.")
             await asyncio.sleep(self.REPLY_POLL_SEC)
 
     @staticmethod
@@ -767,65 +1464,25 @@ class ChatSession(ReplyProtocol, ABC):
         if kind == "text":
             from agents.txt_agent import TextAgent
             return TextAgent(self)
+        if kind == "multi":
+            from agents.multi_agent import MultiAgent
+            return MultiAgent(self)
         raise ValueError(f"unknown agent kind: {kind!r}")
-
-    def _route_prompt(self, task: str, root: Path) -> str:
-        """
-        Inputs: task (str); root (Path) - the working folder (may not exist yet).
-        Output: str - the message that picks the agent, laid out like an agent's task
-        prompt: the "### Structure of the target folder" block - EMPTY_FOLDER_STRUCTURE
-        ("(nothing - the folder is empty)") when nothing that is not ignored is in the
-        folder, else its plain tree - then "### Task", then the question: ROUTE_QUESTION
-        when the chat's prompt holds the WHICH FILES rule (ROUTE_MARK; the default
-        prompt BASE_AGENT_PROMPT does), else ROUTE_QUESTION_FULL (the whole rule).
-        """
-        from agents.pipeline_agent import PipelineAgent
-        probe = PipelineAgent(self)              # no file types: only the generic helpers
-        tree = probe._tree(root, Path("."), probe.ignore_rules) if root.is_dir() else {}
-        if tree:
-            structure = ("### Structure of the target folder (paths relative to it)\n"
-                         + probe._folder_cascade(root, with_outlines=False))
-        else:
-            structure = EMPTY_FOLDER_STRUCTURE.rstrip("\n")
-        ask = ROUTE_QUESTION if ROUTE_MARK in (self.agent_skill or "") else ROUTE_QUESTION_FULL
-        return "\n\n".join([structure, f"### Task\n{task.strip()}", ask.strip()])
-
-    async def _route_by_reply(self, task: str, folder_name=None) -> str | None:
-        """
-        Inputs: task (str); folder_name (str|Path|None) - the working folder (None =
-        the current folder).
-        Output: str|None - agent kind detected from the extensions of the files
-        the LLM says it will create/modify (headers only, no code), for a folder with
-        no files of a known type. Starts the session with the default prompt
-        (BASE_AGENT_PROMPT, which holds the WHICH FILES rule for this reply) if it is
-        not started yet, then sends _route_prompt: the folder's structure ("nothing"
-        when it is empty), the task and the question.
-        """
-        if self.agent_skill is None and not self.initialized:
-            self.agent_skill = BASE_AGENT_PROMPT
-        await self.initialize()
-        root = Path(folder_name or ".").expanduser().resolve()
-        reply = await self.send_prompt(self._route_prompt(task, root))
-        return self.detect_agent_kind(reply)
 
     async def run(
         self,
         task: str,
         target_filename: str | Path | None = None,
         folder_name: str | Path | None = None,
-        agent: str | None = None,
-        output_folder: str | Path | None = None,
         include: Iterable[str] | None = None,
         exclude: Iterable[str] | None = None,
         files: Iterable[str] | None = None,
         **kwargs,
     ) -> bool:
         """
-        Inputs: task (str); target_filename (str|Path|None) - main file (relative
-        to folder_name, or a full path); folder_name (str|Path|None) - project
-        folder (also the chat-title suffix); agent (str|None) - force
-        "python"/"csharp"/"lean"/"latex"/"markdown"/"text"/...;
-        output_folder (str|Path|None) - Lean only;
+        Inputs: task (str); target_filename (str|Path|None) - a file whose full source
+        goes in every prompt (relative to folder_name, or a full path); folder_name
+        (str|Path|None) - project folder (also the chat-title suffix);
         include (Iterable[str]|None) - the Include list (local/ignore_rules.py
         syntax, gitignore style, e.g. "src/", "*.py"): the only files the LLM sees
         in the folder tree, the pasted project files and extra-file requests
@@ -834,91 +1491,54 @@ class ChatSession(ReplyProtocol, ABC):
         (local/ignore_rules.py syntax: names / globs at any depth, paths with
         "/" relative to the working folder): those files are never listed,
         scanned, checkpointed or sent when the LLM asks for them; None = the
-        agent's SKIP_DIRS (current behaviour); files (Iterable[str]|None) - the
+        agents' SKIP_DIRS; files (Iterable[str]|None) - the
         run's input files, relative to folder_name, any type: every prompt holds
-        them in full (code agents and the Markdown/Text agents). Stored on the
+        them in full. Stored on the
         bot as context_include / context_exclude / context_files for this run;
-        kwargs - forwarded (max_rounds, extra_prompt, include_source,
-        include_cascade, timeout, del_chat_after_finish, resume_url, ...).
-        Output: bool - the chosen agent's result. Agent choice: agent=, else the
-        extension of target_filename, else the types of the files (kind_for_paths),
-        else the extensions in the LLM's reply to a "which files will you create"
-        message (_route_by_reply: the folder's structure - "nothing" for an empty
-        folder - the task and the question; the rule for that reply is in the default
-        prompt, BASE_AGENT_PROMPT). When the chat's protocol is the combined one (COMBINED_MARK in
-        agent_skill) the chosen agent's own protocol is not sent again.
+        kwargs - forwarded to MultiAgent.run (max_rounds, extra_prompt, include_source,
+        include_cascade, timeout, del_chat_after_finish, resume_url,
+        acceptance_tests, ...); ones it does not know (an old agent= or
+        output_folder=) are ignored.
+        Output: bool - MultiAgent's result. No agent is chosen at the start: MultiAgent
+        (agents/multi_agent.py) runs the task and hands every file to the agent of its
+        type - its edits and its check - so a run may mix languages and documents.
         Side effect: the session's first run names its log folder after the task,
         log/<time>_<task>/ (_name_session_dir), before anything is written to it.
         meta.json gets "status": "running" (with "phase") as soon
-        as the run starts, updated by the agent as it goes, then "success" /
-        "fail" and, on failure, "error". Code agents record their own
-        detailed reason; for any other agent (or an error before one starts)
-        it is recorded here. With del_chat_after_finish, a chat opened only for
-        the routing question is deleted when the run fails before an agent starts
-        (the agents delete their own chat in their finally blocks).
+        as the run starts, updated as it goes, then "success" /
+        "fail" and, on failure, "error" (recorded here when MultiAgent did not
+        record it, e.g. an error before its loop started).
         """
         self.run_status = {}
+        self.task_checklist = None
         self._name_session_dir(task)
         self.context_include = list(include) if include else None
         self.context_exclude = None if exclude is None else list(exclude)
         self.context_files = [str(f) for f in files or []]
-        kind = None
-        chat_opened = False       # the routing question opened (or used) a chat
-        agent_started = False     # ag.run() took over: it deletes its chat itself
         try:
-            kind = self.normalize_agent_kind(agent)
-            if kind is None and target_filename:
-                kind = self.agent_kind_for_path(target_filename)
-            if kind is None and self.context_files:
-                kind = self.kind_for_paths(self.context_files)
             self.record_run_progress(
-                kind or "auto", "starting" if kind else "choosing the agent",
+                "multi", "starting",
                 folder=str(folder_name) if folder_name else None,
                 target=str(target_filename) if target_filename else None,
             )
-
-            routed = False
-            if kind is None:
-                chat_opened = True
-                kind = await self._route_by_reply(task, folder_name)
-                routed = True
-                print(f"[Pipeline] Agent chosen from the LLM reply: {kind}")
-            if kind is None:
-                raise ValueError(
-                    "Cannot tell the language: pass agent=... or a target_filename "
-                    "with a known extension (.py .cs .csproj .java .js .cpp .go .lean .tex "
-                    ".md .txt)."
-                )
-
-            ag = self._make_agent(kind)
-            # Session already started: give it this agent's protocol now, unless the
-            # chat already has the combined one (every language's rules).
-            if routed and COMBINED_MARK not in (self.agent_skill or ""):
-                self.agent_skill = ag.AGENT_PROMPT
-                await self.send_agent_skill(ag.AGENT_PROMPT)
-            if kind == "lean":
-                kwargs["output_folder"] = output_folder
-
-            agent_started = True
+            ag = self._make_agent("multi")
             ok = await ag.run(
                 task=task, target_filename=target_filename,
                 folder_name=folder_name, **kwargs,
             )
         except BaseException as e:
-            if not self.run_finished:            # the agent did not record it
-                self.record_run_result(kind or "auto", False, self.describe_error(e))
-            if chat_opened and not agent_started and kwargs.get("del_chat_after_finish"):
-                await self.delete_current_chat()  # never raises; keeps e as the error
+            if not self.run_finished:            # MultiAgent did not record it
+                self.record_run_result("multi", False, self.describe_error(e))
             raise
 
-        if not self.run_finished:                # e.g. LaTeX: no detailed reason
+        if not self.run_finished:
             self.record_run_result(
-                kind, bool(ok), None if ok else f"The {kind} pipeline returned False."
+                "multi", bool(ok), None if ok else "The pipeline returned False."
             )
         return ok
 
     # ------------------------------------------------------------------
-    # Browser start-up (used by every session's _initialize_provider)
+    # Browser start-up (used by _initialize_provider)
     # ------------------------------------------------------------------
     # Two ways a session opens its browser (open_browser):
     #   - login on  -> start_chrome(): runs the real google-chrome with the session's
@@ -1062,6 +1682,159 @@ class ChatSession(ReplyProtocol, ABC):
                 return
             await asyncio.sleep(0.25)
 
+    # ------------------------------------------------------------------
+    # One Chrome shared by several sessions (same debug port, same process)
+    # ------------------------------------------------------------------
+    # Sessions of the same LLM use the same profile and debug port, so they share one
+    # Chrome: the first one starts it (or finds it open), the others attach to it, and
+    # each works in its OWN tab. _CHROME_SHARE keeps, per port, the sessions using it
+    # and the Chrome process that was started for it, so the last session to stop is
+    # the one that closes it - a session that stops while others still work only closes
+    # its own tab. Only sessions of this process are known (e.g. the GUI's runs).
+    _CHROME_SHARE: dict = {}
+    _CHROME_SHARE_LOCK = threading.Lock()
+    _CHROME_PORT_LOCKS: dict = {}
+
+    @classmethod
+    def _chrome_port_lock(cls, port: int) -> threading.Lock:
+        """
+        Inputs: port (int) - a Chrome debug port.
+        Output: threading.Lock - the lock that lets only one session at a time start /
+        attach to the Chrome on that port (two sessions starting it at once would both
+        launch Chrome on the same profile, and the second would fail).
+        """
+        with cls._CHROME_SHARE_LOCK:
+            return cls._CHROME_PORT_LOCKS.setdefault(port, threading.Lock())
+
+    def _register_chrome(self) -> bool:
+        """
+        Inputs: none (uses self.debug_port and self.chrome_process).
+        Output: bool - True when this is the only session of this process now using the
+        Chrome on that port (it may then take over a tab already open there). Records the
+        session, and the Chrome process when this session started it.
+        """
+        with self._CHROME_SHARE_LOCK:
+            entry = self._CHROME_SHARE.setdefault(self.debug_port,
+                                                  {"users": set(), "process": None})
+            first = not entry["users"]
+            entry["users"].add(id(self))
+            if self.chrome_process is not None:
+                entry["process"] = self.chrome_process
+        self._chrome_port = self.debug_port
+        return first
+
+    def chrome_in_use_by_others(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True when another session of this process still uses the same
+        Chrome (so this one must not close or kill it). Never raises.
+        """
+        port = getattr(self, "_chrome_port", None)
+        if port is None:
+            return False
+        with self._CHROME_SHARE_LOCK:
+            users = self._CHROME_SHARE.get(port, {}).get("users", set())
+            return bool(users - {id(self)})
+
+    def _release_chrome(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True when the Chrome is still used by another session (shared):
+        then self.chrome_process is set to None, so this session's stop() never kills it.
+        False when this was the last user (or the session never used a shared Chrome):
+        self.chrome_process becomes the process that was started for it, if any, so the
+        session's stop() closes it as before. Safe to call more than once.
+        """
+        port = getattr(self, "_chrome_port", None)
+        if port is None:
+            return False
+        self._chrome_port = None
+        with self._CHROME_SHARE_LOCK:
+            entry = self._CHROME_SHARE.get(port)
+            if entry is None:
+                return False
+            entry["users"].discard(id(self))
+            if entry["users"]:
+                self.chrome_process = None
+                return True
+            self._CHROME_SHARE.pop(port, None)
+            self.chrome_process = self.chrome_process or entry["process"]
+            return False
+
+    @staticmethod
+    async def _is_headless(browser) -> bool | None:
+        """
+        Inputs: browser (Browser) - connected over CDP.
+        Output: bool | None - True for a headless Chrome (its product is
+        "HeadlessChrome/..."), False for a windowed one, None when it cannot be told.
+        """
+        try:
+            cdp = await browser.new_browser_cdp_session()
+            version = await cdp.send("Browser.getVersion")
+            return "headless" in str(version.get("product", "")).lower()
+        except Exception:
+            return None
+
+    def _seed_profile(self, tag: str) -> None:
+        """
+        Inputs: tag (str) - log prefix ("Claude").
+        Output: None. Makes this session's default profile folder
+        (~/.config/<PROFILE_DIR_NAME>, no profile_dir given) inherit everything of the
+        template profile ~/.config/<TEMPLATE_PROFILE_DIR_NAME> - cookies and sign-ins,
+        site storage, history, bookmarks, saved passwords, extensions, settings - by
+        copying it there once, without PROFILE_SEED_SKIP (lock files, caches). A
+        folder that is not marked as such a copy yet (SEED_MARK: never copied, made
+        empty by Chrome, or copied before the mark existed) is moved aside to
+        "<name>.before-seed-<time>" (kept, nothing deleted) and copied anew. The copy
+        goes to "<name>.seeding" first and is renamed when complete, so a half-made
+        copy is never used. Every outcome is printed. Raises RuntimeError when a
+        running Chrome holds the template or this folder (a copy of an open profile
+        can be broken): close it once and start again. A copy that fails otherwise is
+        printed and removed, and Chrome starts with whatever folder is there.
+        """
+        target = Path(self.profile_dir)
+        template = Path.home() / ".config" / self.TEMPLATE_PROFILE_DIR_NAME
+        if not self._seed_from_template:
+            print(f"[{tag}] Profile {target} was given by the caller; not copied from "
+                  "the template.")
+            return
+        if target.resolve() == template.resolve():
+            return                             # this session uses the template itself
+        if (target / self.SEED_MARK).exists():
+            return                             # already inherited the template
+        if not template.is_dir():
+            print(f"[{tag}] No template profile {template}; using {target} as it is.")
+            return
+        for folder in (template, target):
+            owner = self.profile_owner_pid(folder) if folder.exists() else None
+            if owner is not None:
+                raise RuntimeError(
+                    f"The {tag} profile {target} is made once as a copy of {template}, "
+                    f"but a Chrome (pid {owner}) has {folder} open. Close it (e.g. "
+                    f"agent-console --stop) and start the {tag} run again; this is "
+                    "needed only this once.")
+        if target.exists():
+            old = target.with_name(f"{target.name}.before-seed-"
+                                   f"{datetime.now():%Y%m%d_%H%M%S}")
+            target.rename(old)
+            print(f"[{tag}] {target} was not a copy of the template; moved it to {old}.")
+        tmp = target.with_name(target.name + ".seeding")
+        shutil.rmtree(tmp, ignore_errors=True)
+        print(f"[{tag}] Copying the profile {template} to {target} (cookies, sign-ins "
+              "and settings included; caches left out)...")
+        try:
+            shutil.copytree(template, tmp, symlinks=True,
+                            ignore=shutil.ignore_patterns(*self.PROFILE_SEED_SKIP))
+            (tmp / self.SEED_MARK).write_text(
+                f"{template}\n{datetime.now().isoformat(timespec='seconds')}\n",
+                encoding="utf-8")
+            tmp.rename(target)
+            print(f"[{tag}] Profile ready: {target}")
+        except OSError as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            print(f"[{tag}] Could not copy the profile ({e}); Chrome starts with "
+                  f"{target} as it is - sign in once in its window.")
+
     async def start_chrome(self, tag: str, extra_args=()):
         """
         Inputs: tag (str) - log prefix ("Gemini"); extra_args (iterable[str]) - more
@@ -1074,18 +1847,33 @@ class ChatSession(ReplyProtocol, ABC):
         Raises RuntimeError if the profile is held by a Chrome on another port, or
         Chrome cannot be started / reached.
         """
+        self._seed_profile(tag)            # first start: a copy of the template profile
         profile_dir = Path(self.profile_dir)
         profile_dir.mkdir(parents=True, exist_ok=True)
         port = self.debug_port
 
         if self.port_in_use(port):
             running = await self._connect_cdp(tries=4)
-            if running is not None and not self.headless:
-                print(f"[{tag}] Reusing the Chrome already open on port {port}.")
-                return None, running
             if running is not None:
-                print(f"[{tag}] A Chrome window from an earlier run is open on port "
-                      f"{port}; closing it so this run can start headless.")
+                is_headless = await self._is_headless(running)
+                # In use = another session of this process works in it, OR it still has a
+                # tab on the site (a session of another process - a second GUI, a script -
+                # or you). Such a Chrome is never closed: closing it would kill that work.
+                others = (bool(self._CHROME_SHARE.get(port, {}).get("users"))
+                          or self._site_tabs(running) > 0)
+                if is_headless is None or is_headless == bool(self.headless) or others:
+                    # Same kind (or in use): attach to it; this session gets its own tab.
+                    if is_headless is not None and is_headless != bool(self.headless):
+                        kind = "headless" if is_headless else "windowed"
+                        print(f"[{tag}] The Chrome on port {port} is {kind} and is in use "
+                              f"(a {self.HOST} tab is open); using it as it is instead of "
+                              "closing it.")
+                    else:
+                        print(f"[{tag}] Reusing the Chrome already open on port {port}.")
+                    return None, running
+                print(f"[{tag}] A {'headless' if is_headless else 'windowed'} Chrome with no "
+                      f"{self.HOST} tab is open on port {port}; closing it so this run can "
+                      f"start {'headless' if self.headless else 'windowed'}.")
                 await self._close_running_chrome(running)
             if self.port_in_use(port):
                 raise RuntimeError(
@@ -1135,13 +1923,34 @@ class ChatSession(ReplyProtocol, ABC):
     @staticmethod
     def pick_page(context, host: str):
         """
-        Inputs: context (BrowserContext); host (str) - e.g. "gemini.google.com".
-        Output: Page | None - an open tab on that host, else the first tab, else None.
+        Inputs: context (BrowserContext); host (str) - e.g. "gemini.google.com" (kept for
+        callers; a tab on it is never taken).
+        Output: Page | None - a blank tab to work in (about:blank or Chrome's new-tab
+        page, e.g. the start tab of a Chrome just launched), else None (open a new tab).
+        A tab already on the site is never taken over: it may belong to another session
+        - of this process or another one - which would then lose its chat.
         """
         for page in context.pages:
-            if host in page.url:
+            url = page.url or ""
+            if url in ("", "about:blank") or url.startswith(("chrome://newtab",
+                                                             "chrome://new-tab-page")):
                 return page
-        return context.pages[0] if context.pages else None
+        return None
+
+    def _site_tabs(self, browser=None, exclude=None) -> int:
+        """
+        Inputs: browser (Browser|None) - a CDP-connected Chrome (None = self.browser);
+        exclude (Page|None) - a tab not to count (this session's own).
+        Output: int - open tabs on this session's site (HOST) in that Chrome, in every
+        context: tabs of other sessions (any process) or opened by hand. 0 when it
+        cannot be read. Never raises.
+        """
+        try:
+            browser = browser or self.browser
+            return sum(1 for ctx in browser.contexts for page in ctx.pages
+                       if page is not exclude and self.HOST and self.HOST in (page.url or ""))
+        except Exception:
+            return 0
 
     @staticmethod
     async def _focus_page(context, page) -> None:
@@ -1167,6 +1976,60 @@ class ChatSession(ReplyProtocol, ABC):
         context.on("page",
                    lambda page: asyncio.ensure_future(self._focus_page(context, page)))
 
+    # The bot's Chrome window stays out of the way: minimized as soon as the session's
+    # tab is open, and never raised again (raise_tab does nothing) - except while the
+    # run waits for you to sign in, when it is shown and minimized again afterwards.
+    # The page keeps working minimized: focus is emulated (clipboard, Copy buttons),
+    # clicks need no drawing (click_unfocused), timers are not throttled
+    # (CHROME_EXTRA_ARGS). False = the window behaves as before (opened in front, the
+    # tab brought to the front before each prompt). Set per class or per bot.
+    BACKGROUND_WINDOW = True
+
+    async def set_window_state(self, state: str) -> bool:
+        """
+        Inputs: state (str) - "minimized", "normal", "maximized" or "fullscreen".
+        Output: bool - True when the window holding this session's tab was set to it
+        (CDP Browser.setWindowBounds). Nothing (False) when headless or the browser
+        cannot do it. Never raises.
+        """
+        if self.headless or self.page is None or self.context is None:
+            return False
+        try:
+            cdp = await self.context.new_cdp_session(self.page)
+            try:
+                win = await cdp.send("Browser.getWindowForTarget")
+                await cdp.send("Browser.setWindowBounds",
+                               {"windowId": win["windowId"], "bounds": {"windowState": state}})
+            finally:
+                await cdp.detach()
+            return True
+        except Exception as e:
+            print(f"[{self._tag()}] Could not set the browser window to {state}: {e}")
+            return False
+
+    async def hide_window(self) -> None:
+        """
+        Inputs: none.
+        Output: None. With BACKGROUND_WINDOW: minimizes the session's Chrome window, so
+        it sits behind every other window. Never raises.
+        """
+        if self.BACKGROUND_WINDOW and await self.set_window_state("minimized"):
+            print(f"[{self._tag()}] Browser window minimized (BACKGROUND_WINDOW).")
+
+    async def raise_tab(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Brings the session's tab to the front (page.bring_to_front, at most
+        5 s), which also raises its window - skipped with BACKGROUND_WINDOW in a windowed
+        browser, so the window stays behind the others. Never raises.
+        """
+        if self.BACKGROUND_WINDOW and not self.headless:
+            return
+        try:
+            await asyncio.wait_for(self.page.bring_to_front(), timeout=5)
+        except Exception:
+            pass
+
     async def open_browser(self, login: bool, host: str, tag: str,
                            extra_args=()) -> None:
         """
@@ -1184,23 +2047,54 @@ class ChatSession(ReplyProtocol, ABC):
             if login:
                 args = list(self.CHROME_EXTRA_ARGS)
                 args += [a for a in extra_args if a not in args]
-                self.chrome_process, self.browser = await self.start_chrome(
-                    tag, args)
-                self.context = self.browser.contexts[0]
-                self.page = (self.pick_page(self.context, host)
-                             or await self.context.new_page())
-                if self.headless:
-                    await self.emulate_focus(self.context)
+                # One session at a time starts / attaches to this port's Chrome.
+                lock = self._chrome_port_lock(self.debug_port)
+                await asyncio.to_thread(lock.acquire)
+                try:
+                    self.chrome_process, self.browser = await self.start_chrome(
+                        tag, args)
+                    self.context = self.browser.contexts[0]
+                    first = self._register_chrome()
+                    # Every session works in its OWN tab: the first session of this
+                    # Chrome may use a blank tab (a new Chrome's start tab); a tab already
+                    # on the site is never taken (pick_page), every other case opens a new one.
+                    self.page = ((self.pick_page(self.context, host) if first else None)
+                                 or await self.context.new_page())
+                finally:
+                    lock.release()
+                # Always (not only headless): a page that does not think it has focus
+                # cannot use the clipboard, so a Copy button in a background tab or a
+                # covered window would copy nothing.
+                await self.emulate_focus(self.context)
             else:
                 self.browser, self.context = await self.launch_browser()
                 self.page = await self.context.new_page()
+            await self.hide_window()            # behind every other window (BACKGROUND_WINDOW)
         except Exception:
+            self._release_chrome()
             await self.playwright.stop()
             self.playwright = None
             raise
 
+    async def _initialize_provider(self):
+        """
+        Inputs: none.
+        Output: None. Starts Playwright and opens the site (open_browser: persistent
+        Chrome over CDP when self.login, else a fresh Chromium; both honour
+        self.headless), goes to START_URL (else BASE_URL) and, when self.login or
+        LOGIN_ALWAYS, waits until it is signed in (_wait_for_login). Sessions that
+        need more after start-up (Claude's project mode) extend it.
+        """
+        tag = self._tag()
+        await self.open_browser(login=self.login, host=self.HOST, tag=tag)
+        print(f"[{tag}] Navigating to {tag}...")
+        await self.page.goto(self.START_URL or self.BASE_URL, wait_until="domcontentloaded")
+        if self.login or self.LOGIN_ALWAYS:
+            await self._wait_for_login()
+        print(f"[{tag}] Session active.")
+
     # ------------------------------------------------------------------
-    # Login wait (every session calls _wait_for_login after opening its site)
+    # Login wait (_initialize_provider calls _wait_for_login after opening the site)
     # ------------------------------------------------------------------
     LOGIN_WAIT_SEC = 300            # windowed: time given to log in by hand
     LOGIN_POLL_SEC = 1              # seconds between is_logged_in() checks
@@ -1216,9 +2110,9 @@ class ChatSession(ReplyProtocol, ABC):
 
     async def _wait_for_login(self, tag: str | None = None) -> None:
         """
-        Inputs: tag (str|None) - log prefix ("ChatGPT"); None = the class name
-        without "Session". Uses is_logged_in(), self.headless and
-        self.login_wait_sec when a session sets it (else LOGIN_WAIT_SEC).
+        Inputs: tag (str|None) - log prefix ("ChatGPT"); None = _tag(). Uses
+        is_logged_in(), self.headless and self.login_wait_sec when a session sets it
+        (else LOGIN_WAIT_SEC).
         Output: None once is_logged_in() is True, checked every LOGIN_POLL_SEC.
         Windowed: once the page has been logged out for LOGIN_TIP_DELAY_SEC it prints
         "Not logged in" and shows LOGIN_TIP in the page's status overlay (top right),
@@ -1230,7 +2124,7 @@ class ChatSession(ReplyProtocol, ABC):
         RuntimeError, since there is no window to log in. Raises RuntimeError on
         timeout or when the session stops.
         """
-        tag = tag or self.__class__.__name__.removesuffix("Session")
+        tag = tag or self._tag()
         limit = (self.HEADLESS_LOGIN_GRACE_SEC if self.headless
                  else getattr(self, "login_wait_sec", None) or self.LOGIN_WAIT_SEC)
         loop = asyncio.get_running_loop()
@@ -1260,6 +2154,12 @@ class ChatSession(ReplyProtocol, ABC):
                     print(f"[{tag}] Not logged in - please log in in the browser window "
                           f"(waiting up to {limit:g}s)...")
                     announced = True
+                    if self.BACKGROUND_WINDOW:       # you need to see it to sign in
+                        await self.set_window_state("normal")
+                        try:
+                            await asyncio.wait_for(self.page.bring_to_front(), timeout=5)
+                        except Exception:
+                            pass
                 await self.update_overlay(
                     self.LOGIN_TIP.format(tag=tag, left=max(int(deadline - now), 0)),
                     color=self.OVERLAY_WAIT)
@@ -1271,6 +2171,89 @@ class ChatSession(ReplyProtocol, ABC):
                                       color=self.OVERLAY_OK)
             # Logging in may reload the page into a different layout.
             await self.page.wait_for_timeout(1500)
+            await self.hide_window()            # back behind the other windows
+
+    # ------------------------------------------------------------------
+    # Composer (every session's message box)
+    # ------------------------------------------------------------------
+    # COMPOSER_SELECTORS (set per session) are tried in order; only VISIBLE matches
+    # count, so a hidden duplicate (Quill's div.ql-clipboard) is never picked. Of the
+    # visible matches of a selector, COMPOSER_PICK chooses the "first" or the "last".
+    COMPOSER_SELECTORS: list[str] = []
+    COMPOSER_PICK = "first"
+    COMPOSER_FIND_SEC = 30          # get_composer keeps looking this long
+    COMPOSER_TRY_MS = 1000          # wait per selector and round
+    COMPOSER_READY_TIMEOUT_SEC = 60 # wait_composer_ready: wait for visible + editable
+
+    def _composer_hint(self) -> str:
+        """
+        Inputs: none.
+        Output: str - extra text for the "composer not found" error (e.g. "the browser
+        is on the sign-in page"); "" = none. Sessions override it.
+        """
+        return ""
+
+    async def get_composer(self):
+        """
+        Inputs: none.
+        Output: Locator - the visible message box: the COMPOSER_PICK ("first" or
+        "last") VISIBLE match of the first COMPOSER_SELECTORS entry that has one. All
+        selectors are tried in turn (COMPOSER_TRY_MS each), again and again, for up to
+        COMPOSER_FIND_SEC; the tab is brought to the front after the first round (a
+        background tab may not render). Raises RuntimeError with the URL, the hint
+        (_composer_hint) and the last error when none shows up, or as soon as the
+        session stops.
+        """
+        self.ensure_running()
+        tag = self._tag()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.COMPOSER_FIND_SEC
+        last_error = None
+        rounds = 0
+        while True:
+            for selector in self.COMPOSER_SELECTORS:
+                try:
+                    # ">> visible=true" keeps only visible matches, so the pick can never
+                    # be a hidden contenteditable that wait_for(visible) would wait on.
+                    matches = self.page.locator(f"{selector} >> visible=true")
+                    locator = matches.last if self.COMPOSER_PICK == "last" else matches.first
+                    await locator.wait_for(state="visible", timeout=self.COMPOSER_TRY_MS)
+                    print(f"[{tag}] Composer found: {selector}")
+                    return locator
+                except Exception as exc:
+                    last_error = exc
+            rounds += 1
+            self.ensure_running()
+            if loop.time() >= deadline:
+                break
+            if rounds == 1:
+                print(f"[{tag}] Composer not visible yet; still looking "
+                      f"(up to {self.COMPOSER_FIND_SEC}s).")
+                await self.raise_tab()      # nothing with BACKGROUND_WINDOW
+            await asyncio.sleep(0.5)
+
+        hint = self._composer_hint()
+        raise RuntimeError(
+            f"{tag} composer not found{f' ({hint})' if hint else ''}. "
+            f"Current URL: {self.page.url}. "
+            f"Last error: {last_error}"
+        )
+
+    async def wait_composer_ready(self, composer) -> None:
+        """
+        Inputs: composer (Locator) - the message box.
+        Output: None once it is visible and editable, checked every second for up to
+        COMPOSER_READY_TIMEOUT_SEC. Raises RuntimeError after that.
+        """
+        for _ in range(self.COMPOSER_READY_TIMEOUT_SEC):
+            try:
+                if await composer.is_visible() and await composer.is_editable():
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+        raise RuntimeError(
+            f"{self._tag()} composer did not become ready for the next prompt.")
 
     # ------------------------------------------------------------------
     # Prompt insertion (used by every session's send_prompt)
@@ -1284,33 +2267,66 @@ class ChatSession(ReplyProtocol, ABC):
         "--disable-renderer-backgrounding",
         "--disable-backgrounding-occluded-windows",
     )
-    FILL_TIMEOUT_MS = 8000      # fill() normally takes well under a second
-
-    # The prompt first goes in with ONE synthetic paste (PASTE_JS): the editor
-    # (ProseMirror, Quill, a React textarea) builds its document from the whole text
-    # in a single transaction, which is faster and uses less memory than fill() /
-    # insert_text on long text, and the text crosses to the page only once. Only
-    # the composer's length comes back (no copy of the text). If the paste does not
-    # land, fill() and then insert_text are tried as before.
-    # USE_PASTE_INSERT = False (class or one bot) skips the paste; PASTE_MAX_CHARS
-    # pastes only prompts up to that many characters (None = any length). A site
-    # that takes the paste but leaves the composer short (it may have turned the
-    # text into an attachment) gets the paste turned off for the rest of that bot.
-    USE_PASTE_INSERT = True
-    PASTE_MAX_CHARS: int | None = None
+    # Every prompt goes in by CHUNKED PASTE only (no fill(), no keyboard.insert_text).
+    # The prompt is cut into pieces of at most PASTE_CHUNK_CHARS characters, at line
+    # breaks where possible (_split_chunks); the composer is cleared once
+    # (CLEAR_COMPOSER_JS), then each piece is pasted at the END of the composer with
+    # one synthetic paste event (APPEND_PASTE_JS). Each piece is one small editor
+    # transaction, so a long prompt never keeps the page's main thread busy for long
+    # (one huge fill() froze ChatGPT's ProseMirror editor), and a site that turns ONE
+    # big paste into an attachment keeps short pieces as text. Every page call has a
+    # time limit (PASTE_EVAL_TIMEOUT_MS), so a frozen page fails within seconds
+    # instead of after Playwright's 30 s default. Only the composer's length comes
+    # back from the page, never the text.
+    PASTE_CHUNK_CHARS = 4000        # most characters per pasted piece
+    PASTE_CHUNK_PAUSE_SEC = 0.15    # pause between pieces, so the page can render
+    PASTE_EVAL_TIMEOUT_MS = 8000    # most time one page call (clear / paste) may take
+    COMPOSER_READ_TIMEOUT_MS = 5000 # most time reading the composer's text / length may take
     INSERT_MIN_RATIO = 0.9      # the composer must hold this share of the prompt
     # Seconds a paste may take to show up in the composer. Some editors apply a paste
     # after the event (Quill, Gemini's prompt box, does it on a timer), so the length
-    # is polled this long before the paste is judged short.
+    # is polled this long before the piece is judged not to have landed.
     PASTE_SETTLE_SEC = 3.0
 
-    # (composer, text) -> {len, handled}: replaces the composer's content with text.
-    # textarea / input: the native value setter (so React sees the change) + one
-    # input event. contenteditable: selects everything in it, dispatches a paste
+    # composer -> characters left in it (whitespace not counted). Empties the
+    # composer: textarea / input through the native value setter (so React sees the
+    # change) + one input event; contenteditable by selecting its content and
+    # execCommand('delete'), only when it holds text (no key is pressed, and an
+    # empty editor is left alone).
+    CLEAR_COMPOSER_JS = r"""
+        e => {
+            const count = () => ((e.value !== undefined ? e.value : e.innerText) || '')
+                .replace(/\s+/g, '').length;
+            e.focus();
+            if (typeof e.value === 'string') {
+                if (e.value) {
+                    const proto = e instanceof HTMLTextAreaElement
+                        ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, '');
+                    e.dispatchEvent(new Event('input', {bubbles: true}));
+                }
+                return count();
+            }
+            if (count()) {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(e);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                document.execCommand('delete');
+            }
+            return count();
+        }
+        """
+
+    # (composer, text) -> {len, handled}: adds text at the END of the composer (does
+    # not replace). textarea / input: the native value setter with value + text and
+    # one input event. contenteditable: puts the cursor after the last character
+    # (inside the last text node, or before a trailing <br>), dispatches a paste
     # event carrying text/plain; if no editor handled it, execCommand('insertText').
     # len = characters in the composer afterwards, whitespace not counted (editors
     # turn line breaks into paragraphs); handled = an editor took the paste event.
-    PASTE_JS = r"""
+    APPEND_PASTE_JS = r"""
         (e, text) => {
             const count = () => ((e.value !== undefined ? e.value : e.innerText) || '')
                 .replace(/\s+/g, '').length;
@@ -1318,13 +2334,18 @@ class ChatSession(ReplyProtocol, ABC):
             if (typeof e.value === 'string') {
                 const proto = e instanceof HTMLTextAreaElement
                     ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, text);
+                Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, e.value + text);
                 e.dispatchEvent(new Event('input', {bubbles: true}));
                 return {len: count(), handled: true};
             }
-            const sel = window.getSelection();
+            let n = e;
+            while (n.lastChild) n = n.lastChild;
             const range = document.createRange();
-            range.selectNodeContents(e);
+            if (n.nodeType === Node.TEXT_NODE) range.setStart(n, n.length);
+            else if (n === e) range.setStart(e, 0);
+            else range.setStartBefore(n);          // e.g. a trailing <br>
+            range.collapse(true);
+            const sel = window.getSelection();
             sel.removeAllRanges();
             sel.addRange(range);
             const dt = new DataTransfer();
@@ -1356,11 +2377,13 @@ class ChatSession(ReplyProtocol, ABC):
     async def _composer_text(self, composer) -> str:
         """
         Inputs: composer (Locator) - the message composer (contenteditable or textarea).
-        Output: str - the text in it, stripped ("" if it cannot be read).
+        Output: str - the text in it, stripped ("" if it cannot be read within
+        COMPOSER_READ_TIMEOUT_MS, e.g. on a frozen page).
         """
         try:
             return (await composer.evaluate(
-                "e => (e.value !== undefined ? e.value : e.innerText) || ''")).strip()
+                "e => (e.value !== undefined ? e.value : e.innerText) || ''",
+                timeout=self.COMPOSER_READ_TIMEOUT_MS)).strip()
         except Exception:
             return ""
 
@@ -1368,116 +2391,120 @@ class ChatSession(ReplyProtocol, ABC):
         """
         Inputs: composer (Locator) - the message composer.
         Output: int - characters in it, whitespace not counted (0 if it cannot be
-        read). Only the number is sent back from the page, not the text.
+        read within COMPOSER_READ_TIMEOUT_MS). Only the number is sent back from the
+        page, not the text.
         """
         try:
-            return int(await composer.evaluate(self.COMPOSER_LEN_JS))
+            return int(await composer.evaluate(self.COMPOSER_LEN_JS,
+                                               timeout=self.COMPOSER_READ_TIMEOUT_MS))
         except Exception:
             return 0
 
-    async def _paste_prompt(self, composer, prompt_text: str) -> bool:
+    @staticmethod
+    def _split_chunks(text: str, size: int) -> list[str]:
         """
-        Inputs: composer (Locator) - the message composer; prompt_text (str).
-        Output: bool - True when one paste (PASTE_JS) left at least INSERT_MIN_RATIO
-        of the prompt's characters in the composer (whitespace ignored; an editor
-        that took the paste event gets PASTE_SETTLE_SEC to insert it). False when
-        the paste is off (USE_PASTE_INSERT), the prompt is longer than
-        PASTE_MAX_CHARS, the page raised an error, or too little landed; the caller
-        then uses fill(). When an editor took the paste but the composer stayed
-        short, USE_PASTE_INSERT is set False on this bot. Never raises.
+        Inputs: text (str) - the prompt; size (int) - most characters per piece (>= 1).
+        Output: list[str] - pieces that join back to exactly `text`, in order. Each
+        piece is made of whole lines (cut after a line break) as long as they fit in
+        `size`; a single line longer than `size` is cut into `size`-long pieces (never
+        between a CR and its LF). An empty text gives [].
         """
-        if not self.USE_PASTE_INSERT:
-            return False
-        if self.PASTE_MAX_CHARS and len(prompt_text) > self.PASTE_MAX_CHARS:
-            return False
-        tag = self.__class__.__name__.removesuffix("Session")
-        try:
-            res = await composer.evaluate(self.PASTE_JS, prompt_text)
-        except Exception as exc:
-            print(f"[{tag}] Paste failed ({type(exc).__name__}: {exc}); using fill().")
-            return False
-
-        want = self._nonspace_len(prompt_text)
-        got = int((res or {}).get("len") or 0)
-        if got < self.INSERT_MIN_RATIO * want and (res or {}).get("handled"):
-            # The editor took the paste event: it may insert the text a moment later.
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + self.PASTE_SETTLE_SEC
-            while got < self.INSERT_MIN_RATIO * want and loop.time() < deadline:
-                await asyncio.sleep(0.1)
-                got = max(got, await self._composer_len(composer))
-        if got >= self.INSERT_MIN_RATIO * want:
-            return True
-        if (res or {}).get("handled"):
-            self.USE_PASTE_INSERT = False
-            print(f"[{tag}] The page took the paste but the composer holds only "
-                  f"{got}/{want} chars (the site may have made it an attachment). "
-                  "Paste is off for this session; using fill(). Set PASTE_MAX_CHARS "
-                  f"on {self.__class__.__name__} to paste only shorter prompts.")
-        else:
-            print(f"[{tag}] Paste left {got}/{want} chars in the composer; using fill().")
-        return False
+        size = max(int(size), 1)
+        chunks, buf = [], ""
+        for line in text.splitlines(keepends=True):
+            while len(line) > size:
+                if buf:
+                    chunks.append(buf)
+                    buf = ""
+                cut = size - 1 if size > 1 and line[size - 1] == "\r" else size
+                chunks.append(line[:cut])
+                line = line[cut:]
+            if buf and len(buf) + len(line) > size:
+                chunks.append(buf)
+                buf = ""
+            buf += line
+        if buf:
+            chunks.append(buf)
+        return chunks
 
     def _log_insert(self, method: str, prompt_text: str, started: float,
                     note: str = "") -> None:
         """
-        Inputs: method (str) - how the prompt went in ("paste", "fill()",
-        "insert_text"); prompt_text (str); started (float) - loop time when the
-        insertion began; note (str) - extra text for the log line.
+        Inputs: method (str) - how the prompt went in ("chunked paste");
+        prompt_text (str); started (float) - loop time when the insertion began;
+        note (str) - extra text for the log line.
         Output: None. Prints one line per prompt, e.g. "[Gemini] Prompt inserted with
-        paste (14,812 chars, 0.21s).", and keeps the method in self.last_insert_method.
+        chunked paste (14,812 chars, 0.41s), 4 piece(s).", and keeps the method in
+        self.last_insert_method.
         """
-        tag = self.__class__.__name__.removesuffix("Session")
         took = asyncio.get_running_loop().time() - started
         self.last_insert_method = method
-        print(f"[{tag}] Prompt inserted with {method} "
+        print(f"[{self._tag()}] Prompt inserted with {method} "
               f"({len(prompt_text):,} chars, {took:.2f}s){note}.")
 
     async def _insert_prompt(self, composer, prompt_text: str):
         """
         Inputs: composer (Locator) - the message composer; prompt_text (str).
-        Output: Locator - the composer that now holds the prompt (it replaces whatever
-        was in it). Brings the tab to the front, then tries one synthetic paste
-        (_paste_prompt). If that does not land, fill() with FILL_TIMEOUT_MS. If fill()
-        stalls (a throttled or frozen tab), finds the composer again, focuses it,
-        clears what is in it and types the prompt with keyboard.insert_text (CDP
-        Input.insertText: no visibility / frame checks). Raises RuntimeError if the
-        composer then holds less than INSERT_MIN_RATIO of the prompt (spaces ignored).
-        Whichever method worked is logged with its time (_log_insert).
+        Output: Locator - the composer, now holding exactly the prompt (whatever was
+        in it before is removed). The only way a prompt goes in, for every session:
+        brings the tab to the front, clears the composer once (CLEAR_COMPOSER_JS),
+        then pastes the prompt piece by piece (_split_chunks, PASTE_CHUNK_CHARS each)
+        at the end of the composer (APPEND_PASTE_JS), PASTE_CHUNK_PAUSE_SEC apart.
+        After every piece the composer must hold at least INSERT_MIN_RATIO of the
+        characters pasted so far (whitespace ignored; an editor that took the paste
+        event gets PASTE_SETTLE_SEC to apply it). No fill(), no keyboard input.
+        Raises RuntimeError when the composer cannot be cleared, a paste errors or
+        takes longer than PASTE_EVAL_TIMEOUT_MS (a frozen page), or a piece does not
+        land (the site may have turned it into an attachment: lower
+        PASTE_CHUNK_CHARS). The result is logged (_log_insert).
         """
-        tag = self.__class__.__name__.removesuffix("Session")
-        started = asyncio.get_running_loop().time()
-        try:
-            await self.page.bring_to_front()
-        except Exception:
-            pass
-
-        if await self._paste_prompt(composer, prompt_text):
-            self._log_insert("paste", prompt_text, started)
-            return composer
+        tag = self._tag()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await self.raise_tab()              # nothing with BACKGROUND_WINDOW
 
         try:
-            await composer.fill(prompt_text, timeout=self.FILL_TIMEOUT_MS)
-            self._log_insert("fill()", prompt_text, started)
-            return composer
+            await composer.evaluate(self.CLEAR_COMPOSER_JS,
+                                    timeout=self.PASTE_EVAL_TIMEOUT_MS)
         except Exception as exc:
-            print(f"[{tag}] fill() stalled ({type(exc).__name__}); "
-                  "typing the prompt with insert_text instead.")
-
-        composer = await self.get_composer()
-        await composer.evaluate("e => e.focus()")
-        if await self._composer_len(composer):         # clear only what is there
-            await self.page.keyboard.press("Control+A")
-            await self.page.keyboard.press("Delete")
-        await self.page.keyboard.insert_text(prompt_text)
-
-        got = await self._composer_len(composer)
-        want = self._nonspace_len(prompt_text)
-        if not got or got < self.INSERT_MIN_RATIO * want:
             raise RuntimeError(
-                f"Prompt was not inserted into the {tag} composer ({got}/{want} "
-                f"chars). Current URL: {self.page.url}")
-        self._log_insert("insert_text", prompt_text, started, note=", after fill() stalled")
+                f"Could not clear the {tag} composer before pasting the prompt "
+                f"({type(exc).__name__}: {exc}); the page may be frozen. "
+                f"Current URL: {self.page.url}") from exc
+
+        chunks = self._split_chunks(prompt_text, self.PASTE_CHUNK_CHARS)
+        expected = got = 0
+        for i, chunk in enumerate(chunks, 1):
+            self.ensure_running()
+            expected += self._nonspace_len(chunk)
+            try:
+                res = await composer.evaluate(self.APPEND_PASTE_JS, chunk,
+                                              timeout=self.PASTE_EVAL_TIMEOUT_MS)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Pasting piece {i}/{len(chunks)} into the {tag} composer failed "
+                    f"({type(exc).__name__}: {exc}); the page may be frozen. "
+                    f"Current URL: {self.page.url}") from exc
+
+            got = int((res or {}).get("len") or 0)
+            if got < self.INSERT_MIN_RATIO * expected and (res or {}).get("handled"):
+                # The editor took the paste event: it may apply it a moment later.
+                deadline = loop.time() + self.PASTE_SETTLE_SEC
+                while got < self.INSERT_MIN_RATIO * expected and loop.time() < deadline:
+                    await asyncio.sleep(0.1)
+                    got = max(got, await self._composer_len(composer))
+            if got < self.INSERT_MIN_RATIO * expected:
+                raise RuntimeError(
+                    f"Piece {i}/{len(chunks)} of the prompt did not land in the {tag} "
+                    f"composer ({got}/{expected} chars so far; the site may have turned "
+                    f"it into an attachment - lower {self.__class__.__name__}"
+                    f".PASTE_CHUNK_CHARS, now {self.PASTE_CHUNK_CHARS}). "
+                    f"Current URL: {self.page.url}")
+            if i < len(chunks):
+                await asyncio.sleep(self.PASTE_CHUNK_PAUSE_SEC)
+
+        self._log_insert("chunked paste", prompt_text, started,
+                         note=f", {len(chunks)} piece(s)")
         return composer
 
     # ------------------------------------------------------------------
@@ -1485,33 +2512,8 @@ class ChatSession(ReplyProtocol, ABC):
     # ------------------------------------------------------------------
 
     @abstractmethod
-    async def _resume_chat(self, chat_title: str) -> bool:
-        """Inputs: chat_title (str). Output: bool - True if an existing chat was resumed."""
-        raise NotImplementedError
-
-    @abstractmethod
-    async def _save_chat_token(self, chat_title: str) -> bool:
-        """Inputs: chat_title (str). Output: bool - True if the conversation ID was saved."""
-        raise NotImplementedError
-
-    @abstractmethod
-    async def _initialize_provider(self):
-        """Inputs: none. Output: None. Provider-specific browser initialization."""
-        raise NotImplementedError
-
-    @abstractmethod
     async def is_logged_in(self) -> bool:
         """Inputs: none. Output: bool - whether the provider is logged in."""
-        raise NotImplementedError
-
-    @abstractmethod
-    async def ensure_chat(self, chat_title: str) -> bool:
-        """Inputs: chat_title (str). Output: bool - resumed/created the chat."""
-        raise NotImplementedError
-
-    @abstractmethod
-    async def get_composer(self):
-        """Inputs: none. Output: the provider's message composer locator."""
         raise NotImplementedError
 
     @abstractmethod
@@ -1526,8 +2528,175 @@ class ChatSession(ReplyProtocol, ABC):
 
     @abstractmethod
     async def delete_current_chat_from_recents(self):
-        """ """
+        """
+        Inputs: none. Output: None on success. Deletes the open chat through the
+        site's own UI; raises RuntimeError at the step that fails.
+        """
         raise NotImplementedError
+
+    # ------------------------------------------------------------------
+    # Chat addresses: id <-> URL, and the resume token log/<chat title>/meta.json
+    # ------------------------------------------------------------------
+
+    # Class methods: they only read CHAT_ID_RE, so the GUI can call them on a session
+    # class without starting a bot (ClaudeSession.chat_id_from_url(url)); bot.method()
+    # works as before.
+    @classmethod
+    def chat_id_from_url(cls, url: str | None) -> str | None:
+        """Inputs: url (str|None). Output: str|None - the chat id, or None if url is not a chat."""
+        if not cls.CHAT_ID_RE:
+            return None
+        m = cls.CHAT_ID_RE.search(urlparse(url or "").path)   # path only: no ?query / #frag
+        return m.group(1) if m else None
+
+    @classmethod
+    def is_chat_url(cls, url):
+        """Inputs: url (str|None). Output: bool - url opens one chat."""
+        return cls.chat_id_from_url(url) is not None
+
+    def chat_url_for(self, urlid: str, token: dict | None = None) -> str:
+        """
+        Inputs: urlid (str) - a chat id; token (dict|None) - the resume token it came
+        from (Gemini reads its "kind").
+        Output: str - the chat's full URL: BASE_URL + CHAT_URL_PATH with the id.
+        Raises NotImplementedError when the session has no CHAT_URL_PATH.
+        """
+        if not self.CHAT_URL_PATH:
+            raise NotImplementedError(f"{self.__class__.__name__} has no CHAT_URL_PATH")
+        return self.BASE_URL + self.CHAT_URL_PATH.format(id=urlid)
+
+    def _current_chat_id(self) -> str:
+        """
+        Inputs: none (uses self.page.url).
+        Output: str - the id of the chat open now (chat_id_from_url). Raises
+        RuntimeError when the page is not on a chat.
+        """
+        chat_id = self.chat_id_from_url(self.page.url)
+        if not chat_id:
+            raise RuntimeError(
+                "Cannot delete the current conversation: "
+                f"the current URL is not a conversation URL: {self.page.url}")
+        return chat_id
+
+    def _token_extra(self) -> dict:
+        """
+        Inputs: none.
+        Output: dict - session-specific keys _save_chat_token adds to the resume token
+        (Gemini: "kind"); {} = none.
+        """
+        return {}
+
+    async def _save_chat_token(self, chat_title: str) -> bool:
+        """
+        Inputs: chat_title (str).
+        Output: bool - True when the chat open now was written to the resume token
+        log/<chat_title>/meta.json (atomically, other keys kept): "urlid" (the chat
+        resumed next time), "urlids" (every chat of this title, oldest first - a full
+        ChatGPT chat is replaced by a new one, and all of them are deleted at the end),
+        "round_idx" and _token_extra(). The URL is also recorded in chat_urls. False
+        when the URL holds no chat id or the file cannot be written.
+        """
+        self.ensure_running()
+        tag = self._tag()
+        urlid = self.chat_id_from_url(self.page.url)
+        if not urlid:
+            print(f"[{tag}] No conversation ID in current URL.")
+            return False
+
+        path = self._token_path(chat_title)
+        token = self._read_token(chat_title)
+        urlids = [u for u in (token.get("urlids") or []) if u]
+        if not urlids and token.get("urlid"):
+            urlids = [token["urlid"]]              # token written before the list
+        token["urlids"] = [u for u in urlids if u != urlid] + [urlid]   # this one last
+        token["urlid"] = urlid
+        token["round_idx"] = self.round_idx
+        token.update(self._token_extra())
+        self.remember_chat_url(self.page.url)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._atomic_write_json(path, token)
+        except OSError as e:
+            print(f"[{tag}] Could not save chat token: {e}")
+            return False
+        print(f"[{tag}] Saved chat '{chat_title}' with ID '{urlid}'.")
+        return True
+
+    async def _resume_chat(self, chat_title: str) -> bool:
+        """
+        Inputs: chat_title (str).
+        Output: bool - True when the resume token log/<chat_title>/meta.json names a
+        chat (its newest "urlids" entry, else "urlid") and, after opening it and
+        waiting CHECK_REDIRECT_TIMEOUT_MS (a deleted chat redirects away), the page is
+        still on that chat (same chat id). Every chat of the token is then recorded in
+        chat_urls, so the delete at the end removes the older ones too. False (with a
+        message) otherwise; never raises.
+        """
+        self.ensure_running()
+        tag = self._tag()
+        token = self._read_token(chat_title)
+        if not token:
+            print(f"[{tag}] No saved chat found for '{chat_title}'.")
+            return False
+        urlids = [u for u in (token.get("urlids") or []) if u]
+        urlid = urlids[-1] if urlids else token.get("urlid")
+        if not urlid:
+            print(f"[{tag}] No conversation ID found for '{chat_title}'.")
+            return False
+        if urlid not in urlids:
+            urlids.append(urlid)
+
+        try:
+            url = self.chat_url_for(urlid, token)
+            print(f"[{tag}] Resuming chat '{chat_title}': {url}")
+            await self.page.goto(url, wait_until="domcontentloaded")
+            await self.page.wait_for_timeout(self.CHECK_REDIRECT_TIMEOUT_MS)
+        except Exception as e:
+            print(f"[{tag}] Could not resume chat '{chat_title}': {e}")
+            return False
+
+        if self.chat_id_from_url(self.page.url) != urlid:
+            print(f"[{tag}] Saved chat '{chat_title}' is no longer valid.")
+            return False
+        print(f"[{tag}] Chat '{chat_title}' resumed.")
+        for old in urlids:
+            self.remember_chat_url(self.chat_url_for(old, token))
+        return True
+
+    async def _goto_and_check(self, url: str) -> bool:
+        """
+        Inputs: url (str) - a chat URL.
+        Output: bool - True when, after opening url and waiting
+        CHECK_REDIRECT_TIMEOUT_MS, the page is still on url's path; False when the
+        site redirected elsewhere (a deleted or inaccessible chat). Raises what goto
+        raises.
+        """
+        await self.page.goto(url, wait_until="domcontentloaded")
+        await self.page.wait_for_timeout(self.CHECK_REDIRECT_TIMEOUT_MS)
+        return self._url_path(self.page.url) == self._url_path(url)
+
+    # ------------------------------------------------------------------
+    # Chat deletion
+    # ------------------------------------------------------------------
+
+    async def _wait_link_gone(self, selector: str, chat_id: str, tries: int = 40) -> None:
+        """
+        Inputs: selector (str) - the deleted chat's sidebar link; chat_id (str) - for
+        the log; tries (int) - checks 0.5 s apart.
+        Output: None once no element matches selector (the chat left the sidebar).
+        Raises RuntimeError when it is still there after the last check.
+        """
+        for _ in range(tries):
+            try:
+                if await self.page.locator(selector).count() == 0:
+                    print(f"[{self._tag()}] Successfully deleted conversation {chat_id}.")
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        raise RuntimeError(
+            "Deletion was requested, but the conversation could not be "
+            f"verified as removed from the sidebar: {chat_id}")
 
     # After a successful delete, delete_current_chat opens the chat's old URL again
     # to check it really is gone (verify_chat_deleted), for every LLM. False = trust
@@ -1551,11 +2720,7 @@ class ChatSession(ReplyProtocol, ABC):
         try:
             self.ensure_running()
             print(f"[Pipeline] Delete check: opening the old chat URL {url}")
-            await self.page.goto(url, wait_until="domcontentloaded")
-            await self.page.wait_for_timeout(self.CHECK_REDIRECT_TIMEOUT_MS)
-            wanted = urlparse(url).path.rstrip("/")
-            actual = urlparse(self.page.url).path.rstrip("/")
-            if wanted != actual:
+            if not await self._goto_and_check(url):
                 print(f"[Pipeline] Delete check: OK - the old URL redirects to "
                       f"{self.page.url}, so the chat is gone.")
                 result = True
@@ -1595,39 +2760,63 @@ class ChatSession(ReplyProtocol, ABC):
             line += f" - {status['error']}"
         print(line)
 
-    async def delete_current_chat(self) -> bool:
+    # ------------------------------------------------------------------
+    # Chat URLs of this run (a full chat is replaced by a new one)
+    # ------------------------------------------------------------------
+    def remember_chat_url(self, url: str | None, write: bool = True) -> None:
+        """
+        Inputs: url (str | None) - a URL the session's chat is (now) at; write (bool) -
+        rewrite log/<time>/meta.json at once.
+        Output: None. Adds url to self.chat_urls (oldest first; a URL whose path is
+        already there is not added again) when it is a chat URL (is_chat_url).
+        Never raises.
+        """
+        try:
+            path = self._url_path(url)
+            known = {self._url_path(u) for u in self.chat_urls}
+            if self.is_chat_url(url) and path not in known:
+                self.chat_urls.append(url)
+                print(f"[Session] Chat URL recorded ({len(self.chat_urls)}): {url}")
+                if write:
+                    self._write_session_meta()
+        except Exception as e:
+            print(f"[Session] Could not record the chat URL: {e}")
+
+    async def _prepare_page_for_delete(self) -> None:
         """
         Inputs: none.
-        Output: bool - True if the chat was deleted, False if the deletion failed.
-        Deletes the open chat with the provider's delete_current_chat_from_recents.
-        With VERIFY_DELETE (default) the chat's old URL is then opened again
-        (verify_chat_deleted): when it still shows the chat's messages the delete
-        counts as failed. The result is printed ("[Pipeline] Chat delete result:")
-        and written into log/<time>/meta.json as "chat_delete" (url, deleted,
-        verified: true / false / null = not checked, error, at). After a successful
-        deletion the chat's local record folder log/<chat title>/ is removed too
-        (_delete_chat_record), so the next run starts a new chat at once; after a
-        failed one it is kept, so the chat can still be resumed. Never raises, so
-        it is safe in a `finally` block and won't hide the original exception.
+        Output: None. Hook run before each chat is deleted (delete_current_chat), so a
+        page left frozen or half-way by an error can still be used. Base: nothing;
+        ChatGPT recovers a frozen tab. Must not raise.
         """
-        url = None
-        try:
-            if self.page is not None and not self.page.is_closed():
-                url = self.page.url
-        except Exception:
-            pass
-        status = {"url": url, "deleted": False, "verified": None, "error": None,
-                  "at": datetime.now().isoformat(timespec="seconds")}
 
+    async def _delete_one_chat(self, url: str | None) -> dict:
+        """
+        Inputs: url (str | None) - the chat to delete (None: the chat open now).
+        Output: dict - {"url", "deleted", "verified", "error"} for it. Opens url
+        first when the page is not on it; a chat URL that redirects elsewhere is
+        already gone and counts as deleted (verified). Then deletes the open chat
+        with delete_current_chat_from_recents and, with VERIFY_DELETE, checks the old
+        URL no longer opens it (verify_chat_deleted). Never raises.
+        """
+        status = {"url": url, "deleted": False, "verified": None, "error": None}
         try:
-            print("[Pipeline] Deleting the conversation from Recents...")
+            self.ensure_running()
+            await self._prepare_page_for_delete()
+            if url and self._url_path(self.page.url) != self._url_path(url):
+                print(f"[Pipeline] Opening {url} to delete it...")
+                if not await self._goto_and_check(url):
+                    print(f"[Pipeline] {url} redirects to {self.page.url}: that chat is "
+                          "already gone.")
+                    status.update(deleted=True, verified=True)
+                    return status
+            print(f"[Pipeline] Deleting the conversation {url or self.page.url} from Recents...")
             await self.delete_current_chat_from_recents()
             print("[Pipeline] Conversation deleted from Recents.")
         except Exception as e:
-            print(f"[Pipeline] Could not delete the conversation from Recents: {e}")
+            print(f"[Pipeline] Could not delete the conversation {url or ''} from Recents: {e}")
             status["error"] = str(e) or e.__class__.__name__
-            self._record_delete(status)
-            return False
+            return status
 
         status["deleted"] = True
         if self.VERIFY_DELETE and url and urlparse(url).path.strip("/"):
@@ -1636,10 +2825,61 @@ class ChatSession(ReplyProtocol, ABC):
             status["deleted"] = False
             status["error"] = ("the delete reported success, but the old chat URL "
                                "still opens with its messages")
-            self._record_delete(status)
-            return False
+        return status
 
+    async def delete_current_chat(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True if every chat of this run was deleted, False if any
+        deletion failed. The chats are self.chat_urls (every chat URL the run used:
+        a chat that was full and replaced by a new one is there too) plus the chat
+        open now; the open one is deleted first, then the others, oldest first, each
+        opened by its URL (_delete_one_chat) - so a delete still works when an error
+        left the page on another URL. A failure on one chat does not stop the rest.
+        The result is printed ("[Pipeline] Chat delete result:") and written into
+        log/<time>/meta.json as "chat_delete" (url = the chat open at the start,
+        deleted / verified for all of them together - verified: true / false / null
+        = not checked - error, at, and "chats": one entry per chat). Only when every
+        chat was deleted is the chat's local record folder log/<chat title>/ removed
+        (_delete_chat_record), so the next run starts a new chat at once; otherwise
+        it is kept, so the chat can still be resumed. Never raises, so it is safe in
+        a `finally` block and won't hide the original exception.
+        """
+        current = None
+        try:
+            if self.page is not None and not self.page.is_closed():
+                current = self.page.url
+        except Exception:
+            pass
+        urls: list[str | None] = []
+        if current and self.is_chat_url(current):
+            urls.append(current)
+        seen = {self._url_path(u) for u in urls}
+        for u in self.chat_urls:                # the same chat once, by its path
+            if self._url_path(u) not in seen:
+                seen.add(self._url_path(u))
+                urls.append(u)
+        if not urls:
+            urls = [None]                      # no chat URL known: try the open page
+
+        if len(urls) > 1:
+            print(f"[Pipeline] Deleting {len(urls)} chats of this run.")
+        results = [await self._delete_one_chat(u) for u in urls]
+
+        verified = [r["verified"] for r in results]
+        status = {
+            "url": current,
+            "deleted": all(r["deleted"] for r in results),
+            "verified": (False if False in verified else None if None in verified
+                         else True),
+            "error": "; ".join(f"{r['url'] or 'open chat'}: {r['error']}"
+                               for r in results if r["error"]) or None,
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "chats": results,
+        }
         self._record_delete(status)
+        if not status["deleted"]:
+            return False
         self._delete_chat_record()
         return True
 
@@ -1717,7 +2957,7 @@ class ChatSession(ReplyProtocol, ABC):
         waits for its composer, so a chat that turned out to be gone is left behind
         before the agent prompt is sent. Problems are printed, never raised.
         """
-        url = getattr(self, "NEW_CHAT_URL", None) or getattr(self, "BASE_URL", None)
+        url = getattr(self, "NEW_CHAT_URL", None) or self.BASE_URL
         if not url:
             return
         try:
@@ -1752,15 +2992,9 @@ class ChatSession(ReplyProtocol, ABC):
         self.ensure_running()
         try:
             print(f"[Session] Resuming chat from URL: {url}")
-            await self.page.goto(url, wait_until="domcontentloaded")
-            await self.page.wait_for_timeout(self.CHECK_REDIRECT_TIMEOUT_MS)
-
-            wanted = urlparse(url).path.rstrip("/")
-            actual = urlparse(self.page.url).path.rstrip("/")
-            if wanted != actual:           # redirected away: chat is gone
+            if not await self._goto_and_check(url):   # redirected away: chat is gone
                 print(f"[Session] Redirected to {self.page.url}; URL not usable.")
                 return False
-
             await self.get_composer()
             return True
         except Exception as e:
@@ -1821,7 +3055,7 @@ class ChatSession(ReplyProtocol, ABC):
         restored. Never raises.
         """
         try:
-            here = urlparse(self.page.url).path.rstrip("/")
+            here = self._url_path(self.page.url)
         except Exception:
             return
         if not here:
@@ -1835,7 +3069,7 @@ class ChatSession(ReplyProtocol, ABC):
             except (OSError, json.JSONDecodeError):
                 continue
             if (not isinstance(meta, dict)
-                    or urlparse(meta.get("url") or "").path.rstrip("/") != here):
+                    or self._url_path(meta.get("url")) != here):
                 continue
             started = str(meta.get("chat_start_time") or meta_path.parent.name)
             if best is None or started > best[0]:
@@ -1900,7 +3134,7 @@ class ChatSession(ReplyProtocol, ABC):
     PARTIAL_FILES_NOTE = (
         "This is some of the files needed (one message holds at most {limit} "
         "characters). If it is not enough, ask for the other files still needed, "
-        "one per line: ### extra file needed: <path>: [all]\n"
+        "one per line: ### I need: file content: <path>\n"
         "Not sent yet: {names}"
     )
 
@@ -1909,12 +3143,55 @@ class ChatSession(ReplyProtocol, ABC):
     # replies ignored.
     PART_NOTE = "(Part {i} of {n} of `{name}`: the file continues in the next message.)"
     PART_LAST_NOTE = "(Part {n} of {n} of `{name}`: the file is complete.)"
-    PART_WAIT_NOTE = "More follows in the next message - do not answer yet, reply only with OK."
+    PART_WAIT_NOTE = ("More follows in the next message - do not answer yet: reply with one "
+                      "window holding only the line " + WAIT_SIGNAL)
     PART_HEAD_ROOM = 400      # chars kept free in a part message for its header and note
     # Sent with every file message but the last when the files asked for need
     # more than one message (each message holds at most INLINE_MAX_CHARS).
-    MORE_FILES_NOTE = ("More of the files you asked for follow in the next message - "
-                       "do not answer yet, reply only with OK.")
+    MORE_FILES_NOTE = ("More of the files you asked for follow in the next message - do "
+                       "not answer yet: reply with one window holding only the line "
+                       + WAIT_SIGNAL)
+    # Short protocol reminders sent when the reply to such a message is not the wait
+    # signal, before the next message goes out (send_waiting).
+    WAIT_RETRIES = 2
+
+    async def send_waiting(self, text: str) -> str:
+        """
+        Inputs: text (str) - a message that ends with PART_WAIT_NOTE or MORE_FILES_NOTE
+        (more of the same answer follows).
+        Output: str - the LLM's reply. Sends text; while the reply is not the wait
+        signal (is_wait_signal), sends the short protocol reminder (reminder_prompt)
+        up to WAIT_RETRIES times, so the next part goes out only after a good reply
+        (after the last try it goes out anyway, with a log line). Sets
+        self._waiting_used, so upload_local_files ends its last message with
+        LAST_PART_NOTE.
+        """
+        self._waiting_used = True
+        reply = await self.send_prompt(text)
+        for n in range(1, self.WAIT_RETRIES + 1):
+            if self.is_wait_signal(reply):
+                return reply
+            print(f"[Upload] The reply to a part message was not the wait signal; sending "
+                  f"the short protocol reminder ({n}/{self.WAIT_RETRIES}).")
+            reply = await self.send_prompt(reminder_prompt(
+                "my last message said more follows in the next message, so the only "
+                "valid reply was one window holding only the line " + WAIT_SIGNAL + ".",
+                "More follows after your reply: send only that line now."))
+        if not self.is_wait_signal(reply):
+            print("[Upload] Still no wait signal; sending the next part anyway.")
+        return reply
+
+    @staticmethod
+    def _empty_file_block(name: str) -> str:
+        """
+        Inputs: name (str) - the file's path as asked.
+        Output: str - the block pasted for a file that exists but is empty: it tells
+        the LLM to write the whole file with a modified-code window.
+        """
+        return (f"\n### This is my file content: {name}\n"
+                "[THIS FILE EXISTS BUT IS EMPTY (0 characters of content). "
+                "There is nothing to patch: write its full content with "
+                f"'### This is a modified code:{name}' (no %%% part).]")
 
     @staticmethod
     def split_text(text: str, size: int) -> list[str]:
@@ -1970,41 +3247,35 @@ class ChatSession(ReplyProtocol, ABC):
         for i, chunk in enumerate(parts, 1):
             count = chunk.count("\n") + (0 if chunk.endswith("\n") or not chunk else 1)
             end = max(start + count - 1, start)
-            heads.append(f"### Content of `{name}` (part {i}/{n}, lines {start}-{end}):")
+            heads.append(f"### This is my file content: {name} (part {i}/{n}, "
+                         f"lines {start}-{end}):")
             if len(chunk) > size:
                 print(f"[Upload] {name}: part {i} is one line of {len(chunk)} chars "
                       f"(over {size}); sent whole, not cut.")
             start = end + 1
         for i, chunk in enumerate(parts[:-1], 1):
-            await self.send_prompt(
+            await self.send_waiting(
                 f"{heads[i - 1]}\n{chunk}\n\n"
                 + self.PART_NOTE.format(i=i, n=n, name=name) + "\n" + self.PART_WAIT_NOTE)
         return (f"\n{heads[-1]}\n{parts[-1]}\n"
                 + self.PART_LAST_NOTE.format(n=n, name=name))
 
-    # Files with a hierarchy (code, LaTeX, Markdown; see local/file_outline.py)
-    # asked for without brackets get their hierarchy first when they are at least
-    # this long; shorter ones are sent whole. "[hierarchy]" always gets it,
-    # "[all]" always gets the whole file.
     # Files with a hierarchy (code, LaTeX, Markdown; see local/file_outline.py) are
-    # asked for in two steps. HIERARCHY_FIRST on (default): the FIRST request for
-    # such a file always gets only its hierarchy, however short the file is, and
-    # brackets ([all] too) in that first request are ignored (FIRST_REQUEST_NOTE);
-    # every later request with brackets gets the parts named, or [all] the whole
-    # file; a later request without brackets gets the hierarchy again. Files
-    # without a hierarchy (.txt, .json, config files, ...) always come whole.
-    # Which files already had their hierarchy sent is kept in the file history
-    # (FileHistory.hierarchy_shown), so a resumed chat remembers it.
-    # HIERARCHY_FIRST off: the old rule - a file asked for without brackets gets
-    # its hierarchy only when it is at least HIERARCHY_MIN_CHARS long, shorter
-    # ones come whole, and brackets work on the first request too.
-    HIERARCHY_FIRST = True
+    # asked for in two steps. HIERARCHY_FIRST on: the FIRST request for such a file
+    # always gets only its hierarchy, however short the file is, and brackets ([all]
+    # too) in that first request are ignored (FIRST_REQUEST_NOTE); every later request
+    # with brackets gets the parts named, or [all] the whole file; a later request
+    # without brackets gets the hierarchy again. Files without a hierarchy (.txt,
+    # .json, config files, ...) always come whole. Which files already had their
+    # hierarchy sent is kept in the file history (FileHistory.hierarchy_shown), so a
+    # resumed chat remembers it.
+    # HIERARCHY_FIRST off (default since the "### I need:" protocol, where the LLM asks
+    # for a file's hierarchy or its content explicitly): a file asked for without
+    # brackets gets its hierarchy only when it is at least HIERARCHY_MIN_CHARS long,
+    # shorter ones come whole, and brackets work on the first request too.
+    HIERARCHY_FIRST = False
     HIERARCHY_MIN_CHARS = 6000
-    HIERARCHY_NOTE = (
-        "Ask only for the parts you need: ### extra file needed: {name}: "
-        "[kind, name][kind, name] (titles as above, outermost first; a comma = "
-        "another part), or {name}: [all] if you really need the whole file."
-    )
+    HIERARCHY_NOTE = ""        # nothing is added under a file hierarchy (the prompt explains it)
     FIRST_REQUEST_NOTE = (
         "`{name}` was asked for with brackets, but this is your first request for it: "
         "the first request for a file must name the file only (no brackets) and always "
@@ -2044,9 +3315,9 @@ class ChatSession(ReplyProtocol, ABC):
         (parse_extra_file_request: [] = no brackets, [["all"]], [["hierarchy"]],
         or title paths such as [["[h2, Install]", "[h3, Linux]"]]).
         Output: (block, whole) - the text to paste for this file and whether it is
-        the whole file. An empty file and a file without a hierarchy
-        (file_outline.build is None: .txt, .json, config files, ...) give the whole
-        file ("### Content of"), whatever was asked. A file with a hierarchy:
+        the whole file. An empty file (_empty_file_block) and a file without a
+        hierarchy (file_outline.build is None: .txt, .json, config files, ...) give
+        the whole file ("### Content of"), whatever was asked. A file with a hierarchy:
           * first request (HIERARCHY_FIRST, its hierarchy not sent yet in this
             chat): only the hierarchy ("### Hierarchy of", with line ranges and
             sizes) and HIERARCHY_NOTE, also when the request had brackets or [all]
@@ -2059,12 +3330,9 @@ class ChatSession(ReplyProtocol, ABC):
         shorter than HIERARCHY_MIN_CHARS comes whole, and brackets work at once.
         Every answer that holds the hierarchy is recorded (_mark_hierarchy).
         """
-        whole = f"\n### Content of `{name}`:\n{text}"
+        whole = f"\n### This is my file content: {name}\n{text}"
         if not text.strip():
-            return (f"\n### Content of `{name}`:\n"
-                    "[THIS FILE EXISTS BUT IS EMPTY (0 characters of content). "
-                    "There is nothing to patch: write its full content with "
-                    f"'### This is a modified code:{name}' (no %%% part).]"), True
+            return self._empty_file_block(name), True
         explicit = [file_outline.HIERARCHY] in paths
         parts = [p for p in paths if p not in (["all"], [file_outline.HIERARCHY])]
         first = self.HIERARCHY_FIRST and not self._hierarchy_shown(path)
@@ -2077,9 +3345,10 @@ class ChatSession(ReplyProtocol, ABC):
             return whole, True
 
         n_lines = len(text.splitlines())
-        hierarchy = (f"\n### Hierarchy of `{name}` ({len(text):,} chars, {n_lines} lines; "
-                     "its content is not sent yet):\n" + file_outline.render(root, text)
-                     + "\n" + self.HIERARCHY_NOTE.format(name=name))
+        hierarchy = (f"\n### This is my file hierarchy: {name} ({len(text):,} chars, "
+                     f"{n_lines} lines)\n" + file_outline.render(root, text)
+                     + (("\n" + self.HIERARCHY_NOTE.format(name=name))
+                        if self.HIERARCHY_NOTE else ""))
         if first:
             self._mark_hierarchy(path)
             ignored = [p for p in paths if p != [file_outline.HIERARCHY]]
@@ -2094,8 +3363,8 @@ class ChatSession(ReplyProtocol, ABC):
             if node is None:
                 not_found.append("".join(titles))
                 continue
-            blocks.append(f"\n### Part of `{name}`: {''.join(titles)} "
-                          f"(lines {node['start']}-{node['end']}):\n"
+            blocks.append(f"\n### This is my file content: {name}: {''.join(titles)} "
+                          f"(lines {node['start']}-{node['end']})\n"
                           + file_outline.extract(text, node))
         if not_found:
             blocks.append("\n" + self.PARTS_MISSING_NOTE.format(
@@ -2132,10 +3401,69 @@ class ChatSession(ReplyProtocol, ABC):
         "give the changes in the required format."
     )
 
+    # Longest full traceback sent for "### I need: full traceback" (its end is kept).
+    FULL_TRACEBACK_MAX_CHARS = 12_000
+
+    def _full_traceback_text(self) -> str:
+        """
+        Inputs: none.
+        Output: str - every whole traceback the last check sent shortened
+        (self.full_tracebacks), each under the name of the program that failed and
+        cut to its last FULL_TRACEBACK_MAX_CHARS characters; a note when there is none.
+        """
+        if not self.full_tracebacks:
+            return ("(none: the last check sent no shortened traceback - the error you "
+                    "got is already complete)")
+        parts = []
+        for tb in self.full_tracebacks:
+            text = str(tb.get("text") or "").strip()
+            if len(text) > self.FULL_TRACEBACK_MAX_CHARS:
+                text = "...(earlier output cut)...\n" + text[-self.FULL_TRACEBACK_MAX_CHARS:]
+            parts.append(f"{tb.get('label') or 'program'}:\n{text}")
+        return "\n\n".join(parts)
+
+    def _need_blocks(self, keys) -> list[str]:
+        """
+        Inputs: keys (list[str]) - request keys of the non-file items asked for
+        (NEED_FOLDER, NEED_TASK, NEED_TASK_LIST, NEED_TRACEBACK;
+        parse_extra_file_request).
+        Output: list[str] - one answer per key, in order: "### This is my folder
+        hierarchy:" + the folder tree (folder_hierarchy_provider), "### This is my
+        session task:" + session_task, "### This is my current task list:" + the
+        checklist JSON (task_list_provider), "### This is my full traceback:" + the
+        whole tracebacks of the last check (_full_traceback_text); a short note in
+        place of what this session cannot give (no task set, no checklist yet).
+        Never raises.
+        """
+        def call(provider):
+            """Inputs: provider (callable|None). Output: str|None - its result, None on error."""
+            try:
+                return provider() if callable(provider) else None
+            except Exception as e:
+                print(f"[Upload] Could not build the answer: {e}")
+                return None
+
+        out = []
+        for key in keys:
+            if key == self.NEED_FOLDER:
+                text = call(self.folder_hierarchy_provider) or "(not available here)"
+                out.append(f"\n### This is my folder hierarchy:\n{text}")
+            elif key == self.NEED_TASK:
+                text = (self.session_task or "").strip() or "(not available here)"
+                out.append(f"\n### This is my session task:\n{text}")
+            elif key == self.NEED_TASK_LIST:
+                text = call(self.task_list_provider) or (
+                    "(none yet: you have not sent a task checklist)")
+                out.append(f"\n### This is my current task list:\n{text}")
+            elif key == self.NEED_TRACEBACK:
+                out.append(f"\n### This is my full traceback:\n{self._full_traceback_text()}")
+            print(f"[Upload] {key.lstrip('@')}")
+        return out
+
     ALREADY_SENT_NOTE = (
         "Already sent earlier in this chat and not changed since: {names}. Do not ask "
-        "for them again: find them in the chat history (look for '### Content of "
-        "`<path>`'). Only if you really cannot find one, ask once more and it is sent "
+        "for them again: find them in the chat history (look for '### This is my "
+        "file content: <path>'). Only if you really cannot find one, ask once more and it is sent "
         "again."
     )
 
@@ -2170,7 +3498,7 @@ class ChatSession(ReplyProtocol, ABC):
         requested files exists, that note is the whole answer. Files of the
         Ignore list are never sent (search_local_files gives them their own
         reason).
-        Every request is recorded in self.file_history (meta.json "files_given"):
+        Every request is recorded in self.file_history (file_history/index.json):
         a file asked for whose current version was already sent in this chat is
         not sent again - ALREADY_SENT_NOTE tells the LLM to look for it in the
         chat history (asked once more after that, it is sent again); a file
@@ -2181,6 +3509,9 @@ class ChatSession(ReplyProtocol, ABC):
         so the LLM's follow-up request is counted as a follow-up in
         resolve_file_requests.
         """
+        # "### I need: folder hierarchy / session task / current task list": not files.
+        specials = [k for k in request if k in self.NEED_SPECIAL.values()]
+        request = {k: v for k, v in request.items() if k not in specials}
         found, missing = self.search_local_files(request, search_root)
 
         for name, path in found.items():
@@ -2198,6 +3529,7 @@ class ChatSession(ReplyProtocol, ABC):
 
         not_there = [n for n, reason in missing.items() if reason == "file not found"]
         lines = [note] if note else []
+        lines += self._need_blocks(specials)
         if missing:
             lines.append("Could not provide:")
             lines += [f"- {name}: {reason}" for name, reason in missing.items()]
@@ -2207,6 +3539,7 @@ class ChatSession(ReplyProtocol, ABC):
             lines.append(self.ALREADY_SENT_NOTE.format(
                 names=", ".join(f"`{n}`" for n in already)))
         self._last_upload_partial = False
+        self._waiting_used = False             # set by send_waiting (a part was sent ahead)
         if not found:
             return await self.send_prompt("\n".join(lines))
 
@@ -2222,14 +3555,8 @@ class ChatSession(ReplyProtocol, ABC):
         def content_block(name: str, text: str) -> str:
             """Inputs: name (str), text (str). Output: str - the pasted block for one file."""
             if not text.strip():
-                return (
-                    f"\n### Content of `{name}`:\n"
-                    "[THIS FILE EXISTS BUT IS EMPTY (0 characters of content). "
-                    "There is nothing to patch: write its full content with "
-                    "'### This is a modified code:{name}' (no %%% part).]"
-                    .replace("{name}", name)
-                )
-            return f"\n### Content of `{name}`:\n{text}"
+                return self._empty_file_block(name)
+            return f"\n### This is my file content: {name}\n{text}"
 
         to_attach: dict[str, Path] = {}
         texts: dict[str, str] = {}             # text files among to_attach (can be split)
@@ -2285,8 +3612,8 @@ class ChatSession(ReplyProtocol, ABC):
         for i, group in enumerate(groups[:-1], 1):
             print(f"[Upload] Files message {i}/{len(groups)} sent ahead "
                   f"({len(group)} file(s)); the rest follow.")
-            await self.send_prompt("\n".join(group).lstrip("\n") + "\n\n"
-                                   + self.MORE_FILES_NOTE)
+            await self.send_waiting("\n".join(group).lstrip("\n") + "\n\n"
+                                    + self.MORE_FILES_NOTE)
         for block in groups[-1]:
             lines.append(block)
             used += 1 + len(block)
@@ -2294,7 +3621,7 @@ class ChatSession(ReplyProtocol, ABC):
         for name, (path, text) in split_whole.items():   # large whole files: in parts
             last = await self._send_file_parts(name, text, self._split_part_size(budget))
             if not fits(last):                 # last part as its own message too
-                await self.send_prompt(last.lstrip("\n") + "\n\n" + self.PART_WAIT_NOTE)
+                await self.send_waiting(last.lstrip("\n") + "\n\n" + self.PART_WAIT_NOTE)
                 last = f"\n(`{name}` was sent in parts in the messages above.)"
             lines.append(last)
             used += 1 + len(last)
@@ -2304,7 +3631,7 @@ class ChatSession(ReplyProtocol, ABC):
             last = await self._send_file_parts(f"{name} (requested parts)", block,
                                                budget - self.PART_HEAD_ROOM)
             if not fits(last):
-                await self.send_prompt(last.lstrip("\n") + "\n\n" + self.PART_WAIT_NOTE)
+                await self.send_waiting(last.lstrip("\n") + "\n\n" + self.PART_WAIT_NOTE)
                 last = f"\n(The requested parts of `{name}` were sent in the messages above.)"
             lines.append(last)
             used += 1 + len(last)
@@ -2325,8 +3652,8 @@ class ChatSession(ReplyProtocol, ABC):
                 if name in texts and part_size > 0:    # too big for any message: in parts
                     block = await self._send_file_parts(name, texts[name], part_size)
                     if not fits(block):                # last part as its own message too
-                        await self.send_prompt(block.lstrip("\n") + "\n\n"
-                                               + self.PART_WAIT_NOTE)
+                        await self.send_waiting(block.lstrip("\n") + "\n\n"
+                                                + self.PART_WAIT_NOTE)
                         block = f"\n(`{name}` was sent in parts in the messages above.)"
                     lines.append(block)
                     used += 1 + len(block)
@@ -2349,6 +3676,8 @@ class ChatSession(ReplyProtocol, ABC):
 
         for path in sent:                      # held-back files stay "asked for"
             history.mark_sent(path)
+        if self._waiting_used:                 # the earlier messages asked for the wait signal
+            lines.append("\n" + LAST_PART_NOTE)
         return await self.send_prompt("\n".join(lines))
 
     async def _attachments_visible(self, paths: list[Path], timeout_s: int = 20) -> bool:
@@ -2457,7 +3786,7 @@ class ChatSession(ReplyProtocol, ABC):
         Inputs: text (str) - raw LLM reply.
         Output: bool - True when the reply holds a task checklist window
         (### This is current task_checklist.json) that parses and marks every item
-        "done" (any spelling local/task_checklist.normalize_status accepts); False
+        "done" (any spelling normalize_status accepts); False
         without a checklist, for an unreadable one, or when an item is not done.
         """
         _, raw = split_checklist(text)
@@ -2467,10 +3796,7 @@ class ChatSession(ReplyProtocol, ABC):
         return not error and bool(items) and all(v == DONE for v in items.values())
 
     MAX_TABLE_QUERIES = 10     # table queries answered in a row before giving up
-    TABLE_QUERY_DONE_NOTE = (
-        "Send another table query if you need other parts of a table, or give the "
-        "changes in the required format."
-    )
+    TABLE_QUERY_DONE_NOTE = ""   # nothing is added under a query result
     TABLE_SQL_FAIL_NOTE = (
         "Fix the query and send it again as one window: ### This is a table query: "
         "<file(s)>, then ONE read-only DuckDB SQL statement (SELECT / WITH / FROM / "
@@ -2483,13 +3809,7 @@ class ChatSession(ReplyProtocol, ABC):
         "window: ### This is a table query: <file(s)>, then ONE read-only DuckDB SQL "
         "statement (e.g. SELECT ... FROM read_csv('data/x.csv') WHERE ... LIMIT 50)."
     )
-    TABLE_SCHEMA_NOTE = (
-        "The data is not sent. To read rows or values, reply with one window: "
-        "### This is a table query: {name}, then ONE read-only SQL statement "
-        "(DuckDB) on the sources above, e.g. SELECT ... FROM ... WHERE ... LIMIT 50; "
-        "I run it and send you the result (at most {rows} rows). Ask {name}: [all] "
-        "only if you need the whole file."
-    )
+    TABLE_SCHEMA_NOTE = ""       # nothing is added under a table's hierarchy
 
     def answer_table_query(self, query: dict, root: str | Path) -> str:
         """
@@ -2541,9 +3861,9 @@ class ChatSession(ReplyProtocol, ABC):
                   f"({res.get('error', '').strip().splitlines()[-1:] or '?'}); sending the file.")
             return None
         print(f"[Upload] {name}: table structure")
-        return (f"\n### Hierarchy of table `{name}` (its data is not sent yet):\n"
-                f"{res.get('text', '').rstrip()}\n"
-                + self.TABLE_SCHEMA_NOTE.format(name=name, rows=table_helper.MAX_ROWS))
+        note = self.TABLE_SCHEMA_NOTE.format(name=name, rows=table_helper.MAX_ROWS)
+        return (f"\n### This is my file hierarchy: {name} (a table)\n"
+                f"{res.get('text', '').rstrip()}" + (f"\n{note}" if note else ""))
 
     # ------------------------------------------------------------------
     # Project file sync
@@ -2551,6 +3871,11 @@ class ChatSession(ReplyProtocol, ABC):
     # Subbots whose site has project file storage set this True and override
     # the four _project_* methods below.
     SUPPORTS_PROJECT_FILES: bool = False
+
+    # A sync where no local file is new or changed: True = still open the project and
+    # re-upload "unchanged" files that are no longer in it (deleted by hand on the site);
+    # False = skip the browser and trust the hash manifest. Set per class or per bot.
+    VERIFY_UNCHANGED_REMOTE: bool = True
 
     # Folder/file names (exact or fnmatch globs) that sync_project_files skips
     # by default, at any depth: SEARCH_SKIP_DIRS plus the build output, caches
@@ -2584,6 +3909,19 @@ class ChatSession(ReplyProtocol, ABC):
     def _sha256(path: Path) -> str:
         """Inputs: path (Path). Output: str - hex SHA-256 of the file's bytes."""
         return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    @staticmethod
+    def _upload_payload(items) -> list[dict]:
+        """
+        Inputs: items - (remote_name, local_path) pairs.
+        Output: list[dict] - Playwright file payloads {"name", "mimeType", "buffer"}:
+        the file's bytes under its flat remote name, the MIME type guessed from the
+        name (text/plain when unknown).
+        """
+        return [{"name": n,
+                 "mimeType": mimetypes.guess_type(n)[0] or "text/plain",
+                 "buffer": Path(p).read_bytes()}
+                for n, p in items]
 
     async def sync_project_files(
         self,
@@ -2855,6 +4193,255 @@ class ChatSession(ReplyProtocol, ABC):
         """Inputs: items - (remote_name, local_path) pairs. Output: None."""
         raise NotImplementedError
 
+    # Installed in every page before the site's own scripts (init script): keeps a copy
+    # of whatever the page puts on the clipboard in window.__pyClip - through
+    # navigator.clipboard.writeText / write, or a copy event (execCommand('copy')) - so
+    # the text of a Copy button is read from the page itself (read_clipboard), with no
+    # need for the system clipboard: it works in a background tab or a covered window,
+    # and text you copy yourself meanwhile cannot get mixed in. A clipboard write the
+    # browser refuses (no focus) no longer fails on the page either.
+    # Nothing is ever read from, or cleared on, the system clipboard: readText() returns
+    # this tab's own copy, writeText('') (the sessions' "clear before copying") only
+    # clears it, and the page's writes reach the system clipboard only with
+    # CLIPBOARD_TO_SYSTEM - so sessions running at the same time (and you) never see
+    # each other's copies. (A copy through execCommand still goes to the system
+    # clipboard when the window has focus; it is never read back from there.)
+    # document.execCommand('copy') is wrapped too: in a page without focus Chrome refuses
+    # it WITHOUT firing a copy event, so the selection it would copy is saved first.
+    # window.__pyClipCalls counts the copies seen (clipboard_debug, for the log).
+    CLIPBOARD_CAPTURE_JS = r"""
+        (() => {
+        const TO_SYSTEM = __PY_CLIP_TO_SYSTEM__;
+        if (window.__pyClipHooked) return;
+        window.__pyClipHooked = true;
+        window.__pyClip = null;
+        window.__pyClipCalls = 0;
+        const save = (t) => {
+            try { window.__pyClip = String(t); window.__pyClipCalls += 1; } catch (e) {}
+        };
+        const cb = navigator.clipboard;
+        if (cb) {
+            const writeText = cb.writeText ? cb.writeText.bind(cb) : null;
+            cb.writeText = function (t) {
+                if (t === '' || t === null || t === undefined) {   // the sessions' "clear"
+                    window.__pyClip = null;
+                    return Promise.resolve();
+                }
+                save(t);
+                return (TO_SYSTEM && writeText) ? writeText(t).catch(() => {})
+                                                : Promise.resolve();
+            };
+            // This tab's own copy, never the system clipboard (shared by every session).
+            cb.readText = function () { return Promise.resolve(window.__pyClip || ''); };
+            const write = cb.write ? cb.write.bind(cb) : null;
+            cb.write = async function (items) {
+                try {
+                    for (const it of items || []) {
+                        if (it.types && it.types.includes('text/plain')) {
+                            save(await (await it.getType('text/plain')).text());
+                            break;
+                        }
+                    }
+                } catch (e) {}
+                return (TO_SYSTEM && write) ? write(items).catch(() => {}) : undefined;
+            };
+        }
+        const exec = document.execCommand ? document.execCommand.bind(document) : null;
+        if (exec) {
+            document.execCommand = function (cmd, ...rest) {
+                if (String(cmd).toLowerCase() === 'copy') {
+                    try {
+                        const a = document.activeElement;
+                        let s = '';
+                        if (a && typeof a.value === 'string' && a.selectionEnd > a.selectionStart)
+                            s = a.value.slice(a.selectionStart, a.selectionEnd);
+                        if (!s) s = String(document.getSelection() || '');
+                        if (s) save(s);
+                    } catch (e) {}
+                }
+                return exec(cmd, ...rest);
+            };
+        }
+        // Bubble phase on window: runs after the page's own copy handlers set the data.
+        window.addEventListener('copy', (e) => {
+            try {
+                const d = e.clipboardData && e.clipboardData.getData('text/plain');
+                if (d) save(d);
+                else {
+                    const s = String(document.getSelection() || '');
+                    if (s) save(s);
+                }
+            } catch (err) {}
+        });
+        })();
+        """
+
+    async def read_clipboard(self) -> str:
+        """
+        Inputs: none.
+        Output: str - the text this tab last put on the clipboard (window.__pyClip, see
+        CLIPBOARD_CAPTURE_JS); "" when it has none or the page cannot be read. The
+        system clipboard is never read: it is shared by every session and by you.
+        Never raises. copy_with_button reads a Copy button's text with it.
+        """
+        try:
+            return await self.page.evaluate("() => window.__pyClip || ''") or ""
+        except Exception:
+            return ""
+
+    # True = the page's clipboard writes (a site's Copy button) also reach the system
+    # clipboard, as in a normal browser; False (default) = they stay in the tab, so a
+    # bot never overwrites what you copied, and parallel sessions never mix.
+    CLIPBOARD_TO_SYSTEM = False
+
+    def _clipboard_capture_js(self) -> str:
+        """
+        Inputs: none.
+        Output: str - CLIPBOARD_CAPTURE_JS with CLIPBOARD_TO_SYSTEM filled in.
+        """
+        return self.CLIPBOARD_CAPTURE_JS.replace(
+            "__PY_CLIP_TO_SYSTEM__", "true" if self.CLIPBOARD_TO_SYSTEM else "false")
+
+    async def clipboard_debug(self) -> str:
+        """
+        Inputs: none.
+        Output: str - for the log when a copy came back empty: whether the copy capture
+        is installed in the page, how many copies it saw, whether the page thinks it
+        has focus and is visible. Never raises.
+        """
+        try:
+            return await self.page.evaluate(
+                "() => JSON.stringify({hooked: !!window.__pyClipHooked, "
+                "copies_seen: window.__pyClipCalls || 0, hasFocus: document.hasFocus(), "
+                "visibility: document.visibilityState})")
+        except Exception as e:
+            return f"(page unreadable: {e})"
+
+    # (element) -> str: Markdown rebuilt from a rendered reply - headings, paragraphs,
+    # lists, quotes, tables, inline code / bold / links, and every code block as a
+    # fenced block (a longer fence when the code itself holds ```). Code blocks are
+    # <pre> or ChatGPT's [data-markdown-copy="code-block"] / [data-code-block] boxes
+    # (their <code> text; the language from a "language-x" class or the box's label,
+    # "Plain text" = none); anything marked data-markdown-copy="exclude" (labels,
+    # buttons) is skipped, the same rule ChatGPT's own Copy uses.
+    DOM_MARKDOWN_JS = r"""
+        (root) => {
+        const out = [];
+        const fence = (code) => { let f = '```'; while (code.includes(f)) f += '`'; return f; };
+        const inline = (n) => {
+            let s = '';
+            for (const c of n.childNodes) {
+                if (c.nodeType === 3) { s += c.textContent; continue; }
+                if (c.nodeType !== 1) continue;
+                if (c.matches('[data-markdown-copy="exclude"]')) continue;
+                const t = c.tagName;
+                if (t === 'CODE') s += '`' + c.textContent + '`';
+                else if (t === 'STRONG' || t === 'B') s += '**' + inline(c) + '**';
+                else if (t === 'EM' || t === 'I') s += '*' + inline(c) + '*';
+                else if (t === 'A') s += '[' + inline(c) + '](' + (c.getAttribute('href') || '') + ')';
+                else if (t === 'BR') s += '\n';
+                else if (t === 'BUTTON' || t === 'SVG') continue;
+                else s += inline(c);
+            }
+            return s;
+        };
+        const codeBlock = (c) => {
+            const code_el = c.querySelector('code');
+            const src = c.querySelector('[data-code-block-source]');
+            const code = (code_el ? code_el.textContent : (src || c).innerText).replace(/\n$/, '');
+            let lang = '';
+            const m = ((code_el && code_el.className) || '').match(/language-([\w+#.-]+)/);
+            if (m) lang = m[1];
+            else {
+                const label = c.querySelector('[data-markdown-copy="exclude"] .truncate');
+                const name = label ? label.textContent.trim() : '';
+                if (name && !/^plain ?text$/i.test(name)) lang = name.toLowerCase().replace(/\s+/g, '');
+            }
+            const f = fence(code);
+            out.push(f + lang, code, f, '');
+        };
+        const block = (n, indent) => {
+            for (const c of n.children) {
+                const t = c.tagName;
+                if (c.matches('[data-markdown-copy="exclude"]')) continue;
+                if (c.matches('[data-markdown-copy="code-block"], [data-code-block]')) { codeBlock(c); continue; }
+                if (/^H[1-6]$/.test(t)) out.push('#'.repeat(+t[1]) + ' ' + inline(c).trim(), '');
+                else if (t === 'P') out.push(indent + inline(c).trim(), '');
+                else if (t === 'PRE') codeBlock(c);
+                else if (t === 'UL' || t === 'OL') {
+                    let i = Number(c.getAttribute('start') || 1);
+                    for (const li of c.children) {
+                        const own = [...li.childNodes].filter(x => !(x.nodeType === 1 &&
+                            /^(UL|OL|PRE)$/.test(x.tagName)));
+                        const tmp = document.createElement('div');
+                        own.forEach(x => tmp.appendChild(x.cloneNode(true)));
+                        out.push(indent + (t === 'OL' ? (i++) + '. ' : '- ') + inline(tmp).trim());
+                        for (const sub of li.children)
+                            if (/^(UL|OL|PRE)$/.test(sub.tagName)) {
+                                const wrap = document.createElement('div');
+                                wrap.appendChild(sub.cloneNode(true));
+                                block(wrap, indent + '   ');
+                            }
+                    }
+                    out.push('');
+                } else if (t === 'BLOCKQUOTE') {
+                    out.push('> ' + inline(c).trim().replace(/\n/g, '\n> '), '');
+                } else if (t === 'TABLE') {
+                    const rows = [...c.querySelectorAll('tr')].map(
+                        r => [...r.children].map(td => inline(td).trim().replace(/\|/g, '\\|')));
+                    if (rows.length) {
+                        out.push('| ' + rows[0].join(' | ') + ' |',
+                                 '| ' + rows[0].map(() => '---').join(' | ') + ' |');
+                        rows.slice(1).forEach(r => out.push('| ' + r.join(' | ') + ' |'));
+                        out.push('');
+                    }
+                } else if (t === 'HR') out.push('---', '');
+                else if (t === 'BUTTON') continue;
+                else block(c, indent);
+            }
+        };
+        block(root, '');
+        return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+        }
+        """
+
+    async def dom_markdown(self, locator) -> str:
+        """
+        Inputs: locator (Locator) - the rendered reply (its Markdown body).
+        Output: str - the reply as Markdown rebuilt from the page (DOM_MARKDOWN_JS):
+        code blocks come back fenced, so the reply protocol's code windows survive.
+        "" when it cannot be read. Never raises.
+        """
+        try:
+            return (await locator.evaluate(self.DOM_MARKDOWN_JS, timeout=10000)) or ""
+        except Exception as e:
+            print(f"[Copy] Could not rebuild the reply from the page: {e}")
+            return ""
+
+    async def click_unfocused(self, locator, timeout_ms: int = 5000) -> bool:
+        """
+        Inputs: locator (Locator) - a button / link / menu item; timeout_ms (int) - most
+        time for the forced click.
+        Output: bool - True when the element was clicked. A click that needs neither
+        focus nor a drawing tab, so it works while the window is in the background,
+        covered or the tab is not shown: first a forced click (click(force=True) - a
+        real mouse click, without Playwright's visible / stable / enabled checks, which
+        wait for frames a background tab may not draw), else the element's own
+        el.click() in the page (a click event the site's handlers get, with no layout
+        needed at all). False when both fail. Never raises.
+        """
+        try:
+            await locator.click(force=True, timeout=timeout_ms)
+            return True
+        except Exception as e:
+            first = e
+        try:
+            await locator.evaluate("el => el.click()", timeout=timeout_ms)
+            return True
+        except Exception as e:
+            print(f"[Click] Could not click ({type(first).__name__}; then {type(e).__name__}).")
+            return False
+
     async def _install_pause_hotkeys(self) -> None:
         """
         Inputs: none.
@@ -2866,6 +4453,11 @@ class ChatSession(ReplyProtocol, ABC):
             await self.page.evaluate(self.PAUSE_HOTKEYS_JS)
         except Exception as e:
             print(f"[Pause] Could not install hotkeys: {e}")
+        try:                       # the Copy-button capture (CLIPBOARD_CAPTURE_JS)
+            await self.context.add_init_script(self._clipboard_capture_js())
+            await self.page.evaluate(self._clipboard_capture_js())
+        except Exception as e:
+            print(f"[Copy] Could not install the clipboard capture: {e}")
 
     PAUSE_SOUND_FILE = Path("media/sound/pause_se.wav")
     def _play_alert_sound(self) -> None:
@@ -2946,10 +4538,6 @@ class ChatSession(ReplyProtocol, ABC):
         except Exception as e:
             print(f"[Pause] Pause interrupted ({e}); continuing.")
             return False
-
-    async def pause_if_requested(self, composer=None) -> bool:
-        """Inputs: composer. Output: bool. Backward-compatible alias of pause_before_next_send()."""
-        return await self.pause_before_next_send(composer)
 
     # ------------------------------------------------------------------
     # External action overlay
@@ -3122,30 +4710,20 @@ class ChatSession(ReplyProtocol, ABC):
     async def _wait_for_agent_done(self) -> None:
         """
         Inputs: none.
-        Output: None. Waits until generation finished and the composer is usable
-        again; raises RuntimeError after 120s.
+        Output: None. Waits until generation finished (_generating) and the composer
+        is usable again; raises RuntimeError after 120s.
         """
         self.ensure_running()
         print("[System] Waiting for agent to finish...")
 
         timeout, interval, elapsed = 120, 0.5, 0
-        stop_selectors = getattr(self, "STOP_BUTTON_SELECTORS", [])
-
         while elapsed < timeout:
             try:
-                generating = False
-                for selector in stop_selectors:
-                    stop_button = self.page.locator(selector).first
-                    if await stop_button.count() > 0 and await stop_button.is_visible():
-                        generating = True
-                        break
-
                 composer = await self.get_composer()
                 composer_ready = (
                     await composer.is_visible() and await composer.is_editable()
                 )
-
-                if composer_ready and not generating:
+                if composer_ready and not await self._generating():
                     print("[System] Agent finished.")
                     return
             except Exception:
@@ -3159,12 +4737,34 @@ class ChatSession(ReplyProtocol, ABC):
     async def stop(self):
         """
         Inputs: none.
-        Output: None. Cleans up browser resources.
+        Output: None. Cleans up browser resources. When another session still works in
+        the same Chrome (_release_chrome), only this session's own tab is closed and the
+        connection dropped - the Chrome and the other session's tab stay; the last
+        session to stop closes the browser and ends the Chrome process it started
+        (terminate, then kill after 5 s). A log folder this session never wrote to is
+        removed.
         """
         print("[System] Cleaning up and shutting down LLM browser...")
 
         self.running = False
         self.initialized = False
+
+        shared = self._release_chrome()
+        if not shared and self.chrome_process and self.browser is not None:
+            # Last session of THIS process, but another process (or you) may still work
+            # in the Chrome it started: then keep it running, close only our own tab.
+            if self._site_tabs(exclude=self.page) > 0:
+                print(f"[System] Other {self.HOST} tabs are still open in this Chrome; "
+                      "leaving it running and closing only this session's tab.")
+                self.chrome_process = None
+                shared = True
+        if shared:                             # shared: close only our own tab
+            try:
+                if self.page is not None and not self.page.is_closed():
+                    await asyncio.wait_for(self.page.close(), timeout=10)
+            except Exception:
+                pass
+            self.browser = None
 
         if self.browser:
             try:
@@ -3180,5 +4780,20 @@ class ChatSession(ReplyProtocol, ABC):
                 pass
             self.playwright = None
 
+        if self.chrome_process:                # only a Chrome this session started
+            try:
+                self.chrome_process.terminate()
+                self.chrome_process.wait(timeout=5)
+            except Exception:
+                try:
+                    self.chrome_process.kill()
+                except Exception:
+                    pass
+            self.chrome_process = None
+
         self.context = None
         self.page = None
+        try:                                   # reserved but never used (_reserve_session_dir)
+            Path(self.session_dir).rmdir()
+        except OSError:
+            pass                               # holds files (or is already gone): kept

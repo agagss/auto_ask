@@ -46,8 +46,9 @@ Both systems need Python 3.10+ and Google Chrome (or Chromium). Docker is option
 
 Setup creates `.venv`, installs `requirements.txt` and Playwright's Chromium, and checks for
 Chrome. It also writes the default presets and adds **Agent Console** shortcuts plus the
-`agent-console` command. It is safe to run again. If you move the project folder, run it again
-so the shortcuts point to the new place.
+`agent-console` command. It is safe to run again. If you move or copy the project folder, run it
+again in the new place: the shortcuts are pointed there, and `.venv` is rebuilt (its scripts
+still name the old folder).
 
 ### Linux
 

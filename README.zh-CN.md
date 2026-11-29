@@ -37,7 +37,8 @@ packaging/     打包成单文件 Linux 安装程序（见 packaging/README.md�
 两个系统都需要：Python 3.10+，Google Chrome（或 Chromium）。Docker 可选。
 
 安装脚本会创建 `.venv`，安装 `requirements.txt` 和 Playwright 的 Chromium，并检查 Chrome。它还会写入默认预设，添加
-**Agent Console** 快捷方式以及 `agent-console` 命令。可以重复运行；移动项目文件夹后请再运行一次，让快捷方式指向新位置。
+**Agent Console** 快捷方式以及 `agent-console` 命令。可以重复运行；移动或复制项目文件夹后请在新位置再运行一次：快捷方式会指向新位置，
+`.venv` 也会重建（它的脚本仍指向旧文件夹）。
 
 ### Linux
 

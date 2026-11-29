@@ -5,7 +5,6 @@ from pathlib import Path
 
 from agents.pipeline_agent import PipelineAgent
 from local.document_manager.latex_helper import LatexHelper
-from local.task_checklist import split_checklist
 from llm.protocols.latex_protocol import LATEX_AGENT_PROMPT
 
 
@@ -109,7 +108,7 @@ class LatexAgent(PipelineAgent):
         window. Within a window each header opens a part that runs to the next
         header or the window's end, so a part never spills into the next window.
         """
-        text = split_checklist(text)[0]
+        text = self.split_checklist(text)[0]
         windows = self.extract_windows(text) or [self.extract_code_window(text)]
 
         blocks = []
@@ -193,7 +192,8 @@ class LatexAgent(PipelineAgent):
             resolved = (target_path if target_path is not None and p.name == target_path.name
                         else (root / p).resolve())
             if resolved != root and root not in resolved.parents:
-                print(f"[Parser] Path escapes {root}: {it['path']}. Skipping.")
+                self._apply_error(it["path"], f"the path escapes {root}, so this part "
+                                              "was NOT applied.")
                 continue
             by_path.setdefault(resolved, []).append(it)
 
@@ -217,7 +217,9 @@ class LatexAgent(PipelineAgent):
 
                 node = LatexHelper.find_node(tree, hier)
                 if node is None:
-                    print(f"[Parser] {path.name}: {hier} not found. Skipping.")
+                    self._apply_error(self._rel(path, root), (
+                        f"{self._hier_text(hier)} was not found in it (copy the titles "
+                        "exactly from its structure tree), so this part was NOT applied."))
                     continue
 
                 if s["kind"] == "document":
@@ -227,6 +229,8 @@ class LatexAgent(PipelineAgent):
 
             if text == old_text:
                 print(f"[Parser] {path.name}: no changes.")
+                if hasattr(self, "unchanged_paths"):
+                    self.unchanged_paths.append(self._rel(path, root))
                 continue
 
             self.write_with_diff(
@@ -237,6 +241,39 @@ class LatexAgent(PipelineAgent):
             modified.append(str(path))
 
         return modified
+
+    # Shared-parser op -> this agent's item kind (see parse_document_agent_response).
+    KIND_FOR_OP = {"modified": "document", "added": "added", "newfile": "newfile"}
+
+    def apply_items(self, items: list[dict], root: Path) -> list[Path]:
+        """
+        Inputs: items (list[dict]) - parse_code_reply() items for .tex files (the shared
+        header format: path%%%[[section, A], [theorem, T]]); root (Path) - resolved
+        project folder.
+        Output: list[Path] - files written. This file type's edit rule: each part is
+        located by its hierarchy path in the LaTeX structure tree and applied with
+        apply_document_modifications (modified = replace that node, no path = the whole
+        file; added = insert after it, no path = end of the document; newfile = create).
+        A "deleted" part is refused. self.apply_errors lists every part not applied
+        (node not found, path outside the folder); self.unchanged_paths the files left
+        exactly as they were.
+        """
+        self.apply_errors, self.unchanged_paths = [], []
+        doc_items = []
+        for it in items:
+            if it.get("kind") != "code":
+                continue
+            kind = self.KIND_FOR_OP.get(it.get("op"))
+            if kind is None:
+                self._apply_error(it["path"], (
+                    "'deleted code' is not applied to a LaTeX file: replace the node with "
+                    "'### This is a modified code:' instead, or delete the whole file."))
+                continue
+            doc_items.append({"kind": kind, "path": it["path"],
+                              "hierarchy": it.get("hier") or None, "readme": "",
+                              "body": it.get("body", "")})
+        written = self.apply_document_modifications(doc_items, root=root)
+        return [Path(p) for p in written]
 
     # ------------------------------------------------------------------
     # The pipeline

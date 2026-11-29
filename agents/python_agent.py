@@ -48,6 +48,10 @@ class PythonAgent(PipelineAgent):
     MAIN_GUARD_RE = re.compile(r"""if\s+__name__\s*==\s*['"]__main__['"]""")
     PYTEST_FILE_RE = re.compile(r"^(test_.+|.+_test)\.py$")
     CONTAINER_PYTHON = "python"        # the interpreter inside the Docker image
+    # Added under a traceback that was shortened (library frames or chained exceptions
+    # left out); the LLM can then ask for the whole one (ReplyProtocol.NEED_TRACEBACK).
+    FULL_TB_NOTE = ("(Shortened: only the project's frames are shown. Ask with "
+                    "### I need: full traceback to get the whole one.)")
 
     def __init__(
         self,
@@ -173,6 +177,28 @@ class PythonAgent(PipelineAgent):
         actual = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
         return actual, proc.stderr.strip(), proc.returncode
 
+    def _format_traceback(self, script: Path, root: Path, stderr: str, label: str) -> str:
+        """
+        Inputs: script (Path) - the program that failed; root (Path) - the project
+        folder (in Docker it is mounted at the same path, so the frames' paths match);
+        stderr (str) - the program's raw error output; label (str) - what was run,
+        named over the full copy.
+        Output: str - the traceback for the LLM: its last traceback, only the frames in
+        project files (PythonTracebackHandler with stop_at_imported: the frames inside
+        libraries are cut off, the error line is always kept). When that leaves anything
+        out, the raw output is kept in bot.full_tracebacks under label and FULL_TB_NOTE
+        is added, so the LLM can ask for it ("### I need: full traceback").
+        """
+        handler = PythonTracebackHandler(executable=script, project_root=root,
+                                         stop_at_imported=True)
+        short = handler.format(stderr)
+        if short.strip() == stderr.strip():
+            return short
+        store = getattr(self.bot, "full_tracebacks", None)
+        if isinstance(store, list):
+            store.append({"label": label, "text": stderr})
+        return short + "\n\n" + self.FULL_TB_NOTE
+
     def _run_with_installs(self, path: Path, root: Path, timeout: int,
                            cwd: Path | None = None,
                            what: str = "entry") -> tuple[list[str], str, int]:
@@ -206,8 +232,8 @@ class PythonAgent(PipelineAgent):
         if returncode == -1:
             return False, actual, stderr
         if returncode != 0 or "Traceback (most recent call last)" in stderr:
-            handler = PythonTracebackHandler(executable=entry, project_root=root)
-            return False, actual, handler.format(stderr or "(no output)")
+            return False, actual, self._format_traceback(
+                entry, root, stderr or "(no output)", self._rel(entry, root))
         return True, actual, ""
 
     def _execute_test(self, test_path: Path, root: Path, timeout: int) -> tuple[bool, str]:
@@ -227,8 +253,9 @@ class PythonAgent(PipelineAgent):
 
         printed = "\n".join(actual)[-1500:]
         head = f"test output:\n{printed}\n\n" if printed else ""
-        handler = PythonTracebackHandler(executable=test_path, project_root=root)
-        return False, head + handler.format(stderr or f"(exit code {returncode})")
+        return False, head + self._format_traceback(
+            test_path, root, stderr or f"(exit code {returncode})",
+            f"test program {self._rel(test_path, root)}")
 
     def _run_project_suite(self, root: Path, timeout: int) -> tuple[bool | None, str]:
         """

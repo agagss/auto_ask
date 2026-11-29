@@ -13,62 +13,112 @@ FINISH_PROMPT_ZH = (
     "不要发送其他任何内容\n"
 )
 
-# Files are asked for in two steps (ChatSession.HIERARCHY_FIRST): the first request
-# for a file has no brackets and gets its structure tree; every later request for
-# it has brackets (the parts, or [all]).
-EXTRA_FILE_PROMPT = (
-    "if you need to see existing files, send back ONE window and nothing else; "
-    "every line of it starts with ### extra file needed: and names exactly ONE "
-    "file (path relative to the project folder); several files = several lines, "
-    "one file per line\n"
-    "a file is asked for in TWO steps, and step 1 is REQUIRED for every file:\n"
-    "step 1 - the FIRST request for a file MUST be its name only, with NO brackets "
-    "(not even [all]), e.g.\n"
-    "### extra file needed: utils/helpers.py\n"
-    "### extra file needed: main.py\n"
-    "  a code file (.py .cs .cpp .hpp .java .js .go .lean ..., also .tex and .md) "
-    "always gets only its structure tree ('|_ [kind, name]' lines, indented by "
-    "nesting, with line ranges and sizes), never its code, however short it is\n"
-    "  a file without a structure tree (.txt .json .csv .yml .ini, config files) "
-    "comes whole at once; there is no step 2 for it\n"
-    "step 2 - every LATER request for that file HAS brackets: the parts you need, "
-    "or [all] for the whole file, still one file per line:\n"
-    "### extra file needed: {full_filename}: [kind, name][kind, name], [kind, name]\n"
-    "copy each title exactly from the tree; adjacent brackets are one nested "
-    "declaration, outer first; a comma separates different declarations of the "
-    "same file, e.g.\n"
-    "### extra file needed: utils/helpers.py: [class, Parser][function, parse], [function, helper]\n"
-    "### extra file needed: main.py: [all]\n"
-    "brackets in a first request are ignored (you get the tree, never code), and a "
-    "later request without brackets only gives the tree again\n"
-    "only ask for files that the structure tree of the target folder lists; a "
-    "file it does not list does not exist yet, so never ask for it: create it "
-    "with ### This is a newfile code instead (when the folder is empty, create "
-    "every file you need right away)\n"
+# The LLM must not use its own tools (code execution, Canvas / artifacts, file
+# creation, web search): whatever it makes there never reaches the project, and the
+# reply then holds only a summary, so nothing is applied. Part of every agent prompt.
+NO_TOOLS_PROMPT = (
+    "NO TOOLS\n"
+    "never use your own tools in this chat: no code execution (Python, code "
+    "interpreter, analysis), no Canvas, canvas or artifacts, no file creation, "
+    "uploads or download links, no web search; never write, run or test code on "
+    "your side\n"
+    "everything goes in the reply text itself, in the required format: a tool, "
+    "panel or file of yours never reaches my project, so a reply that only "
+    "describes changes made there changes nothing\n"
+    "I build, run and test the project after every reply and send you the result: "
+    "never say tests pass, and never mark a checklist item done, for code that is "
+    "not in your code windows\n"
 )
 
-EXTRA_FILE_PROMPT_ZH = (
-    "如果你需要查看已有文件，只发回一个窗口、不要发送其他内容；窗口中每一行都以 "
-    "### extra file needed: 开头，并且恰好写一个文件（相对于项目文件夹的路径）；"
-    "多个文件 = 多行，每行一个文件\n"
-    "请求一个文件分两步，每个文件都必须先做第 1 步：\n"
-    "第 1 步 - 对某个文件的第一次请求必须只写文件名，不带任何方括号（[all] 也不行），例如\n"
-    "### extra file needed: utils/helpers.py\n"
-    "### extra file needed: main.py\n"
-    "  代码文件（.py .cs .cpp .hpp .java .js .go .lean ...，以及 .tex 和 .md）总是只收到它的"
-    "结构树（'|_ [kind, name]' 行，按嵌套缩进，带行号范围和大小），绝不会收到代码，无论文件多短\n"
-    "  没有结构树的文件（.txt .json .csv .yml .ini、配置文件）会直接整个发给你，它没有第 2 步\n"
-    "第 2 步 - 之后对这个文件的每次请求都带方括号：你需要的部分，或用 [all] 请求整个文件，"
-    "仍然每行一个文件：\n"
-    "### extra file needed: {full_filename}: [kind, name][kind, name], [kind, name]\n"
-    "每个标题都从结构树中原样复制；相邻的方括号表示一个嵌套声明，外层在前；逗号分隔同一"
-    "文件中的不同声明，例如\n"
-    "### extra file needed: utils/helpers.py: [class, Parser][function, parse], [function, helper]\n"
-    "### extra file needed: main.py: [all]\n"
-    "第一次请求中的方括号会被忽略（你会收到结构树，绝不是代码）；之后不带方括号的请求只会再次给出结构树\n"
-    "只请求目标文件夹结构树中列出的文件；树中没有列出的文件还不存在，所以绝不要请求它，"
-    "而是用 ### This is a newfile code 创建它（文件夹为空时，立即创建你需要的所有文件）\n"
+NO_TOOLS_PROMPT_ZH = (
+    "禁止使用工具（NO TOOLS）\n"
+    "在本对话中绝不要使用你自己的工具：不要代码执行（Python、代码解释器、分析工具），"
+    "不要 Canvas、画布或 artifacts，不要创建文件、上传或下载链接，不要网页搜索；"
+    "绝不要在你那边编写、运行或测试代码\n"
+    "所有内容都直接写在回复文本中，按要求的格式：你的工具、面板或文件永远不会到达我的"
+    "项目，所以只描述在那里所做修改的回复不会改变任何东西\n"
+    "每次回复后由我编译、运行并测试项目，再把结果发给你：对不在你代码窗口中的代码，"
+    "绝不要说测试通过，也绝不要把清单项标为 done\n"
 )
+
+# What I send and what the LLM may ask for: every item has ONE name, used both in
+# the LLM's request ("### I need: <item>") and in my answer ("### This is my <item>:").
+# ReplyProtocol.parse_extra_file_request reads the requests (the old
+# "### extra file needed: <file>" line is still accepted); ChatSession.upload_local_files
+# answers them. After the first task message only what is asked for is sent, and after
+# a failed check only "### This is my current error:" (plus short notes).
+NEED_PROMPT = (
+    "ASKING FOR THINGS\n"
+    "my messages use these headings, one per item:\n"
+    "### This is my folder hierarchy:  the project's folders and files\n"
+    "### This is my file hierarchy: {full_filename}  the file's declarations / "
+    "sections / headings ('|_ [kind, name]' lines, indented by nesting, with line "
+    "ranges and sizes)\n"
+    "### This is my file content: {full_filename}  the file (or the parts you asked for)\n"
+    "### This is my session task:  the task of this chat\n"
+    "### This is my current task list:  your task checklist as I have it\n"
+    "### This is my current error:  what failed when I checked the project\n"
+    "### This is my full traceback:  the whole traceback of the last Python error\n"
+    "the first task message holds my folder hierarchy and the session task; after it I "
+    "send only what you ask for, and after a failed check only my current error - so "
+    "ask for anything else you need\n"
+    "to ask, send back ONE window and nothing else; every line of it is one request:\n"
+    "### I need: folder hierarchy\n"
+    "### I need: file hierarchy: {full_filename}\n"
+    "### I need: file content: {full_filename}\n"
+    "### I need: file content: {full_filename}: [kind, name][kind, name], [kind, name]\n"
+    "### I need: session task\n"
+    "### I need: current task list\n"
+    "### I need: full traceback   (a Python error I sent is shortened to the project's "
+    "frames; this gives the whole traceback, library frames too)\n"
+    "several things = several lines, one per line; paths are relative to the project "
+    "folder; for parts, copy each title exactly from the file hierarchy: adjacent "
+    "brackets are one nested declaration, outer first, a comma separates different "
+    "declarations of the same file, e.g.\n"
+    "### I need: file hierarchy: utils/helpers.py\n"
+    "### I need: file content: utils/helpers.py: [class, Parser][function, parse], [function, helper]\n"
+    "### I need: file content: main.py\n"
+    "a file with no hierarchy (.txt .json .csv .yml .ini, config files) always comes "
+    "whole; only ask for files my folder hierarchy lists: a file it does not list does "
+    "not exist yet, so create it with ### This is a newfile code instead (when the "
+    "folder is empty, create every file you need right away)\n"
+)
+
+NEED_PROMPT_ZH = (
+    "请求信息（ASKING FOR THINGS）\n"
+    "我的消息使用以下标题，每项一个（标题保持英文原样）：\n"
+    "### This is my folder hierarchy:  项目的文件夹和文件\n"
+    "### This is my file hierarchy: {full_filename}  文件中的声明/章节/标题（'|_ [kind, name]' "
+    "行，按嵌套缩进，带行号范围和大小）\n"
+    "### This is my file content: {full_filename}  文件内容（或你请求的部分）\n"
+    "### This is my session task:  本对话的任务\n"
+    "### This is my current task list:  我这里记录的你的任务清单\n"
+    "### This is my current error:  我检查项目时失败的内容\n"
+    "### This is my full traceback:  上一次 Python 错误的完整 traceback\n"
+    "第一条任务消息包含我的文件夹层级和本次任务；之后我只发送你请求的内容，检查失败后只发送"
+    "当前错误——所以你需要的其他信息都要主动请求\n"
+    "请求时只发回一个窗口、不要发送其他内容；窗口中每一行是一个请求：\n"
+    "### I need: folder hierarchy\n"
+    "### I need: file hierarchy: {full_filename}\n"
+    "### I need: file content: {full_filename}\n"
+    "### I need: file content: {full_filename}: [kind, name][kind, name], [kind, name]\n"
+    "### I need: session task\n"
+    "### I need: current task list\n"
+    "### I need: full traceback   （我发送的 Python 错误只保留项目文件中的帧；这会给出完整的 "
+    "traceback，包括库内部的帧）\n"
+    "多个请求 = 多行，每行一个；路径相对于项目文件夹；请求部分内容时，每个标题都从文件层级中"
+    "原样复制：相邻的方括号表示一个嵌套声明，外层在前，逗号分隔同一文件中的不同声明，例如\n"
+    "### I need: file hierarchy: utils/helpers.py\n"
+    "### I need: file content: utils/helpers.py: [class, Parser][function, parse], [function, helper]\n"
+    "### I need: file content: main.py\n"
+    "没有层级的文件（.txt .json .csv .yml .ini、配置文件）总是整个发送；只请求我的文件夹层级中"
+    "列出的文件：没有列出的文件还不存在，请用 ### This is a newfile code 创建它（文件夹为空时，"
+    "立即创建你需要的所有文件）\n"
+)
+
+# Old names, kept for code that imports them.
+EXTRA_FILE_PROMPT = NEED_PROMPT
+EXTRA_FILE_PROMPT_ZH = NEED_PROMPT_ZH
 
 EXTERNAL_ACTION_PROMPT = (
     "if you are very sure that the error can't be fixed by just modifying script, such as sudo install some pkg,"
@@ -188,7 +238,7 @@ IMAGE_PROMPT = (
     "unless the task asks for more, never above 64x64\n"
     "the window always holds the complete image (no partial edits); an image "
     "window needs no test window; you cannot ask for an image's pixels with "
-    "### extra file needed\n"
+    "### I need\n"
 )
 
 IMAGE_PROMPT_ZH = (
@@ -207,7 +257,7 @@ IMAGE_PROMPT_ZH = (
     "```\n"
     "每一行的像素个数必须相同；图片要小：除非任务要求更大，最多 32x32，绝不超过 64x64\n"
     "窗口中总是完整的图片（不能只改一部分）；图片窗口不需要测试窗口；不能用 "
-    "### extra file needed 请求图片的像素\n"
+    "### I need 请求图片的像素\n"
 )
 
 # ----------------------------------------------------------------------
@@ -222,16 +272,19 @@ FILE_OPS_PROMPT = (
     "operation lines, one operation per line, no README:\n"
     "### This is a file deletion:{full_filename}\n"
     "### This is a file move:[{old_full_filename}, {new_full_filename}]\n"
+    "### This is a folder deletion:{full_foldername}\n"
     "e.g.\n"
     "```\n"
     "### This is a file deletion:old/unused.py\n"
     "### This is a file move:[utils/helpers.py, core/helpers.py]\n"
+    "### This is a folder deletion:legacy\n"
     "```\n"
     "this window goes with your other windows (before the checklist); every "
     "deletion and move is done FIRST, before the other windows, in order, so "
     "write changes to a moved file under its NEW path, and update every import "
     "or reference to it\n"
-    "only files, never folders; a move never overwrites an existing file; "
+    "a folder deletion removes the folder and everything in it; only files "
+    "can be moved, never folders; a move never overwrites an existing file; "
     "missing folders of the new path are created; never delete a file just to "
     "rewrite it (use ### This is a modified code instead)\n"
 )
@@ -242,15 +295,47 @@ FILE_OPS_PROMPT_ZH = (
     "要删除或移动（重命名）已有文件，发送一个只含操作行的窗口，每行一个操作，不要 README：\n"
     "### This is a file deletion:{full_filename}\n"
     "### This is a file move:[{old_full_filename}, {new_full_filename}]\n"
+    "### This is a folder deletion:{full_foldername}\n"
     "例如\n"
     "```\n"
     "### This is a file deletion:old/unused.py\n"
     "### This is a file move:[utils/helpers.py, core/helpers.py]\n"
+    "### This is a folder deletion:legacy\n"
     "```\n"
     "这个窗口与你的其他窗口一起发送（放在清单之前）；所有删除和移动都会先按顺序执行，"
     "再处理其他窗口，所以对被移动文件的修改要用它的新路径，并更新所有引用它的 import 或路径\n"
-    "只能操作文件，不能操作文件夹；移动绝不会覆盖已存在的文件；新路径中缺少的文件夹会被"
+    "folder deletion 会删除整个文件夹及其中所有内容；只能移动文件，不能移动文件夹；"
+    "移动绝不会覆盖已存在的文件；新路径中缺少的文件夹会被"
     "自动创建；绝不要为了重写文件而先删除它（请用 ### This is a modified code）\n"
+)
+
+# ----------------------------------------------------------------------
+# The wait signal: when one answer of mine needs several messages (a file cut into
+# parts, or more files than one message holds), every message but the last asks the
+# LLM to reply with this line alone, in one window (ReplyProtocol.WAIT_SIGNAL_RE reads
+# it; ChatSession.send_waiting sends the next part only once it came back). The last
+# message says so (LAST_PART_NOTE), so the LLM knows it must answer with work.
+# ----------------------------------------------------------------------
+WAIT_SIGNAL = "### This is waiting for later file part signal"
+
+WAIT_PROMPT = (
+    "\n"
+    "WAITING FOR LATER PARTS\n"
+    "when my message ends by saying more follows in the next message (a file cut into "
+    "parts, or more files than one message holds), do not answer it yet: reply with ONE "
+    "window holding only this line, nothing else:\n"
+    + WAIT_SIGNAL + "\n"
+    "the last message says everything has been sent; answer that one in the usual reply "
+    "format, never with this line\n"
+)
+
+WAIT_PROMPT_ZH = (
+    "\n"
+    "等待后续部分（WAITING FOR LATER PARTS）\n"
+    "当我的消息结尾说下一条消息还有后续内容（一个文件被分成几部分，或文件太多一条消息放不下）时，"
+    "先不要回答：只回复一个窗口，窗口中只有下面这一行，不要其他任何内容：\n"
+    + WAIT_SIGNAL + "\n"
+    "最后一条消息会说明所有内容都已发送；对那一条按通常的回复格式回答，绝不要回复这一行\n"
 )
 
 # ----------------------------------------------------------------------
@@ -291,17 +376,17 @@ ROUTE_QUESTION_FULL = (
     "### This is a newfile code:{full_filename} , and no code.\n"
 )
 
-# "### Structure of the target folder" when the folder is empty (or not created
-# yet): the same heading as for a folder with files, its tree being "nothing".
+# "### This is my folder hierarchy:" when the folder is empty (or not created yet):
+# the same heading as for a folder with files, its tree being "nothing".
 EMPTY_FOLDER_STRUCTURE = (
-    "### Structure of the target folder\n"
+    "### This is my folder hierarchy:\n"
     "(nothing - the folder is empty)\n"
 )
 
 # Under EMPTY_FOLDER_STRUCTURE in an agent's task prompt.
 EMPTY_FOLDER_NOTE = (
     "There are no existing files, so there is nothing to ask for: do not send "
-    "### extra file needed. Create every file the task needs right away with "
+    "### I need for files. Create every file the task needs right away with "
     "### This is a newfile code, in the usual reply format.\n"
 )
 
@@ -322,7 +407,7 @@ BASE_AGENT_PROMPT = (
     "Output source code with actual line breaks. Preserve all characters exactly.\n"
     "inside a file's content no line may start with ### (column 0): indent it, "
     "or build the string from pieces, so it is never read as a header\n"
-) + EXTRA_FILE_PROMPT + FINISH_PROMPT + ROUTE_RULE
+) + EXTRA_FILE_PROMPT + FINISH_PROMPT + ROUTE_RULE + NO_TOOLS_PROMPT
 
 BASE_AGENT_PROMPT_ZH = (
     "在本对话接下来的所有回答中\n"
@@ -338,7 +423,7 @@ BASE_AGENT_PROMPT_ZH = (
     "输出源代码时使用真实的换行。所有字符都要原样保留。\n"
     "文件内容中不能有任何一行以 ### 开头（第 0 列）：请缩进它，或把字符串拆成几段拼接，"
     "这样它就永远不会被当作标题行\n"
-) + EXTRA_FILE_PROMPT_ZH + FINISH_PROMPT_ZH + ROUTE_RULE_ZH
+) + EXTRA_FILE_PROMPT_ZH + FINISH_PROMPT_ZH + ROUTE_RULE_ZH + NO_TOOLS_PROMPT_ZH
 
 
 DOCUMENT_AGENT_PROMPT = BASE_AGENT_PROMPT + (
@@ -470,7 +555,7 @@ CODE_WINDOW_PROMPT = (
     "\n"
     "CONTROL REPLIES (the whole reply is this one window)\n"
 ) + (EXTRA_FILE_PROMPT + FINISH_PROMPT + EXTERNAL_ACTION_PROMPT + CHECKLIST_PROMPT
-     + IMAGE_PROMPT + FILE_OPS_PROMPT)
+     + IMAGE_PROMPT + FILE_OPS_PROMPT + "\n" + NO_TOOLS_PROMPT)
 
 # Chinese version: explanations in Chinese, every header / keyword the parser
 # reads (### ..., [kind, name], %%%, [[imports]], ''' README ''') stays English.
@@ -528,7 +613,7 @@ CODE_WINDOW_PROMPT_ZH = (
     "\n"
     "控制回复（CONTROL REPLIES，整个回复就是这一个窗口）\n"
 ) + (EXTRA_FILE_PROMPT_ZH + FINISH_PROMPT_ZH + EXTERNAL_ACTION_PROMPT_ZH
-     + CHECKLIST_PROMPT_ZH + IMAGE_PROMPT_ZH + FILE_OPS_PROMPT_ZH)
+     + CHECKLIST_PROMPT_ZH + IMAGE_PROMPT_ZH + FILE_OPS_PROMPT_ZH + "\n" + NO_TOOLS_PROMPT_ZH)
 
 
 # Sent back instead of applying a reply whose code windows have no header.
@@ -537,8 +622,8 @@ FORMAT_FIX_PROMPT = (
     "recognizes. Copy the header words exactly: '### This is a newfile code:', "
     "'### This is a modified code:', '### This is an added code:', "
     "'### This is a deleted code:', '### Test case:', "
-    "'### This is a new img file:', '### This is a file deletion:' or "
-    "'### This is a file move:'.\n"
+    "'### This is a new img file:', '### This is a file deletion:', "
+    "'### This is a folder deletion:' or '### This is a file move:'.\n"
     "Every code window must open with a bare ``` line, and its header must be "
     "the next line, inside the window (not on the ``` line, not above it). When "
     "the file's content itself has lines starting with ``` (e.g. a Markdown file "
@@ -579,8 +664,10 @@ NO_CHANGES_PROMPT = (
     "A task checklist or a plan on its own does nothing. Send the actual changes "
     "now, in the required format: the code windows and their test windows, "
     "then the task checklist window last (if your format uses one). If you must "
-    "see existing files first, send only the ### extra file needed request; if "
-    "the task really is complete, send ### task finished.\n"
+    "see existing files first, send only the ### I need request; if "
+    "the task really is complete, send ### task finished. Put everything in the "
+    "reply text: never use code execution, Canvas / artifacts or files on your "
+    "side - nothing made there reaches my project.\n"
 )
 
 
@@ -589,7 +676,7 @@ NO_CHANGES_PROMPT = (
 UNCHANGED_PROMPT = (
     "Your last reply changed nothing: {files} already had exactly the content you "
     "sent, so sending it again does nothing - do not resend it. Only the files "
-    "listed in the structure of the target folder exist; anything else you sent "
+    "listed in my folder hierarchy exist; anything else you sent "
     "earlier was NOT applied. Send the parts that are still missing or wrong now, "
     "in the required format: the code windows and their test windows, then the "
     "task checklist window last. If the task really is complete, send "
@@ -605,6 +692,16 @@ TASK_START_NOTE = (
 )
 
 
+# Ends a follow-up message (after "### This is my current error:", or the status of a
+# round whose checks pass): nothing else is re-sent, so the LLM is reminded it can ask.
+FOLLOW_UP_NOTE = (
+    "Only this is sent now. If you need more (folder hierarchy, a file hierarchy or "
+    "content, the session task, the current task list), ask with ### I need: ... "
+    "first; otherwise reply in the required format.\n"
+)
+ERROR_FIX_NOTE = "Fix the error above.\n"
+
+
 # Appended to the agent skill when it is first sent: that round only installs
 # the format, so the LLM must not answer it with code, a checklist or a request.
 SKILL_SETUP_NOTE = (
@@ -614,6 +711,54 @@ SKILL_SETUP_NOTE = (
     "Reply with only the word OK. Use the format from the next message on, which "
     "holds the task.\n"
 )
+
+
+# Ends the last message of an answer that needed several messages (the earlier ones
+# asked for WAIT_SIGNAL): now the LLM must answer with work.
+LAST_PART_NOTE = (
+    "Everything you asked for has now been sent (this was the last part). Do not send "
+    + WAIT_SIGNAL + " now: answer in the required format.\n"
+)
+
+
+# Every ### command of the protocol, one line each: sent (with the reason) instead of
+# the whole protocol whenever a reply cannot be resolved (reminder_prompt), until a
+# reply that can be resolved comes back.
+SHORT_PROTOCOL_PROMPT = (
+    "PROTOCOL REMINDER - reply only with ``` code windows; the first line inside each "
+    "window is one of these (a README block goes under code headers):\n"
+    "### This is a newfile code:{file}\n"
+    "### This is a modified code:{file}\n"
+    "### This is a modified code:{file}%%%{path} ###\n"
+    "### This is an added code:{file}%%%{path} ###\n"
+    "### This is a deleted code:{file}%%%{path} ###\n"
+    "### Test case:{file}\n"
+    "### Test case:{file}%%N\n"
+    "### Test removed:N\n"
+    "### This is a new img file:{file}\n"
+    "### This is a file deletion:{file}\n"
+    "### This is a file move:[{old file}, {new file}]\n"
+    "### This is a folder deletion:{folder}\n"
+    "### This is current task_checklist.json   (the last window of every reply that sends files)\n"
+    "### I need: folder hierarchy | file hierarchy: {file} | file content: {file} | "
+    "file content: {file}: [kind, name] | session task | current task list | full traceback   "
+    "(the whole reply; one item per line)\n"
+    "### This is a table query: {file}   (the whole reply; then ONE read-only SQL statement)\n"
+    "### external action needed:\\n Problem: {summary}\\n Action: {what to do}   (the whole reply)\n"
+    "### task finished: {one-line summary}   (then the checklist window)\n"
+    + WAIT_SIGNAL + "   (the whole reply, only when my message says more follows)\n"
+)
+
+
+def reminder_prompt(reason: str, tail: str | None = None) -> str:
+    """
+    Inputs: reason (str) - why the last reply could not be resolved; tail (str|None) -
+    what to send now (None = resend the reply in the right format).
+    Output: str - the short protocol reminder: the reason, SHORT_PROTOCOL_PROMPT (every
+    ### command, one line each), then the tail.
+    """
+    return (f"Your last reply could not be used: {reason}\n\n" + SHORT_PROTOCOL_PROMPT
+            + "\n" + (tail or "Send the reply again in this format.") + "\n")
 
 
 # Every program run (entry point, tests, builds) gets EMPTY input, and is stopped
@@ -961,6 +1106,11 @@ dotnet build
 - paths are relative to the project folder; real line breaks; every character exactly as meant
 - under every code header put a README as ''' ... ''' (it is not written into the file); test windows have none
 
+NO TOOLS
+- never use your own tools here: no code execution (Python, code interpreter, analysis), no Canvas, canvas or artifacts, no file creation, uploads or download links, no web search; never write, run or test code on your side
+- everything goes in the reply text as code windows: a tool, panel or file of yours never reaches my project, so a reply that only describes changes made there changes nothing
+- I build, run and test after every reply and send you the result: never say tests pass, and never mark an item done, for code that is not in your code windows
+
 HEADERS
 ### This is a newfile code:{file}                    new file; content = the complete file
 ### This is a modified code:{file}                   whole-file rewrite; content = the COMPLETE file (also for code that is no declaration: imports, constants, config)
@@ -972,15 +1122,10 @@ files without a structure tree (.md .txt .html .css .json, config files) take wh
 a part whose declaration is not found, or that would break the file's syntax, is NOT applied and you are told which; keep unrelated content as it is
 
 CONTROL REPLIES (the whole reply is this one window)
-### extra file needed: {file}            to see a file; one file per line, several lines for several files; only ask for files the structure lists - create missing ones instead
-  a file is asked for in TWO steps, and step 1 is REQUIRED for every file:
-  step 1 - the FIRST request for a file MUST be its name only, NO brackets (not even [all]): {file} -> a code file (and LaTeX, Markdown) always gets only its hierarchy - declarations / sections / headings with line ranges and sizes - never its code, however short; a file with no hierarchy (.txt .json .csv .yml config) comes whole at once, with no step 2
-  step 2 - every LATER request for it HAS brackets:
-  {file}: [kind, name][kind, name], [kind, name]   only those parts (titles copied from the hierarchy; adjacent brackets = nested, comma = another part)
-  {file}: [all]         the whole file - ask only for the parts you really need when you can
-  {file}: [hierarchy]   the hierarchy again
-  brackets in a first request are ignored (you get the hierarchy, never code); a later request without brackets only gives the hierarchy again
-### This is a table query: {table or database file}   then ONE read-only DuckDB SQL statement (SQL only - Python or other code for tables is never run) (SELECT / WITH / FROM / DESCRIBE / SUMMARIZE) that returns only the rows, columns or values you need, files by path relative to the project root: FROM read_csv('data/x.csv'), read_parquet(...), read_json(...), read_xlsx('data/x.xlsx', sheet = 'S'); a .duckdb / .sqlite / .db named on the header line is attached by its stem (SELECT * FROM shop.orders), a .sql script named there is loaded first. I run it and send back the result (CSV, at most 200 rows). Use it instead of [all] for tables (asking for a table file gives its sheets / tables, columns and first rows); several queries in a row are fine
+### I need: {item}                       to see more; one request per line: folder hierarchy | file hierarchy: {file} | file content: {file} | file content: {file}: [kind, name][kind, name], [kind, name] (only those parts; titles copied from the file hierarchy; adjacent brackets = nested, comma = another part) | session task | current task list; only ask for files my folder hierarchy lists - create missing ones instead; a file with no hierarchy (.txt .json .csv .yml config) always comes whole
+  my messages use the same names as headings: ### This is my folder hierarchy: / ### This is my file hierarchy: {file} / ### This is my file content: {file} / ### This is my session task: / ### This is my current task list: / ### This is my current error:
+  the first task message holds my folder hierarchy and the session task; after it I send only what you ask for, and after a failed check only my current error (with short notes) - ask for anything else you need
+### This is a table query: {table or database file}   then ONE read-only DuckDB SQL statement (SQL only - Python or other code for tables is never run) (SELECT / WITH / FROM / DESCRIBE / SUMMARIZE) that returns only the rows, columns or values you need, files by path relative to the project root: FROM read_csv('data/x.csv'), read_parquet(...), read_json(...), read_xlsx('data/x.xlsx', sheet = 'S'); a .duckdb / .sqlite / .db named on the header line is attached by its stem (SELECT * FROM shop.orders), a .sql script named there is loaded first. I run it and send back the result (CSV, at most 200 rows). Use it instead of asking for a table's file content (asking for a table file gives its sheets / tables, columns and first rows); several queries in a row are fine
 ### external action needed:\\\\n Problem: {summary}\\\\n Action: {what the user must do}      only when editing files cannot fix it; never just to build, run or test (I do that after every reply)
 ### task finished: {one-line summary}    only when you are sure nothing is left (then the checklist window)
 
@@ -990,7 +1135,7 @@ end every reply that sends files, and the task-finished reply, with one more win
 ### This is current task_checklist.json
 {"task_1: parse the config": "done", "task_2: add the CLI": "working", "task_3: handle bad input": "todo"}
 ```
-items are parts of the result (a file, a feature, its tests), not steps; set them in your first reply, keep the keys, add or drop items as needed; "done" only when its code is in the project and its tests pass; the run ends only when the checks pass AND every item is done; never send the checklist alone
+items are parts of the result (a file, a feature, its tests), not steps; set them in your first reply, keep the keys, add or drop items as needed; "done" only when its code is in the project and its tests pass (I run them, not you); the run ends only when the checks pass AND every item is done; never send the checklist alone
 
 TESTS (code files; none for LaTeX, Lean, Markdown, text)
 - never put test-only code into project files (no test prints, demo mains, test hooks)
@@ -1010,7 +1155,7 @@ GO (.go): a module with go.mod (standard library unless the task names a module;
 LEAN 4 (.lean): titles [def|theorem|structure|instance|..., n] (lemma = theorem), everything inside namespace X ... end X is nested under [namespace, X], [[imports]] = after the last import; checked with lake build (Lake project) or lean <file>; no test windows
 LATEX (.tex): titles from the document hierarchy: [section, title], [subsection, title], environments [theorem, name] or untitled [proof]; a replaced node includes its \\\\section{...} line or \\\\begin...\\\\end; %%%[] appends at the end of the document body; layout: article 12pt with inputenc, amsmath, amssymb, amsthm, geometry (margin 1in) and the environments theorem, definition, lemma, example, remark, proof (numbered per section); no text outside an environment; start every section and environment with a short [tag] or {tag} saying what is inside; concise; never compiled
 MARKDOWN (.md) / TEXT (.txt): whole files only (newfile; modified = the complete file; added = text appended at the end); Markdown is GitHub-flavoured: one # title, headings in order, fenced code with a language (so a .md file with code blocks always goes in a 4-backtick ```` window, see LONGER FENCE); text uses no Markdown and keeps the file's layout
-""" + IMAGE_PROMPT + FILE_OPS_PROMPT
+""" + IMAGE_PROMPT + FILE_OPS_PROMPT + WAIT_PROMPT
 
 COMBINED_AGENT_PROMPT_ZH = COMBINED_MARK + """（适用于所有文件类型）- 本对话接下来都使用它。所有 ### 标题行、''' README '''、%%%、[kind, name] 都保持英文原样（程序会读取它们）。
 
@@ -1036,6 +1181,11 @@ dotnet build
 - 路径相对于项目文件夹；使用真实换行；字符原样保留
 - 每个代码标题行下先写 ''' ... ''' README（不会写入文件）；测试窗口不需要
 
+禁止使用工具（NO TOOLS）
+- 绝不要使用你自己的工具：不要代码执行（Python、代码解释器、分析工具），不要 Canvas、画布或 artifacts，不要创建文件、上传或下载链接，不要网页搜索；绝不要在你那边编写、运行或测试代码
+- 所有内容都以代码窗口写在回复文本中：你的工具、面板或文件永远不会到达我的项目，所以只描述在那里所做修改的回复不会改变任何东西
+- 每次回复后由我编译、运行并测试，再把结果发给你：对不在你代码窗口中的代码，绝不要说测试通过，也绝不要把任务项标为 done
+
 标题行
 ### This is a newfile code:{file}                    新文件；内容 = 完整文件
 ### This is a modified code:{file}                   整文件重写；内容 = 完整文件（也用于不属于声明的代码：导入、常量、配置）
@@ -1047,15 +1197,10 @@ dotnet build
 找不到声明、或会造成语法错误的部分不会被应用，并会告诉你是哪一个；无关内容保持原样
 
 控制回复（整个回复就是这一个窗口）
-### extra file needed: {file}            需要看某个文件；每行一个文件，多个文件写多行；只请求结构中列出的文件，缺少的文件直接新建
-  请求一个文件分两步，每个文件都必须先做第 1 步：
-  第 1 步 - 对某个文件的第一次请求必须只写文件名，不带任何方括号（[all] 也不行）：{file} -> 代码文件（以及 LaTeX、Markdown）总是只给出它的层级：声明/章节/标题及其行号范围和大小，绝不给代码，无论文件多短；没有层级的文件（.txt .json .csv .yml 配置文件）直接整个给出，没有第 2 步
-  第 2 步 - 之后对它的每次请求都带方括号：
-  {file}: [kind, name][kind, name], [kind, name]   只给这些部分（标题从层级中复制；相邻方括号 = 嵌套，逗号 = 另一部分）
-  {file}: [all]         整个文件 - 能只请求需要的部分时就只请求部分
-  {file}: [hierarchy]   再次给出层级
-  第一次请求中的方括号会被忽略（你会收到层级，绝不是代码）；之后不带方括号的请求只会再次给出层级
-### This is a table query: {表格或数据库文件}   后接一条只读的 DuckDB SQL 语句（只接受 SQL - 处理表格的 Python 或其他代码一律不会运行）（SELECT / WITH / FROM / DESCRIBE / SUMMARIZE），只返回你需要的行、列或值，文件用相对项目根目录的路径：FROM read_csv('data/x.csv')、read_parquet(...)、read_json(...)、read_xlsx('data/x.xlsx', sheet = 'S')；标题行中写出的 .duckdb / .sqlite / .db 按文件名（不含扩展名）挂载（SELECT * FROM shop.orders），写出的 .sql 脚本会先被载入。我运行它并把结果发回（CSV，最多 200 行）。对表格用它代替 [all]（请求表格文件会得到其工作表/表、列和前几行）；可以连续发送多个查询
+### I need: {item}                       需要更多信息；每行一个请求：folder hierarchy | file hierarchy: {file} | file content: {file} | file content: {file}: [kind, name][kind, name], [kind, name]（只给这些部分；标题从文件层级中复制；相邻方括号 = 嵌套，逗号 = 另一部分）| session task | current task list；只请求我的文件夹层级中列出的文件，缺少的文件直接新建；没有层级的文件（.txt .json .csv .yml 配置文件）总是整个发送
+  我的消息使用相同名称作为标题：### This is my folder hierarchy: / ### This is my file hierarchy: {file} / ### This is my file content: {file} / ### This is my session task: / ### This is my current task list: / ### This is my current error:
+  第一条任务消息包含我的文件夹层级和本次任务；之后我只发送你请求的内容，检查失败后只发送当前错误（附简短说明）——你需要的其他信息都要主动请求
+### This is a table query: {表格或数据库文件}   后接一条只读的 DuckDB SQL 语句（只接受 SQL - 处理表格的 Python 或其他代码一律不会运行）（SELECT / WITH / FROM / DESCRIBE / SUMMARIZE），只返回你需要的行、列或值，文件用相对项目根目录的路径：FROM read_csv('data/x.csv')、read_parquet(...)、read_json(...)、read_xlsx('data/x.xlsx', sheet = 'S')；标题行中写出的 .duckdb / .sqlite / .db 按文件名（不含扩展名）挂载（SELECT * FROM shop.orders），写出的 .sql 脚本会先被载入。我运行它并把结果发回（CSV，最多 200 行）。对表格用它代替请求整个文件内容（请求表格文件会得到其工作表/表、列和前几行）；可以连续发送多个查询
 ### external action needed:\\\\n Problem: {问题概要}\\\\n Action: {用户需要做的事}      仅当修改文件无法解决时使用；绝不为了编译、运行或测试而请求（每次回复后由我来做）
 ### task finished: {一行总结}            仅当确定没有剩余工作时使用（之后接清单窗口）
 
@@ -1065,7 +1210,7 @@ dotnet build
 ### This is current task_checklist.json
 {"task_1: 解析配置": "done", "task_2: 添加命令行": "working", "task_3: 处理错误输入": "todo"}
 ```
-任务项是结果的组成部分（文件、功能、测试），不是步骤；第一次回复时列出，之后保持相同的键，可增删；只有代码已在项目中且测试通过才标 "done"；只有检查通过且所有项都 done 运行才结束；清单绝不单独发送
+任务项是结果的组成部分（文件、功能、测试），不是步骤；第一次回复时列出，之后保持相同的键，可增删；只有代码已在项目中且测试通过（由我运行，不是你）才标 "done"；只有检查通过且所有项都 done 运行才结束；清单绝不单独发送
 
 测试（代码文件；LaTeX、Lean、Markdown、文本没有测试）
 - 绝不在项目文件中写只为测试服务的代码（测试打印、演示 main、测试钩子）
@@ -1085,4 +1230,4 @@ GO (.go)：带 go.mod 的模块（除非任务指定模块，否则只用标准�
 LEAN 4 (.lean)：标题 [def|theorem|structure|instance|..., n]（lemma = theorem），namespace X ... end X 中的内容都嵌套在 [namespace, X] 下，[[imports]] = 最后一个 import 之后；用 lake build（Lake 项目）或 lean <file> 检查；没有测试窗口
 LATEX (.tex)：标题来自文档层级：[section, 标题]、[subsection, 标题]、环境 [theorem, 名称] 或无标题的 [proof]；替换的节点包含其 \\\\section{...} 行或 \\\\begin...\\\\end；%%%[] 追加到正文末尾；版式：article 12pt，使用 inputenc、amsmath、amssymb、amsthm、geometry（页边距 1in），以及 theorem、definition、lemma、example、remark、proof 环境（按 section 编号）；文字不要放在环境之外；每个 section 和环境开头写一个简短的 [标签] 或 {标签} 说明内容；简洁；不会被编译
 MARKDOWN (.md) / 文本 (.txt)：只能整文件修改（newfile；modified = 完整文件；added = 追加到末尾）；Markdown 用 GitHub 风格：一个 # 标题、标题层级按顺序、代码块写明语言（所以带代码块的 .md 文件总是放在 4 个反引号的 ```` 窗口中，见 LONGER FENCE）；文本不用 Markdown，保持文件原有版式
-""" + IMAGE_PROMPT_ZH + FILE_OPS_PROMPT_ZH
+""" + IMAGE_PROMPT_ZH + FILE_OPS_PROMPT_ZH + WAIT_PROMPT_ZH

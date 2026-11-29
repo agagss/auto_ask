@@ -8,7 +8,7 @@
 #   powershell -ExecutionPolicy Bypass -File setup.ps1 --group-presets  only sort gui\presets.json into groups
 #
 # What it does:
-#   1. creates <project>\.venv (or reuses a working one) and pip-installs
+#   1. creates <project>\.venv (or reuses a working one made for this folder) and pip-installs
 #      <project>\requirements.txt - only again when that file changed
 #   2. downloads Playwright's Chromium
 #   3. finds Google Chrome (else Chromium, else Playwright's Chromium) and saves its path in
@@ -112,13 +112,29 @@ function Find-Python {
   return $null
 }
 
+function Test-VenvFolder {
+  # Inputs: none. Output: $true when .venv's scripts were made for this folder, $false when
+  # they name another one (the project was moved or copied) or cannot be read. Read from
+  # Scripts\activate.bat: its 'set "VIRTUAL_ENV=<venv>"' line.
+  $bat = Join-Path $Venv 'Scripts\activate.bat'
+  if (-not (Test-Path -LiteralPath $bat)) { return $false }
+  $m = Select-String -LiteralPath $bat -Pattern 'VIRTUAL_ENV=([^"\r\n]+)' | Select-Object -First 1
+  if (-not $m) { return $false }
+  $recorded = $m.Matches[0].Groups[1].Value.Trim().TrimEnd('\')
+  $actual = (Resolve-Path -LiteralPath $Venv).Path.TrimEnd('\')
+  return ($recorded -ieq $actual)
+}
+
 function Initialize-Venv {
   # Inputs: none. Output: none; makes sure .venv runs Python 3.10+ with pip (an existing
   # working venv is kept).
   Step "Python environment ($Venv)"
-  if ((Test-Path $VenvPy) -and (Test-PyVersion $VenvPy) -and (Test-Native $VenvPy @('-m', 'pip', '--version'))) {
+  if ((Test-Path $VenvPy) -and (Test-PyVersion $VenvPy) -and (Test-Native $VenvPy @('-m', 'pip', '--version')) -and (Test-VenvFolder)) {
     Ok "Using the existing venv ($(Get-NativeOutput $VenvPy @('-V')))"
     return
+  }
+  if ((Test-Path $Venv) -and -not (Test-VenvFolder)) {
+    Warn 'the venv was made for another folder (the project was moved or copied); rebuilding it.'
   }
   $py = Find-Python
   if (-not $py) {

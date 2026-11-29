@@ -12,6 +12,7 @@ from .registry import ScriptRegistry
 from .traceback_helper import Frame, TraceReport, TracebackHelper
 from .treesitter_script_helper import TreeSitterScriptHelper
 from .lean_script_helper import LeanScriptHelper
+from .gdscript_script_helper import GDScriptScriptHelper
 
 # Older name of ScriptRegistry (it was listed in __all__ without being defined).
 ScriptHelper = ScriptRegistry
@@ -26,6 +27,7 @@ __all__ = [
     "CppScriptHelper",
     "CppTracebackHandler",
     "Frame",
+    "GDScriptScriptHelper",
     "GoScriptHelper",
     "GoTracebackHandler",
     "JSTracebackHandler",

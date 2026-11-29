@@ -14,8 +14,11 @@ other content):
     file (missing folders of the new path are created; an existing new path is
     never overwritten)
 
-Paths are relative to the project folder. Only files, never folders, are
-deleted or moved. ReplyProtocol applies every operation of a reply BEFORE its
+  * "### This is a folder deletion:{folder}"                 delete a folder and
+    everything in it (refused when it holds a protected or ignored file)
+
+Paths are relative to the project folder. Folders can be deleted, but only
+files are moved. ReplyProtocol applies every operation of a reply BEFORE its
 code windows, in reply order, so a moved file is edited under its new path in
 the same reply.
 
@@ -26,7 +29,7 @@ the same reply.
 import re
 
 _OP_LINE_RE = re.compile(
-    r"^[ \t]*###[ \t]*(?:this[ \t]+is[ \t]+)?(?:an?[ \t]+)?file[ \t]*"
+    r"^[ \t]*###[ \t]*(?:this[ \t]+is[ \t]+)?(?:an?[ \t]+)?(?P<target>file|folder|directory|dir)[ \t]*"
     r"(?P<op>deletion|delete|removal|remove|move|rename)[ \t]*:[ \t]*"
     r"(?P<spec>[^\r\n]*?)[ \t]*(?:###)?[ \t]*$",
     re.IGNORECASE,
@@ -79,6 +82,7 @@ def parse_file_op_window(window: str) -> list[dict] | None:
     is not a file-operation line. Otherwise one item per operation line, in
     order:
         {"kind": "delete", "path": str}
+        {"kind": "delete_folder", "path": str}
         {"kind": "move", "src": str, "dst": str}
         {"kind": "file_op_error", "line": str, "reason": str}  (malformed line)
     Lines that are no operation line (blank lines, a stray README) are ignored.
@@ -92,13 +96,21 @@ def parse_file_op_window(window: str) -> list[dict] | None:
         if not m:
             continue
         op, spec = m.group("op").lower(), m.group("spec")
+        folder = m.group("target").lower() != "file"
         if op in _DELETE_WORDS:
-            path = _clean_path(spec)
+            path = _clean_path(spec).rstrip("/")
             if path:
-                items.append({"kind": "delete", "path": path})
+                items.append({"kind": "delete_folder" if folder else "delete",
+                              "path": path})
             else:
                 items.append({"kind": "file_op_error", "line": line.strip(),
-                              "reason": "no file named after the colon"})
+                              "reason": "no %s named after the colon"
+                                        % ("folder" if folder else "file")})
+            continue
+        if folder:
+            items.append({"kind": "file_op_error", "line": line.strip(),
+                          "reason": "folders cannot be moved; move their "
+                                    "files one by one with ### This is a file move"})
             continue
         pair = parse_move_spec(spec)
         if pair:

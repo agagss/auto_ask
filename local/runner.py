@@ -12,7 +12,8 @@ Every run goes through the same steps, whoever starts it:
                   browser (guarded), always stop the bot (stop_bot)
 
 Logs: ONE folder per run, log/<YYYYMMDD_HHMMSS>_<task>/ (the bot's session folder):
-    meta.json, history.jsonl, task_checklist*.json, file_history/   written by the session
+    meta.json (also the task checklist and its history), history.jsonl, file_history/
+                  written by the session
     console.log   everything the run printed (RunLog; appended while it runs)
     run.json      what was run and how it ended: source (gui / cli / test), LLM, task,
                   folders, status, result, duration
@@ -211,7 +212,7 @@ def default_prompt(lang: str = DEFAULT_LANG) -> str:
 
 
 # ===========================================================================
-# Folders, agent choice and Ignore defaults
+# Folders and Ignore defaults
 # ===========================================================================
 
 def needs_login(llm: str | None) -> bool:
@@ -259,41 +260,6 @@ def scan_files(folder: Path | None, rules: IgnoreRules | None = None,
         if len(names) >= limit:
             break
     return names
-
-
-def guess_kind(folder: Path | None, ignore=None, include=None) -> str | None:
-    """
-    Inputs: folder (Path | None) - the input root; ignore (list[str] | None) - the
-    Ignore list (None = SCAN_SKIP); include (list[str] | None) - the Include list (empty
-    / None = everything).
-    Output: str|None - the agent kind for the run, from the types of the files the LLM
-    will see there (ReplyProtocol.kind_for_paths); None when no known type is found (an
-    empty or new folder: the LLM first lists the files it will create).
-    """
-    rules = IgnoreRules(SCAN_SKIP if ignore is None else ignore, include=include or ())
-    return ReplyProtocol.kind_for_paths(scan_files(folder, rules))
-
-
-def main_tex(folder: Path | None, ignore=None, include=None) -> str | None:
-    """
-    Inputs: folder (Path | None) - the input root; ignore, include (list[str] | None)
-    - the Ignore / Include lists (as in guess_kind).
-    Output: str | None - the LaTeX agent's target, relative to the folder (posix): the
-    first visible .tex file holding \\documentclass, else the first visible .tex file
-    (shallowest first); None when there is none (the agent then creates one).
-    """
-    if folder is None:
-        return None
-    rules = IgnoreRules(SCAN_SKIP if ignore is None else ignore, include=include or ())
-    texs = sorted((rel for rel in rules.iter_files(folder) if rel.suffix.lower() == ".tex"),
-                  key=lambda r: (len(r.parts), r.as_posix()))[:200]
-    for rel in texs:
-        try:
-            if "\\documentclass" in (folder / rel).read_text(encoding="utf-8", errors="ignore"):
-                return rel.as_posix()
-        except OSError:
-            continue
-    return texs[0].as_posix() if texs else None
 
 
 def input_kinds(root_s: str | None) -> set[str]:
@@ -512,7 +478,6 @@ class RunLog:
             "seconds": None,
             "llm": cfg.get("llm", ""),
             "task": cfg.get("task", ""),
-            "kind": cfg.get("kind"),
             "root": str(cfg.get("root", "")),
             "output": str(cfg.get("output", "")),
             "project": cfg.get("project"),
@@ -541,10 +506,13 @@ class RunLog:
         Output: None. Prints it to the real console (not into the run's own log) and
         stops writing this log.
         """
-        if self.ok:
-            print(f"[Run] Could not write the run log in {self.folder}: {exc}",
-                  file=sys.__stderr__)
-        self.ok = False
+        first, self.ok = self.ok, False   # set first: a failing print must not loop
+        if first:
+            try:
+                print(f"[Run] Could not write the run log in {self.folder}: {exc}",
+                      file=sys.__stderr__)
+            except Exception:             # the console itself can be on the full disk
+                pass
 
     def _write_meta(self) -> None:
         """
@@ -938,10 +906,10 @@ async def run_job(cfg: dict, run_log: RunLog | None = None, on_bot=None) -> tupl
     with the bot once it exists and with None after it is stopped.
     Output: (ok, message) - ok (bool) whether the run succeeded, message (str) a one-line
     result. prepare_output() first, then the unified pipeline in the output folder:
-    bot.run with the agent picked from the root's visible file types (cfg["kind"]; None =
-    the LLM is asked), cfg["target"], the Ignore list (exclude=...), the Include list
-    (include=...) and cfg["run_kwargs"] (extra bot.run arguments, e.g. a test's
-    timeout). Always stops the bot (also when cancelled). In Claude project mode the
+    bot.run (no agent is chosen: every file is handled by the agent of its type),
+    cfg.get("target") (a file sent in full, if set), the Ignore list (exclude=...), the
+    Include list (include=...) and cfg["run_kwargs"] (extra bot.run arguments, e.g. a
+    test's timeout). Always stops the bot (also when cancelled). In Claude project mode the
     files to sync are taken relative to the output folder. A browser window that is
     closed or crashes ends the run with BrowserGone (recorded in meta.json). The GUI,
     the command line and the tests all run tasks through this function.
@@ -956,7 +924,7 @@ async def run_job(cfg: dict, run_log: RunLog | None = None, on_bot=None) -> tupl
         if cfg.get("project"):
             bot.project_sync_root = dst
         kwargs = dict(task=cfg["task"], target_filename=cfg.get("target"), folder_name=dst,
-                      agent=cfg.get("kind"), exclude=cfg.get("ignore"),
+                      exclude=cfg.get("ignore"),
                       include=cfg.get("include") or None, max_rounds=cfg.get("rounds", 3),
                       del_chat_after_finish=bool(cfg.get("delete_chat")))
         kwargs.update(cfg.get("run_kwargs") or {})
@@ -1033,9 +1001,8 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
     Output: (cfg, error) - cfg is a dict for run_job() and error is None, or cfg is None
     and error explains what is wrong. The root is required; a root that does not exist
     yet is created, empty, once every other check passed; the output folder may be the
-    root (in place) or lie outside it, never inside it. cfg["kind"] is the agent picked
-    from the file types the LLM will see in the root (guess_kind; None = the LLM is
-    asked) and cfg["target"] the main .tex file for LaTeX (main_tex), else None. A task is
+    root (in place) or lie outside it, never inside it. No agent is picked here: during
+    the run every file is handled by the agent of its type. A task is
     required, except in Claude project mode: there the title is the project name and is
     required (cfg["project"]), and an empty task means sync only (cfg["sync_only"]).
     """
@@ -1075,12 +1042,10 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
 
     ignore = None if ignore_s is None else chip_values(ignore_s)
     include = chip_values(include_s)
-    kind = guess_kind(root, ignore, include)
-    target = main_tex(root, ignore, include) if kind == "latex" else None
 
     return {
         "llm": llm, "task": task, "root": root, "output": dst,
-        "kind": kind, "target": target, "prompt": prompt,
+        "prompt": prompt,
         "title": (title or "").strip(),
         "login": bool(login) or needs_login(llm), "headless": bool(headless),
         "delete_chat": bool(delete_chat),

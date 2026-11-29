@@ -1,15 +1,7 @@
-import ast
 import asyncio
 import json
 import re
-import subprocess
-import sys
-from abc import ABC, abstractmethod
 from pathlib import Path
-from time import sleep
-from playwright.async_api import async_playwright
-import asyncio
-from urllib.parse import urlparse
 from llm.session.llm_session import ChatSession
 
 
@@ -23,13 +15,19 @@ class ContextWindowFull(RuntimeError):
 
 class ChatGPTSession(ChatSession):
     BASE_URL = "https://chatgpt.com"
+    HOST = "chatgpt.com"
 
-    COMPOSER_READY_TIMEOUT_SEC = 60    # wait for composer before sending
+    # A chat's address: .../c/<id> (project chats: /g/<project>/c/<id>).
+    CHAT_ID_RE = re.compile(r"/c/([^/]+)")
+    CHAT_URL_PATH = "/c/{id}"
+
+    DEFAULT_DEBUG_PORT = 9222
+    PROFILE_DIR_NAME = "playwright-chrome"
+
     NEW_TURN_TIMEOUT_SEC = 60          # wait for proof that the prompt was sent
     STOP_BUTTON_APPEAR_TIMEOUT_MS = 10000   # after sending: wait for the stop button to show up (as Gemini)
     RESPONSE_TIMEOUT_MS = 900000            # wait for the reply (its Copy button) to appear
     SEND_RETRY_DELAY_SEC = 1.5         # wait after clicking Send before falling back to Enter
-    FILL_TIMEOUT_MS = 8000             # fill() normally takes well under a second
     PAGE_PING_TIMEOUT_SEC = 5          # a healthy page draws a frame within milliseconds
     PAGE_HANG_GRACE_SEC = 30           # a frozen page may recover by itself within this
 
@@ -54,9 +52,20 @@ class ChatGPTSession(ChatSession):
         "button[aria-label*='Stop answering' i]",
     ]
     # Marks the assistant's part of a turn (the reply, never your prompt).
-    ASSISTANT_SELECTOR = "[data-message-author-role='assistant']"
-    USER_SELECTOR = "[data-message-author-role='user']"
-    REPLY_STABLE_CHECKS = 4      # identical reads (REPLY_POLL_SEC apart) = reply finished
+    # The current layout marks the roles with data-conversation-role (on a small
+    # heading inside each turn); older layouts with data-message-author-role.
+    ASSISTANT_SELECTOR = ("[data-conversation-role='assistant'], "
+                          "[data-message-author-role='assistant']")
+    USER_SELECTOR = "[data-conversation-role='user'], [data-message-author-role='user']"
+    # The reply's own body inside a turn (the attribute value is the reply message's
+    # id); the older layouts' Markdown containers as fallbacks.
+    REPLY_BODY_SELECTORS = (
+        "[data-response-body]",
+        "[data-markdown-text-style='assistant-message']",
+        "[data-message-author-role='assistant'] .markdown",
+    )
+    # The page's own "Scroll to bottom" button (shown while scrolled up).
+    SCROLL_BOTTOM_BUTTON = "button[aria-label='Scroll to bottom']"
 
     # The Copy button under one reply (one per finished reply). Your own prompt's
     # button is labelled "Copy message", so the exact label never matches it. Copy
@@ -67,12 +76,6 @@ class ChatGPTSession(ChatSession):
     REPLY_COPY_SELECTOR = (f"button[aria-label='{REPLY_COPY_LABEL}']"
                            f":not(:is({', '.join(REPLY_COPY_EXCLUDE)}) *)")
 
-    COPY_BUTTON_SELECTORS = [
-        "button[aria-label='Copy']",
-        "button[aria-label='Copy response']",
-        "button[data-testid='copy-turn-action-button']",
-    ]
-
     # One element per prompt+reply turn. ChatGPT virtualizes the transcript: turns
     # scrolled off screen are removed from the DOM, so the NUMBER of turns or Copy
     # buttons on the page is not the number of replies in the chat. A turn is
@@ -80,86 +83,59 @@ class ChatGPTSession(ChatSession):
     TURN_SELECTOR = "[data-turn-key]"
     TURN_KEY_ATTR = "data-turn-key"
 
-    MESSAGE_SELECTOR = "[data-turn-key], li[data-message-role]"   # kept for reference
     # Any message turn of an open chat (ChatSession._chat_has_history): a saved chat
     # that shows none of these was deleted or not found.
-    HISTORY_SELECTOR = (f"{MESSAGE_SELECTOR}, [data-message-author-role], "
+    HISTORY_SELECTOR = ("[data-turn-key], li[data-message-role], [data-message-author-role], "
                         f"button[aria-label='Copy message'], {REPLY_COPY_SELECTOR}")
-    TURN_SELECTORS = [
-        "[data-turn-key]",          # logged in
-        "li[data-message-role]",    # logged out
-    ]
 
     # "Context window full" banner (<aside role=status>) shown when a send fails
     # because the chat is too long, and its "New chat" button (looked up inside the
     # banner, so the sidebar's own "New chat" link is never clicked).
     CONTEXT_FULL_BANNER = "[role='status']:has(h3:text-is('Context window full'))"
     CONTEXT_FULL_NEW_CHAT = "New chat"
-    NEW_CHAT_URL_TIMEOUT_MS = 60000   # wait for "New chat" to leave the full chat
     SUMMARY_SETTLE_SEC = 120          # wait for the new chat's summary to finish
-
-    # Extra switches for the persistent Chrome: a background / covered tab must keep
-    # drawing frames, or every Playwright action check (fill, click) waits until it
-    # times out.
-    CHROME_EXTRA_ARGS = (
-        "--disable-background-timer-throttling",
-        "--disable-renderer-backgrounding",
-        "--disable-backgrounding-occluded-windows",
-    )
+    # After clicking "New chat": wait this long before doing anything else, so ChatGPT
+    # finishes opening the new chat (it stays in the same tab; its composer is the
+    # empty "Ask ChatGPT" box).
+    NEW_CHAT_SETTLE_SEC = 10
+    # After a resume: how long the opened chat may take to show the "Context window
+    # full" banner (it is drawn after the messages load) - see _really_resumed.
+    RESUME_FULL_WAIT_SEC = 8
+    # A reply is read from the page (_read_reply) once two reads this far apart agree.
+    REPLY_READ_SETTLE_SEC = 0.5
+    REPLY_READ_TRIES = 8
 
     def __init__(
         self,
         headless: bool = False,
         login_to_chatgpt: bool = False,
         profile_dir: str | Path | None = None,
-        debug_port: int = 9222,
+        debug_port: int | None = None,
         agent_skill: str | None = None,
         chat_title: str | None = None,
     ):
+        """
+        Inputs: headless (bool); login_to_chatgpt (bool) - persistent Chrome profile
+        over CDP; profile_dir (str|Path|None); debug_port (int|None, None = 9222);
+        agent_skill (str|None); chat_title (str|None).
+        Output: None (configures the instance).
+        """
         super().__init__(
             headless=headless,
             agent_skill=agent_skill,
             chat_title=chat_title,
+            login=login_to_chatgpt,
+            profile_dir=profile_dir,
+            debug_port=debug_port,
         )
-
-        self.login_to_chatgpt = login_to_chatgpt
-
-        self.profile_dir = (
-            Path(profile_dir)
-            if profile_dir
-            else Path.home()
-            / ".config"
-            / "playwright-chrome"
-        )
-
-        self.debug_port = debug_port
-        self.chrome_process = None
-
-    async def _initialize_provider(self):
-        """
-        Inputs: none.
-        Output: None. Starts Playwright and opens ChatGPT: persistent Chrome over
-        CDP when login_to_chatgpt, else a fresh Chromium; both honour self.headless.
-        """
-
-        await self.open_browser(
-            login=self.login_to_chatgpt,
-            host="chatgpt.com",
-            tag="ChatGPT",
-            extra_args=self.CHROME_EXTRA_ARGS,
-        )
-
-        print("[ChatGPT] Navigating to ChatGPT...")
-
-        await self.page.goto(
-            "https://chatgpt.com",
-            wait_until="domcontentloaded",
-        )
-
-        if self.login_to_chatgpt:
-            await self._wait_for_login()
-
-        print("[ChatGPT] Session active.")
+        # Set when a resumed chat turned out to be full and "New chat" was clicked
+        # (_really_resumed): the summary ChatGPT put in the new composer, sent before
+        # the next prompt, and a flag so the start-up does not resume the full chat again.
+        self._new_chat_summary = ""
+        self._left_full_chat = False
+        # Every turn key ever seen in this chat (_turn_keys adds to it): a turn ChatGPT
+        # adds back while you scroll is never taken for a new one.
+        self._seen_turn_keys: set[str] = set()
 
     # Shown only to logged-out visitors (the "Log in" button selector is unverified).
     LOGGED_OUT_SELECTORS = [
@@ -191,46 +167,6 @@ class ChatGPTSession(ChatSession):
 
         return False
 
-    async def get_composer(self):
-        self.ensure_running()
-
-        last_error = None
-
-        for selector in self.COMPOSER_SELECTORS:
-            try:
-                locator = self.page.locator(selector).first
-
-                await locator.wait_for(
-                    state="visible",
-                    timeout=5000,
-                )
-
-                print(
-                    f"[ChatGPT] Composer found: {selector}"
-                )
-
-                return locator
-
-            except Exception as exc:
-                last_error = exc
-
-        raise RuntimeError(
-            "ChatGPT composer not found. "
-            f"Current URL: {self.page.url}. "
-            f"Last error: {last_error}"
-        )
-
-    async def _composer_text(self, composer) -> str:
-        """
-        Inputs: composer (Locator) - the message composer (contenteditable or textarea).
-        Output: str - the text still in it, stripped ("" if it cannot be read).
-        """
-        try:
-            return (await composer.evaluate(
-                "e => (e.value !== undefined ? e.value : e.innerText) || ''")).strip()
-        except Exception:
-            return ""
-
     # ------------------------------------------------------------------
     # Turns: found by data-turn-key, never by position (see TURN_SELECTOR)
     # ------------------------------------------------------------------
@@ -245,7 +181,9 @@ class ChatGPTSession(ChatSession):
                 f"els => els.map(e => e.getAttribute('{self.TURN_KEY_ATTR}'))")
         except Exception:
             return set()
-        return {k for k in keys if k}
+        found = {k for k in keys if k}
+        self._seen_turn_keys |= found
+        return found
 
     def _turn(self, key: str):
         """
@@ -261,44 +199,148 @@ class ChatGPTSession(ChatSession):
         """
         return await self._turn_keys() - before
 
-    async def _find_new_reply_button(self, before: set[str]):
+    # Scrolls the conversation (the scrollable box holding the turns) to the very
+    # bottom, so the newest turns are in the page: ChatGPT keeps only the turns near
+    # the view in the page and removes the others (see TURN_SELECTOR).
+    SCROLL_BOTTOM_JS = r"""
+        (sel) => {
+        const turns = document.querySelectorAll(sel);
+        const last = turns[turns.length - 1];
+        let el = last ? last.parentElement : null;
+        while (el && el !== document.body) {
+            const s = getComputedStyle(el);
+            if (/(auto|scroll)/.test(s.overflowY) && el.scrollHeight > el.clientHeight) {
+                el.scrollTop = el.scrollHeight;
+                return true;
+            }
+            el = el.parentElement;
+        }
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        return false;
+        }
         """
-        Inputs: before (set[str]) - turn keys recorded before the prompt was sent.
-        Output: Locator | None - the reply Copy button of a NEW, finished assistant
-        turn, or None. Only turns BELOW the lowest-placed turn of `before` count: an
-        old turn ChatGPT re-mounts after scrolling comes back above it, so its key
-        (missing from `before`) is never taken for the new reply. A turn without an
-        assistant message that holds your own message is skipped (a turn with no
-        author marker at all still counts, so a layout without
-        data-message-author-role works). If several new turns qualify (the prompt
-        went out twice), the last one wins.
+
+    async def _scroll_to_bottom(self) -> None:
         """
+        Inputs: none.
+        Output: None. Scrolls the chat to its newest turn (SCROLL_BOTTOM_JS), so the
+        turn of the prompt just sent and its reply are in the page even after you
+        scrolled up. Never raises.
+        """
+        try:
+            button = self.page.locator(self.SCROLL_BOTTOM_BUTTON).first
+            if await button.count():
+                await self.click_unfocused(button, timeout_ms=2000)
+        except Exception:
+            pass
+        try:
+            await self.page.evaluate(self.SCROLL_BOTTOM_JS, self.TURN_SELECTOR)
+        except Exception:
+            pass
+
+    async def _prompt_turn_key(self, before: set[str], wait_sec: float = 10) -> str | None:
+        """
+        Inputs: before (set[str]) - turn keys recorded before sending; wait_sec (float) -
+        most time to wait for it.
+        Output: str | None - the data-turn-key of the turn holding the prompt JUST
+        sent: the lowest new turn (not in `before`, below every turn of `before`) that
+        holds a user message. Read right after the send, with the chat scrolled to the
+        bottom, so it is never an older turn. None when it does not show up in time
+        (the reply is then found the old way). Never raises.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_sec
+        while True:
+            await self._scroll_to_bottom()
+            try:
+                keys = await self.page.locator(self.TURN_SELECTOR).evaluate_all(
+                    f"els => els.map(e => e.getAttribute('{self.TURN_KEY_ATTR}'))")
+            except Exception:
+                keys = []
+            last_old = max((i for i, k in enumerate(keys) if k in before), default=-1)
+            if last_old >= 0:                     # the old turns are in view: safe to judge
+                found = None
+                for key in keys[last_old + 1:]:
+                    if not key or key in before:
+                        continue
+                    try:
+                        if await self._turn(key).locator(self.USER_SELECTOR).count():
+                            found = key
+                    except Exception:
+                        pass
+                if found:
+                    return found
+            if loop.time() >= deadline:
+                print("[ChatGPT] Could not tell which turn holds the prompt just sent; "
+                      "finding the reply without it.")
+                return None
+            await asyncio.sleep(0.5)
+
+    async def _find_new_reply_button(self, before: set[str], prompt_key: str | None = None):
+        """
+        Inputs: before (set[str]) - turn keys recorded before the prompt was sent;
+        prompt_key (str | None) - the turn holding the prompt just sent
+        (_prompt_turn_key), None when unknown.
+        Output: Locator | None - the reply Copy button of the NEW, finished assistant
+        turn, or None. The chat is scrolled to the bottom first (_scroll_to_bottom), so
+        scrolling up by hand cannot leave older turns in the page in place of the new
+        ones. With prompt_key: the reply is the FIRST turn from the prompt's own turn
+        on (the same turn when ChatGPT keeps prompt and reply together) that has an
+        assistant message and a Copy button; when the prompt's turn is not in the page
+        (it was removed while out of view), None - never an older reply. Without
+        prompt_key (the old way): only turns BELOW the lowest-placed turn of `before`
+        count, and nothing is chosen while no turn of `before` is in the page (every
+        turn would look new then); the last one that qualifies wins. A turn that holds
+        your prompt but no assistant message is always skipped.
+        """
+        await self._scroll_to_bottom()
         try:
             keys = await self.page.locator(self.TURN_SELECTOR).evaluate_all(
                 f"els => els.map(e => e.getAttribute('{self.TURN_KEY_ATTR}'))")
         except Exception:
             return None
-        last_old = max((i for i, k in enumerate(keys) if k in before), default=-1)
-        found = None
-        for key in keys[last_old + 1:]:       # DOM order: only below the old turns
-            if not key or key in before:
-                continue
+
+        async def reply_button(key):
+            """Inputs: key (str). Output: Locator | None - that turn's reply Copy button."""
             turn = self._turn(key)
             try:
                 if (await turn.locator(self.USER_SELECTOR).count()
                         and not await turn.locator(self.ASSISTANT_SELECTOR).count()):
-                    continue                  # your prompt only, no reply yet
+                    return None               # your prompt only, no reply yet
                 btn = turn.locator(self.REPLY_COPY_SELECTOR)
-                if await btn.count():
-                    found = btn.first
+                return btn.first if await btn.count() else None
             except Exception:
-                pass
+                return None
+
+        if prompt_key:
+            if prompt_key not in keys:
+                return None                   # not in the page now: never guess
+            for key in keys[keys.index(prompt_key):]:
+                if not key:
+                    continue
+                btn = await reply_button(key)
+                if btn is not None:
+                    return btn                # the first reply after the prompt
+            return None
+
+        last_old = max((i for i, k in enumerate(keys) if k in before), default=-1)
+        if before and last_old < 0:
+            return None                       # no old turn in view: everything looks new
+        found = None
+        for key in keys[last_old + 1:]:       # DOM order: only below the old turns
+            if not key or key in before:
+                continue
+            btn = await reply_button(key)
+            if btn is not None:
+                found = btn
         return found
 
-    async def _wait_new_reply(self, before: set[str], timeout_ms: int):
+    async def _wait_new_reply(self, before: set[str], timeout_ms: int,
+                              prompt_key: str | None = None):
         """
         Inputs: before (set[str]) - turn keys recorded before sending;
-        timeout_ms (int) - most time to wait.
+        timeout_ms (int) - most time to wait; prompt_key (str | None) - the turn of the
+        prompt just sent (see _find_new_reply_button).
         Output: Locator - the Copy button of the new reply, once it exists (ChatGPT
         only shows it when the reply is finished). Raises RuntimeError on timeout.
         """
@@ -306,7 +348,7 @@ class ChatGPTSession(ChatSession):
         deadline = loop.time() + timeout_ms / 1000
         while loop.time() < deadline:
             self.ensure_running()
-            btn = await self._find_new_reply_button(before)
+            btn = await self._find_new_reply_button(before, prompt_key)
             if btn is not None:
                 return btn
             await asyncio.sleep(self.REPLY_POLL_SEC)
@@ -352,23 +394,29 @@ class ChatGPTSession(ChatSession):
         """
         Inputs: composer (Locator); before (set[str]) - turn keys recorded before
         sending.
-        Output: None once the prompt was clearly sent: a stop button shows, the
-        composer is empty, or a new turn exists. While the send has NOT succeeded,
-        raises ContextWindowFull as soon as the "Context window full" banner shows
-        (the send failed because the chat is full). Raises RuntimeError after
-        NEW_TURN_TIMEOUT_SEC (the prompt is still in the composer).
+        Output: None once the prompt was clearly sent (wait_prompt_sent): the
+        composer is empty (checked first), else a stop button shows or a new turn
+        exists. While the send has NOT succeeded, raises ContextWindowFull as soon as
+        the "Context window full" banner shows (the send failed because the chat is
+        full). Raises RuntimeError after NEW_TURN_TIMEOUT_SEC (the prompt is still in
+        the composer).
         """
-        for _ in range(self.NEW_TURN_TIMEOUT_SEC * 2):
-            self.ensure_running()
-            if (await self._generating() or not await self._composer_text(composer)
-                    or await self._new_turn_keys(before)):
-                return
+        async def new_turn() -> bool:
+            """Inputs: none. Output: bool - a turn key appeared that was not in `before`."""
+            return bool(await self._new_turn_keys(before))
+
+        async def blocked() -> None:
+            """Inputs: none. Output: None; raises ContextWindowFull when the banner shows."""
             # Not sent (yet): is it because the context window is full?
             if await self._context_full_visible():
                 raise ContextWindowFull(
                     "ChatGPT: send failed, 'Context window full' banner shown.")
-            await asyncio.sleep(0.5)
-        raise RuntimeError("ChatGPT prompt was not sent (it is still in the composer).")
+
+        how = await self.wait_prompt_sent(
+            composer, self.NEW_TURN_TIMEOUT_SEC,
+            also=[("stop button", self._generating), ("new turn", new_turn)],
+            blocked=blocked)
+        print(f"[ChatGPT] Prompt sent ({how}).")
 
     async def _submit(self, composer, before: set[str]) -> None:
         """
@@ -383,14 +431,14 @@ class ChatGPTSession(ChatSession):
         try:
             await send_button.wait_for(state="visible", timeout=5000)
             if await send_button.is_enabled():
-                await send_button.click()
-                clicked = True
+                # No focus or drawing needed (click_unfocused): works in a background tab.
+                clicked = await self.click_unfocused(send_button)
         except Exception:
             pass
 
         if clicked:
             await asyncio.sleep(self.SEND_RETRY_DELAY_SEC)
-            if (await self._generating() or not await self._composer_text(composer)
+            if (not await self._composer_text(composer) or await self._generating()
                     or await self._new_turn_keys(before)):
                 return
 
@@ -424,18 +472,21 @@ class ChatGPTSession(ChatSession):
         banner = self.page.locator(self.CONTEXT_FULL_BANNER).first
         button = banner.get_by_role("button", name=self.CONTEXT_FULL_NEW_CHAT, exact=True)
         try:
-            await button.click(timeout=10000)
+            if not await self.click_unfocused(button, timeout_ms=10000):
+                raise RuntimeError("the 'New chat' button could not be clicked")
         except Exception as exc:
             raise RuntimeError(
                 "ChatGPT: 'Context window full' banner has no clickable 'New chat' button."
             ) from exc
         print("[ChatGPT] Clicked 'New chat' (context window full).")
 
-        try:
-            await self.page.wait_for_url(lambda u: u != old_url,
-                                         timeout=self.NEW_CHAT_URL_TIMEOUT_MS)
-        except Exception:
-            pass  # the new chat may keep its URL until the first message
+        # Give the new chat NEW_CHAT_SETTLE_SEC to open before touching the page.
+        print(f"[ChatGPT] Waiting {self.NEW_CHAT_SETTLE_SEC}s for the new chat to open.")
+        await asyncio.sleep(self.NEW_CHAT_SETTLE_SEC)
+        if self.page.url == old_url:
+            print("[ChatGPT] The page kept the full chat's address after 'New chat'; "
+                  "going on (the new chat may get its address with the first message).")
+        self._seen_turn_keys = set()          # a new chat: its turns are all new
 
         composer = await self.get_composer()
 
@@ -462,6 +513,111 @@ class ChatGPTSession(ChatSession):
               + (f" (composer prefilled, {len(text)} chars)" if text else ""))
         return text
 
+    async def _wait_context_full(self, seconds: float) -> bool:
+        """
+        Inputs: seconds (float) - most time to wait.
+        Output: bool - True as soon as the "Context window full" banner is visible
+        (_context_full_visible, checked every 0.5 s); False when it has not shown up
+        after `seconds`. Never raises.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        while True:
+            if await self._context_full_visible():
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.5)
+
+    async def _really_resumed(self, how: str) -> bool:
+        """
+        Inputs: how (str) - which resume this was, for the log ("saved chat", "chat URL").
+        Output: bool - True when the opened chat can be used: it shows its messages
+        (ChatSession._really_resumed) AND it is not full. This avoids the resume chat
+        already has new chat tab case: a resumed chat whose context window is already
+        full shows the "Context window full" banner in place of a usable composer, so
+        nothing can be sent in it. The banner is waited for up to RESUME_FULL_WAIT_SEC
+        (it is drawn after the messages load); when it shows, the full chat's URL is
+        recorded (remember_chat_url, so the delete at the end removes it too), its
+        "New chat" button is clicked (_start_new_chat_from_banner) and its summary kept
+        for the next prompt, and False is returned: the start-up then treats the chat
+        as new - it sends the agent prompt to it and saves its ID in the resume token
+        (whose "urlids" keeps the old chat), instead of sending into the full one.
+        """
+        if not await super()._really_resumed(how):
+            return False
+        if not await self._wait_context_full(self.RESUME_FULL_WAIT_SEC):
+            return True
+        print(f"[ChatGPT] The {how} at {self.page.url} is already full ('Context window "
+              "full'): nothing can be sent in it; starting a new chat instead.")
+        self.remember_chat_url(self.page.url)
+        try:
+            self._new_chat_summary = await self._start_new_chat_from_banner()
+        except Exception as e:
+            print(f"[ChatGPT] Could not start a new chat from the banner ({e}); "
+                  "opening a plain new chat.")
+            self._new_chat_summary = ""
+            await self._open_new_chat()
+        self._left_full_chat = True
+        return False
+
+    async def _resend_in_new_chat(self, prompt_text: str, why: str) -> str:
+        """
+        Inputs: prompt_text (str) - the prompt that did not go out; why (str) - for the
+        log ("before sending", "while pasting", "after sending").
+        Output: str - the reply to the prompt, sent in a NEW chat: clicks the "Context
+        window full" banner's "New chat" (_start_new_chat_from_banner, which keeps the
+        summary ChatGPT puts in the new composer) and calls this class's send_prompt
+        once more with _retried=True. The class method is called, not self.send_prompt:
+        that one is the logging wrapper (ChatSession._install_chat_logging), which
+        takes only the prompt and would log the exchange twice.
+        """
+        print(f"[ChatGPT] 'Context window full' {why}: starting a new chat and sending "
+              "the prompt there.")
+        keep = await self._start_new_chat_from_banner()
+        return await ChatGPTSession.send_prompt(self, prompt_text, _retried=True,
+                                                _keep_text=keep)
+
+    NEW_CHAT_URL_WAIT_SEC = 20     # after the first send in a new chat: wait for /c/<id>
+
+    async def _note_new_chat_url(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Right after the first prompt went out in a chat opened by
+        "New chat": waits up to NEW_CHAT_URL_WAIT_SEC for its /c/<id> address, then
+        records it - in self.chat_urls (remember_chat_url) and, with a chat title, in
+        the resume token log/<chat title>/meta.json (_save_chat_token: its "urlids"
+        list gets the new id, and "urlid", the one resumed, becomes it). So a later
+        resume opens the new chat, and the delete at the end deletes the old one too.
+        Never raises.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.NEW_CHAT_URL_WAIT_SEC
+        while not self.is_chat_url(self.page.url) and loop.time() < deadline:
+            await asyncio.sleep(0.5)
+        if not self.is_chat_url(self.page.url):
+            print(f"[ChatGPT] The new chat has no /c/<id> address yet ({self.page.url}); "
+                  "it is recorded after the reply.")
+            return
+        self.remember_chat_url(self.page.url)
+        if self.chat_title:
+            try:
+                await self._save_chat_token(self.chat_title)
+            except Exception as e:
+                print(f"[ChatGPT] Could not save the new chat's ID: {e}")
+
+    async def _prepare_page_for_delete(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Before a chat is deleted: a frozen tab (an error may have left
+        it so) is waited for or reopened (_recover_hung_page), so the delete can
+        still click through the sidebar. Never raises.
+        """
+        try:
+            await self._recover_hung_page()
+        except Exception as e:
+            print(f"[ChatGPT] Page still not usable before the delete: {e}")
+
     async def _page_responsive(self) -> bool:
         """
         Inputs: none.
@@ -469,36 +625,14 @@ class ChatGPTSession(ChatSession):
         PAGE_PING_TIMEOUT_SEC; False if it is frozen (main thread busy) or throttled.
         """
         try:
+            # A timer, not requestAnimationFrame: a minimized window (BACKGROUND_WINDOW)
+            # draws no frames, but a frozen main thread runs no timer either.
             await asyncio.wait_for(
-                self.page.evaluate(
-                    "() => new Promise(r => requestAnimationFrame(() => r(1)))"),
+                self.page.evaluate("() => new Promise(r => setTimeout(() => r(1), 0))"),
                 timeout=self.PAGE_PING_TIMEOUT_SEC)
             return True
         except Exception:
             return False
-
-    async def _composer_state(self, composer) -> str:
-        """
-        Inputs: composer (Locator).
-        Output: str - why the composer may not be fillable: tab visibility / focus,
-        contenteditable, aria-disabled / inert ancestors, open dialogs. Never raises
-        (gives up after PAGE_PING_TIMEOUT_SEC on a frozen page).
-        """
-        script = ("e => JSON.stringify({"
-                  "visibility: document.visibilityState,"
-                  "hasFocus: document.hasFocus(),"
-                  "contentEditable: e.isContentEditable,"
-                  "ariaDisabled: !!e.closest('[aria-disabled=\"true\"]'),"
-                  "inert: !!e.closest('[inert]'),"
-                  "dialogs: document.querySelectorAll('[role=dialog],[role=alertdialog]').length"
-                  "})")
-        try:
-            return await asyncio.wait_for(composer.evaluate(script),
-                                          timeout=self.PAGE_PING_TIMEOUT_SEC)
-        except asyncio.TimeoutError:
-            return "(page frozen: no answer)"
-        except Exception as exc:
-            return f"(state unreadable: {exc})"
 
     async def _dump_hang_stack(self) -> None:
         """
@@ -537,10 +671,7 @@ class ChatGPTSession(ChatSession):
         """
         if await self._page_responsive():
             return
-        try:
-            await asyncio.wait_for(self.page.bring_to_front(), timeout=5)
-        except Exception:
-            pass
+        await self.raise_tab()              # nothing with BACKGROUND_WINDOW
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.PAGE_HANG_GRACE_SEC
@@ -568,50 +699,6 @@ class ChatGPTSession(ChatSession):
         if not await self._page_responsive():
             raise RuntimeError("ChatGPT page is still unresponsive after reopening the chat.")
 
-    async def _insert_prompt(self, composer, prompt_text: str):
-        """
-        Inputs: composer (Locator) - the message composer; prompt_text (str).
-        Output: Locator - the composer that now holds the prompt (a new one when the
-        chat had to be reopened). fill() focuses the composer and replaces whatever is
-        in it, so no click / Ctrl+A / Backspace is sent (Backspace in an empty ChatGPT
-        composer froze the page). If fill() stalls: a frozen page is recovered
-        (_recover_hung_page) and filled again; otherwise the text is typed with
-        keyboard.insert_text (CDP Input.insertText, no frame-based checks). Raises
-        RuntimeError if the composer then does not hold the prompt.
-        """
-        try:
-            await composer.fill(prompt_text, timeout=self.FILL_TIMEOUT_MS)
-            return composer
-        except Exception as exc:
-            print(f"[ChatGPT] fill() stalled ({type(exc).__name__}); composer state: "
-                  f"{await self._composer_state(composer)}.")
-
-        if not await self._page_responsive():
-            await self._recover_hung_page()
-            composer = await self.get_composer()
-            try:
-                await composer.fill(prompt_text, timeout=self.FILL_TIMEOUT_MS)
-                return composer
-            except Exception as exc:
-                print(f"[ChatGPT] fill() stalled again after reopening the chat "
-                      f"({type(exc).__name__}).")
-
-        print("[ChatGPT] Typing the prompt with insert_text instead.")
-        await self.page.bring_to_front()
-        await composer.evaluate("e => e.focus()")
-        if await self._composer_text(composer):          # clear only what is there
-            await self.page.keyboard.press("Control+A")
-            await self.page.keyboard.press("Delete")
-        await self.page.keyboard.insert_text(prompt_text)
-
-        got = len("".join((await self._composer_text(composer)).split()))
-        want = len("".join(prompt_text.split()))
-        if not got or got < 0.9 * want:
-            raise RuntimeError(
-                f"Prompt was not inserted into the ChatGPT composer ({got}/{want} "
-                f"chars). State: {await self._composer_state(composer)}")
-        return composer
-
     async def send_prompt(self, prompt_text: str, _retried: bool = False,
                           _keep_text: str = "") -> str:
         """
@@ -629,11 +716,21 @@ class ChatGPTSession(ChatSession):
         """
         self.ensure_running()
 
+        # A resumed chat that was full was left for a new one (_really_resumed): the
+        # summary ChatGPT put in that new chat goes in before this prompt, once.
+        if not _keep_text and self._new_chat_summary:
+            _keep_text, self._new_chat_summary = self._new_chat_summary, ""
+
         # A page frozen after the last reply would make every step below time out:
         # wait for it, or reopen the chat (nothing has been sent yet).
         await self._recover_hung_page()
 
-        # Wait until the composer is visible and editable again.
+        # The chat may already be full (the banner replaces the usable composer).
+        if not _retried and await self._context_full_visible():
+            return await self._resend_in_new_chat(prompt_text, "before sending")
+
+        # Wait until the composer is visible and editable again (checking for a full
+        # chat on every try, so this loop is not wait_composer_ready).
         composer = await self.get_composer()
 
         for _ in range(self.COMPOSER_READY_TIMEOUT_SEC):
@@ -642,6 +739,9 @@ class ChatGPTSession(ChatSession):
                     break
             except Exception:
                 pass
+            if not _retried and await self._context_full_visible():
+                return await self._resend_in_new_chat(prompt_text,
+                                                      "while waiting for the composer")
 
             await asyncio.sleep(1)
         else:
@@ -662,12 +762,22 @@ class ChatGPTSession(ChatSession):
         # round_idx is bookkeeping only (reply number in the whole chat).
         index = self.round_idx
 
-        # Insert the complete prompt. fill() focuses the composer and replaces what is
-        # in it, so no click / Ctrl+A / Backspace (Backspace in an empty composer froze
-        # the page); see _insert_prompt for the fallbacks. After a "New chat" the
-        # summary it left in the composer (if any) is kept before the prompt.
-        composer = await self._insert_prompt(
-            composer, f"{_keep_text}\n\n{prompt_text}" if _keep_text else prompt_text)
+        # Insert the complete prompt with the shared chunked paste
+        # (ChatSession._insert_prompt): the composer is cleared without any key press
+        # (Backspace in an empty composer froze the page) and the prompt is pasted in
+        # small pieces, so ProseMirror never gets one huge transaction. After a
+        # "New chat" the summary it left in the composer (if any) is kept before the
+        # prompt.
+        try:
+            composer = await self._insert_prompt(
+                composer, f"{_keep_text}\n\n{prompt_text}" if _keep_text else prompt_text)
+        except RuntimeError:
+            # A paste can stop landing because the chat just became full.
+            if not _retried and await self._context_full_visible():
+                return await self._resend_in_new_chat(prompt_text, "while pasting")
+            raise
+        if not _retried and await self._context_full_visible():
+            return await self._resend_in_new_chat(prompt_text, "after pasting")
 
         print("[ChatGPT] Prompt filled.")
 
@@ -675,7 +785,9 @@ class ChatGPTSession(ChatSession):
         await self.pause_before_next_send(composer)
 
         # Turns that exist BEFORE sending: the reply must come in a turn not listed here.
-        before = await self._turn_keys()
+        # Every turn seen earlier in this chat counts too, so an old turn ChatGPT adds
+        # back while you scroll can never pass for the new one.
+        before = await self._turn_keys() | self._seen_turn_keys
 
         await self._submit(composer, before)
 
@@ -687,113 +799,69 @@ class ChatGPTSession(ChatSession):
             if _retried:
                 raise RuntimeError(
                     "ChatGPT: context window still full after starting a new chat.")
-            print("[ChatGPT] Send failed: 'Context window full'. Starting a new chat.")
-            keep = await self._start_new_chat_from_banner()
-            return await self.send_prompt(prompt_text, _retried=True, _keep_text=keep)
+            return await self._resend_in_new_chat(prompt_text, "after sending")
+        if _retried:            # first prompt of the new chat is out: record its URL
+            await self._note_new_chat_url()
+
+        # The turn holding THIS prompt, read now while the chat is at the bottom: the
+        # reply is looked for from it on, so scrolling the page by hand later cannot
+        # make an older reply be copied.
+        prompt_key = await self._prompt_turn_key(before)
 
         # As Gemini: give the stop button up to STOP_BUTTON_APPEAR_TIMEOUT_MS to show
         # up, then wait for it to go away, before looking for the reply's Copy button.
         await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS,
                                        appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS)
-        return await self.get_response(index, prompt_text, before=before)
+        return await self.get_response(index, prompt_text, before=before,
+                                       prompt_key=prompt_key)
 
-    async def _wait_text_stable(self, selector, checks=4, interval=0.5, max_loops=120):
+    async def _read_reply(self, turn) -> str:
         """
-        Inputs: selector (str) - locator for message turns; checks (int) - identical
-                reads in a row needed; interval (float) - seconds between reads;
-                max_loops (int) - cap on reads (120 x 0.5 s = 60 s max).
-        Output: None. Returns once the last turn's text stops changing (or the cap is hit).
+        Inputs: turn (Locator) - the turn holding the reply.
+        Output: str - the reply's Markdown rebuilt from the page (ChatSession.dom_markdown)
+        from its body (the first REPLY_BODY_SELECTORS match in the turn), read again
+        every REPLY_READ_SETTLE_SEC until two reads agree (the page finishes drawing
+        the reply first), at most REPLY_READ_TRIES reads. "" when there is no body or
+        nothing could be read. Never raises.
         """
-        prev, stable = None, 0
-        for _ in range(max_loops):
+        body = None
+        for selector in self.REPLY_BODY_SELECTORS:
             try:
-                loc = self.page.locator(selector)
+                loc = turn.locator(selector).last
                 if await loc.count():
-                    text = await loc.last.inner_text()
-                    stable = stable + 1 if text and text == prev else 0
-                    prev = text
-                    if stable >= checks:
-                        return
-            except Exception:
-                pass
-            await asyncio.sleep(interval)
-
-    async def _wait_reply_stable(self, copy_button, max_wait_sec: int = 120) -> None:
-        """
-        Inputs: copy_button (Locator) - the reply's Copy button; max_wait_sec (int) -
-        most time to wait.
-        Output: None. Returns once the text of the turn holding copy_button has not
-        changed for REPLY_STABLE_CHECKS reads in a row (REPLY_POLL_SEC apart), so a
-        reply is never copied half-written even if no stop button is detected.
-        Returns after max_wait_sec at most (prints a warning).
-        """
-        turn = copy_button.locator(f"xpath=ancestor::*[@{self.TURN_KEY_ATTR}][1]")
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + max_wait_sec
-        prev, stable = None, 0
-        while loop.time() < deadline:
-            self.ensure_running()
-            try:
-                text = await turn.inner_text()
-            except Exception:
-                text = None
-            stable = stable + 1 if text and text == prev else 0
-            prev = text
-            if stable >= self.REPLY_STABLE_CHECKS:
-                return
-            await asyncio.sleep(self.REPLY_POLL_SEC)
-        print(f"[ChatGPT] Reply text still changing after {max_wait_sec}s; copying anyway.")
-
-    async def _recopy_if_still_writing(self, copy_button, text: str, index: int,
-                                       tries: int = 3) -> str:
-        """
-        Inputs: copy_button (Locator) - the reply's Copy button; text (str) - what it
-        copied; index (int) - 0-based reply number (for the log); tries (int) - most
-        re-copies.
-        Output: str - the reply text, copied again after the reply really finished
-        when, right after the copy, ChatGPT is still generating or the reply's turn
-        text keeps changing; else `text` unchanged.
-        """
-        turn = copy_button.locator(f"xpath=ancestor::*[@{self.TURN_KEY_ATTR}][1]")
-        for attempt in range(tries):
-            try:
-                before_txt = await turn.inner_text()
-                await asyncio.sleep(1.5)
-                changed = await turn.inner_text() != before_txt
-            except Exception:
-                changed = False
-            if not changed and not await self._generating():
-                return text
-            print(f"[ChatGPT] Reply #{index + 1} was still being written when copied; "
-                  f"waiting and copying again ({attempt + 1}/{tries}).")
-            await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS)
-            await self._wait_reply_stable(copy_button)
-            await self.page.evaluate("navigator.clipboard.writeText('')")
-            await copy_button.click(force=True)
-            for _ in range(50):
-                clip = (await self.page.evaluate("navigator.clipboard.readText()")).strip()
-                if clip:
-                    text = clip
+                    body = loc
                     break
-                await asyncio.sleep(0.1)
-        return text
+            except Exception:
+                continue
+        if body is None:
+            return ""
+        prev = None
+        for _ in range(self.REPLY_READ_TRIES):
+            text = await self.dom_markdown(body)
+            if text and text == prev:
+                return text
+            prev = text
+            await asyncio.sleep(self.REPLY_READ_SETTLE_SEC)
+        return prev or ""
 
     async def get_response(self, index: int | None = None,
                            prompt_text: str | None = None,
-                           before: set[str] | None = None) -> str:
+                           before: set[str] | None = None,
+                           prompt_key: str | None = None) -> str:
         """
         Inputs: index (int | None) - 0-based reply number in the whole chat, used
         only for logging and round_idx (None = round_idx); prompt_text (str | None)
         - the prompt it answers, used to make sure the prompt itself was not copied;
         before (set[str] | None) - turn keys recorded before the prompt was sent
-        (None = read the reply in the last turn on the page).
-        Output: str - that reply's markdown (code fences intact), copied with ITS
-        Copy button. Waits up to RESPONSE_TIMEOUT_MS for the new turn's Copy button,
-        then for generation to end (no stop button visible) and the reply's
-        text to stop changing; after copying, copies again if the reply turns out
-        to be still written (_recopy_if_still_writing). Sets round_idx to index + 1
-        (finish_round). Raises RuntimeError on a timeout, an empty clipboard, or
-        when the copied text is the prompt.
+        (None = read the reply in the last turn on the page); prompt_key (str | None) -
+        the turn of the prompt just sent (_prompt_turn_key): the reply is the first one
+        from that turn on.
+        Output: str - that reply's markdown (code fences intact): rebuilt from the page
+        (_read_reply), else copied with ITS Copy button (copy_with_button). Waits up to
+        RESPONSE_TIMEOUT_MS for the new turn's Copy button, then for generation to end
+        (no stop button visible). Sets round_idx to index + 1 (finish_round). Raises
+        RuntimeError on a timeout, when nothing could be read, or when the text read
+        is the prompt.
         """
         self.ensure_running()
 
@@ -801,7 +869,8 @@ class ChatGPTSession(ChatSession):
             index = self.round_idx
 
         if before is not None:
-            copy_button = await self._wait_new_reply(before, self.RESPONSE_TIMEOUT_MS)
+            copy_button = await self._wait_new_reply(before, self.RESPONSE_TIMEOUT_MS,
+                                                     prompt_key)
         else:
             copy_button = self.page.locator(self.TURN_SELECTOR).last.locator(
                 self.REPLY_COPY_SELECTOR).first
@@ -810,48 +879,24 @@ class ChatGPTSession(ChatSession):
 
         print(f"[ChatGPT] Reply #{index + 1} is there.")
         await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS)
-        # Text-stability wait commented out: the reply's Copy button only appears once
-        # the reply is finished, and the stop button is gone at this point.
-        # await self._wait_reply_stable(copy_button)
 
-        await self.page.context.grant_permissions(
-            [
-                "clipboard-read",
-                "clipboard-write",
-            ]
-        )
-
-        await self.page.evaluate(
-            "navigator.clipboard.writeText('')"
-        )
-
-        try:
-            await copy_button.scroll_into_view_if_needed(timeout=5000)
-            await copy_button.hover(timeout=5000)
-        except Exception:
-            pass
-        # Let the page finish rendering the reply before copying (COPY_SETTLE_SEC).
-        await self.settle_before_copy(f"reply #{index + 1}")
-        await copy_button.click(force=True)
-
-        text = ""
-        for _ in range(50):
-            text = (await self.page.evaluate(
-                "navigator.clipboard.readText()"
-            )).strip()
-
-            if text:
-                break
-
-            await asyncio.sleep(0.1)
+        # 1. Read the reply from the page (fast, no clicks, no clipboard, no focus):
+        #    its Markdown rebuilt from the rendered reply, code blocks fenced exactly.
+        turn = copy_button.locator(f"xpath=ancestor::*[@{self.TURN_KEY_ATTR}][1]")
+        text = (await self._read_reply(turn)).strip()
+        if text:
+            print(f"[ChatGPT] Reply #{index + 1} read from the page ({len(text):,} chars).")
+        else:
+            # 2. Fallback: its Copy button (ChatGPT's own Markdown, via the copy capture).
+            print(f"[ChatGPT] Reply #{index + 1} could not be read from the page; "
+                  "using its Copy button.")
+            text = await self.copy_with_button(copy_button, f"reply #{index + 1}")
 
         if not text:
             raise RuntimeError(
-                f"Clicked the Copy button of reply #{index + 1}, "
-                "but the clipboard stayed empty."
+                f"Could not read reply #{index + 1}: not from the page, and its Copy "
+                f"button gave nothing ({await self.clipboard_debug()})."
             )
-        # Re-copy check commented out (it re-read the reply's text right after copying).
-        # text = await self._recopy_if_still_writing(copy_button, text, index)
         if self.same_as_prompt(text, prompt_text):
             raise RuntimeError(
                 f"The '{self.REPLY_COPY_LABEL}' button copied your own prompt, not "
@@ -862,152 +907,18 @@ class ChatGPTSession(ChatSession):
         self.finish_round(index)
         return text
 
-    async def ensure_chat(self, chat_title: str) -> bool:
-        self.ensure_running()
-
-        if not await self.is_logged_in():
-            return True
-
-        print(f"[ChatGPT] Looking for chat: '{chat_title}'")
-
-        chat = self.page.locator(
-            f"a[data-sidebar-item='true'][aria-label={chat_title!r}]"
-        )
-
-        for i in range(await chat.count()):
-            candidate = chat.nth(i)
-
-            if await candidate.is_visible():
-                print(
-                    f"[ChatGPT] Resuming chat: '{chat_title}'"
-                )
-
-                await candidate.click()
-                await self.page.wait_for_timeout(500)
-
-                return True
-
-        print(
-            f"[ChatGPT] Chat '{chat_title}' not found."
-        )
-        print(
-            "[ChatGPT] Using the current new chat."
-        )
-
-        return True
-
     async def _resume_chat(self, chat_title: str) -> bool:
-        self.ensure_running()
-
-        meta_file = Path("log") / chat_title / "meta.json"
-
-        if not meta_file.exists():
-            print(
-                f"[ChatGPT] No saved chat found for '{chat_title}'."
-            )
-            return False
-
-        try:
-            with open(meta_file, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-
-            urlid = meta.get("urlid")
-
-            if not urlid:
-                print(
-                    f"[ChatGPT] No conversation ID found for "
-                    f"'{chat_title}'."
-                )
-                return False
-
-            url = f"https://chatgpt.com/c/{urlid}"
-
-            print(
-                f"[ChatGPT] Resuming chat '{chat_title}': {url}"
-            )
-
-            await self.page.goto(url)
-            await self.page.wait_for_load_state("domcontentloaded")
-            # Give a deleted chat time to redirect away (see CHECK_REDIRECT_TIMEOUT_MS).
-            await self.page.wait_for_timeout(self.CHECK_REDIRECT_TIMEOUT_MS)
-
-            if f"/c/{urlid}" in self.page.url:
-                print(
-                    f"[ChatGPT] Chat '{chat_title}' resumed."
-                )
-                return True
-
-            print(
-                f"[ChatGPT] Saved chat '{chat_title}' "
-                f"is no longer valid."
-            )
-            return False
-
-        except (OSError, json.JSONDecodeError) as e:
-            print(
-                f"[ChatGPT] Could not resume chat '{chat_title}': {e}"
-            )
-            return False
-
-    async def _save_chat_token(self, chat_title: str) -> bool:
-        self.ensure_running()
-
-        current_url = self.page.url
-
-        if "/c/" not in current_url:
-            print("[ChatGPT] No conversation ID in current URL.")
-            return False
-
-        urlid = current_url.split("/c/", 1)[1].split("/", 1)[0]
-
-        if not urlid:
-            print("[ChatGPT] Could not determine conversation ID.")
-            return False
-
-        meta_dir = Path("log") / chat_title
-        meta_file = meta_dir / "meta.json"
-
-        try:
-            meta_dir.mkdir(parents=True, exist_ok=True)
-
-            meta = {}
-            if meta_file.exists():
-                try:
-                    with open(meta_file, "r", encoding="utf-8") as f:
-                        meta = json.load(f)
-                except json.JSONDecodeError:
-                    pass
-
-            meta["urlid"] = urlid
-            meta["round_idx"] = self.round_idx
-
-            with open(meta_file, "w", encoding="utf-8") as f:
-                json.dump(meta, f, indent=4)
-
-            print(
-                f"[ChatGPT] Saved chat '{chat_title}' "
-                f"with ID '{urlid}'."
-            )
-            return True
-
-        except OSError as e:
-            print(f"[ChatGPT] Could not save chat token: {e}")
-            return False
-
-    async def stop(self):
         """
-        Stop ChatGPT and its Chrome process.
+        Inputs: chat_title (str).
+        Output: bool - as ChatSession._resume_chat, but False at once when the chat
+        just opened (from a URL) was full and has been replaced by a new one
+        (_really_resumed): the saved, full chat is not gone back to.
         """
-
-        await super().stop()
-
-        if self.chrome_process:
-            try:
-                self.chrome_process.terminate()
-            except Exception:
-                pass
-
-            self.chrome_process = None
+        if self._left_full_chat:
+            print(f"[ChatGPT] Not resuming '{chat_title}': its chat is full; "
+                  "using the new chat.")
+            return False
+        return await super()._resume_chat(chat_title)
 
 
     # ------------------------------------------------------------------
@@ -1031,23 +942,6 @@ class ChatGPTSession(ChatSession):
         "button[aria-label='Open sidebar']",
         "button[data-testid='open-sidebar-button']",
     ]
-
-    def _current_conversation_id(self) -> str:
-        """
-        Inputs: none (uses self.page.url).
-        Output: str - the conversation ID of the open chat, the part after "/c/"
-        (works for normal chats, /c/<id>, and project chats, /g/<project>/c/<id>).
-        Raises RuntimeError when the URL is not a conversation URL.
-        """
-        current_url = self.page.url
-        path_parts = urlparse(current_url).path.strip("/").split("/")
-
-        if len(path_parts) < 2 or path_parts[-2] != "c" or not path_parts[-1]:
-            raise RuntimeError(
-                "Cannot delete the current conversation: "
-                f"the current URL is not a conversation URL: {current_url}"
-            )
-        return path_parts[-1]
 
     async def _sidebar_box(self) -> dict | None:
         """
@@ -1151,7 +1045,7 @@ class ChatGPTSession(ChatSession):
         page = self.page
 
         # 1. Identify the current conversation from the URL.
-        conversation_id = self._current_conversation_id()
+        conversation_id = self._current_chat_id()
         conversation_key = f"chatgpt:conversation:{conversation_id}"
 
         print(
@@ -1170,7 +1064,10 @@ class ChatGPTSession(ChatSession):
 
         # 3. Open the conversation's three-dot menu.
         try:
-            await chat_item.hover()
+            try:                    # shows the row's menu button; not needed for the JS click
+                await chat_item.hover(force=True, timeout=5000)
+            except Exception:
+                pass
 
             menu_button = chat_item.get_by_role(
                 "button",
@@ -1179,11 +1076,12 @@ class ChatGPTSession(ChatSession):
             )
 
             await menu_button.wait_for(
-                state="visible",
+                state="attached",
                 timeout=5000,
             )
 
-            await menu_button.click()
+            if not await self.click_unfocused(menu_button):
+                raise RuntimeError("the Chat actions button could not be clicked")
 
         except Exception as exc:
             raise RuntimeError(
@@ -1204,7 +1102,8 @@ class ChatGPTSession(ChatSession):
                 timeout=5000,
             )
 
-            await delete_item.click()
+            if not await self.click_unfocused(delete_item):
+                raise RuntimeError("the Delete item could not be clicked")
 
         except Exception as exc:
             raise RuntimeError(
@@ -1237,7 +1136,8 @@ class ChatGPTSession(ChatSession):
                 timeout=5000,
             )
 
-            await confirm_button.click()
+            if not await self.click_unfocused(confirm_button):
+                raise RuntimeError("the confirm button could not be clicked")
 
         except Exception as exc:
             raise RuntimeError(
@@ -1247,28 +1147,7 @@ class ChatGPTSession(ChatSession):
 
         # 6. Verify that the conversation disappears from Recents. "$=" also matches
         #    project chats, whose links are /g/<project>/c/<id>.
-        for _ in range(40):
-            try:
-                remaining = page.locator(
-                    f"a[href$='/c/{conversation_id}']"
-                )
-
-                if await remaining.count() == 0:
-                    print(
-                        "[ChatGPT] Successfully deleted conversation "
-                        f"{conversation_id} from Recents."
-                    )
-                    return
-
-            except Exception:
-                pass
-
-            await asyncio.sleep(0.5)
-
-        raise RuntimeError(
-            "Deletion was requested, but the conversation could not be "
-            f"verified as removed from Recents: {conversation_id}"
-        )
+        await self._wait_link_gone(f"a[href$='/c/{conversation_id}']", conversation_id)
 
 
 
@@ -1276,10 +1155,7 @@ class ChatGPTSession(ChatSession):
     # sync project
     # --------------------------
     SUPPORTS_PROJECT_FILES = True
-    PROJECT_FILE_EXTS = (
-        ".py", ".txt", ".md", ".json", ".csv", ".tex", ".cs", ".js",
-        ".java", ".go", ".rs", ".c", ".cpp", ".h", ".pdf",
-    )
+    PROJECT_FILE_EXTS = ChatSession.TEXT_PROJECT_EXTS
 
     # Verified from the project page HTML.
     PROJECT_SIDEBAR_ROW = "[data-app-action-sidebar-project-row]"
@@ -1329,21 +1205,11 @@ class ChatGPTSession(ChatSession):
         """
         Inputs: items - (remote_name, local_path) pairs.
         Output: None. Sets the files on the Sources section's hidden file
-        input under their flat names, MIME type guessed from the extension.
+        input under their flat names (_upload_payload).
         """
-        import mimetypes
-
-        payload = [
-            {
-                "name": n,
-                "mimeType": mimetypes.guess_type(n)[0] or "text/plain",
-                "buffer": p.read_bytes(),
-            }
-            for n, p in items
-        ]
         upload = self.page.locator(self.PROJECT_UPLOAD_INPUT).first
         await upload.wait_for(state="attached", timeout=5000)
-        await upload.set_input_files(payload)
+        await upload.set_input_files(self._upload_payload(items))
         await asyncio.sleep(2 + len(items))
 
     async def _list_project_files(self):

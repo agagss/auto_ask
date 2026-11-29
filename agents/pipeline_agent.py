@@ -12,11 +12,10 @@ from local import docker_env, safe_run
 from local.checkpoints import ShadowGit
 from local.ignore_rules import IgnoreRules
 from local.reply_protocol import ReplyProtocol
-from local.task_checklist import TaskChecklist, parse_checklist, split_checklist
 from llm.protocols.protocol_mixin import (APPLY_FIX_PROMPT, CHECKLIST_REMINDER, CODE_HEADER_RE,
                                           EMPTY_FOLDER_NOTE, EMPTY_FOLDER_STRUCTURE,
-                                          NO_CHANGES_PROMPT, TASK_START_NOTE,
-                                          UNCHANGED_PROMPT)
+                                          NO_CHANGES_PROMPT, UNCHANGED_PROMPT,
+                                          reminder_prompt)
 
 
 class PipelineAgent(ReplyProtocol):
@@ -77,8 +76,9 @@ class PipelineAgent(ReplyProtocol):
     on the best attempt.
 
     Done: the run succeeds only when the check passes AND every item of the
-    LLM's task checklist (`### This is current task_checklist.json`, saved
-    to log/<time>/task_checklist.json) is done; a `### task finished` signal
+    LLM's task checklist (`### This is current task_checklist.json`, kept by
+    the bot and written to log/<time>/meta.json as "checklist" and
+    "checklist_history") is done; a `### task finished` signal
     is checked like any other reply. It stops at bot.max_retries follow-up
     rounds.
 
@@ -99,7 +99,7 @@ class PipelineAgent(ReplyProtocol):
     TEST_DIR = ".autotest"
     TEST_SUFFIX = ""
     TEST_OUTPUT_CHARS = 3000
-    FORMAT_RETRIES = 2         # resend requests for replies whose windows lack a header
+    FORMAT_RETRIES = 3         # short protocol reminders for a reply that cannot be resolved
     APPLY_RETRIES = 2          # resend requests for parts that could not be applied
     EMPTY_RETRIES = 2          # ask again when a reply changed nothing (e.g. only the checklist)
     CHECKPOINTS = True         # shadow-git snapshots + rollback (needs git on PATH)
@@ -131,8 +131,7 @@ class PipelineAgent(ReplyProtocol):
         "Check output:\n{error}"
     )
 
-    FILE_NOTE = ("Here are the files you asked for. "
-                 "Now give the changes in the required format.")
+    FILE_NOTE = ""     # nothing is added to an answer: only what was asked for
     NO_ENTRY_MESSAGE = ("No script to run was found in the target folder: add an "
                         "entry point that runs the code, or a ### Test case window.")
     ROLLBACK_NOTE = (
@@ -173,7 +172,7 @@ class PipelineAgent(ReplyProtocol):
         self.apply_errors: list[tuple[str, str]] = []        # (file, reason) not applied
         self.unchanged_paths: list[str] = []                 # files the last reply resent verbatim
         self.pending_apply_notes: list[tuple[str, str]] = []  # still not applied after retries
-        self.checklist: TaskChecklist | None = None
+        self.checklist = None      # the run's TaskChecklist (bot.new_checklist(), llm_session.py)
         self.checklist_note = ""   # reminder sent with the next prompt
         self.git: ShadowGit | None = None
         self.last_check: dict | None = None
@@ -272,6 +271,13 @@ class PipelineAgent(ReplyProtocol):
         rel = rel.strip()
         if rel.startswith("./"):
             rel = rel[2:]
+        # The folder tree in the prompt starts with the project folder's own name, and
+        # some LLMs (ChatGPT above all) copy it into their paths: "zzz/main.py" for the
+        # folder .../zzz, which would create .../zzz/zzz/main.py. That first part is
+        # dropped, unless the project really has a folder of that name.
+        first, sep, rest = rel.replace("\\", "/").partition("/")
+        if sep and rest and root.name and first == root.name and not (root / first).is_dir():
+            rel = rest
         path = (root / rel).resolve()
         if path != root and root not in path.parents:
             raise ValueError(f"path '{rel}' escapes the target folder")
@@ -353,18 +359,22 @@ class PipelineAgent(ReplyProtocol):
                                     f"({max_extra_rounds} rounds).")
                 return solution, "stop"
 
-            problem = self.format_problem(solution)
-            if not problem:
+            # A reply that cannot be resolved (no usable header, an unknown ### I need
+            # item, a wait signal with nothing pending, prose only) gets the short
+            # protocol reminder, again until a usable reply comes back; that reply's
+            # file requests are then answered at the top of the loop.
+            reason = self.unresolved_reason(solution)
+            if not reason:
                 break
             if attempt == self.FORMAT_RETRIES:
-                print("[Pipeline] Reply format still wrong after "
-                      f"{self.FORMAT_RETRIES} corrections. Stopping.")
-                self.stop_reason = (f"The reply format was still wrong after "
-                                    f"{self.FORMAT_RETRIES} corrections - "
-                                    f"{problem.splitlines()[0]}\n\n{problem}")
+                print("[Pipeline] The reply still could not be resolved after "
+                      f"{self.FORMAT_RETRIES} reminders. Stopping.")
+                self.stop_reason = (f"The reply still could not be resolved after "
+                                    f"{self.FORMAT_RETRIES} protocol reminders - {reason}")
                 return solution, "stop"
-            print(f"[Pipeline] Reply not applied: {problem.splitlines()[0]} Asking again.")
-            solution = await bot.send_prompt(problem)
+            print(f"[Pipeline] Reply could not be resolved: {reason} "
+                  "Sending the short protocol reminder.")
+            solution = await bot.send_prompt(reminder_prompt(reason))
 
         external = self.parse_external_request(solution)
         if external:
@@ -381,25 +391,27 @@ class PipelineAgent(ReplyProtocol):
     def _take_checklist(self, solution: str) -> None:
         """
         Inputs: solution (str) - the LLM reply about to be used.
-        Output: None. Reads its task-checklist window and saves it
-        (TaskChecklist.update -> log/<time>/task_checklist.json). When it is
+        Output: None. Reads its task-checklist window and records it
+        (TaskChecklist.update, which rewrites log/<time>/meta.json: "checklist"
+        and "checklist_history"). When it is
         missing (and the protocol asks for it) or unreadable, a reminder is
         put in self.checklist_note for the next prompt.
         """
         if self.checklist is None:
             return
-        _, raw = split_checklist(solution)
+        _, raw = self.split_checklist(solution)
         if raw is None:
             if self.requires_checklist:
                 print("[Checklist] The reply has no task checklist.")
                 self.checklist_note = CHECKLIST_REMINDER
             return
-        items, error = parse_checklist(raw)
+        items, error = self.bot.parse_checklist(raw)
         if error:
             print(f"[Checklist] Not read: {error}")
             self.checklist_note = f"Your last task checklist was not read: {error}.\n" + CHECKLIST_REMINDER
             return
-        entry = self.checklist.update(items, self._round)
+        entry = self.checklist.update(items, self._round,
+                                      exchange=getattr(self.bot, "_history_rounds", None))
         self.checklist_note = ""
         changes = []
         if entry["added"]:
@@ -408,7 +420,7 @@ class PipelineAgent(ReplyProtocol):
             changes.append(f"-{len(entry['removed'])}: {entry['removed']}")
         print(f"[Checklist] {self.checklist.counts()}"
               + (f" ({', '.join(changes)})" if changes else "")
-              + f" -> {self.checklist.path}")
+              + " -> meta.json")
 
     def _print_solution(self, label: str, solution: str) -> None:
         """Inputs: label (str); solution (str). Output: None. Prints the reply if enabled."""
@@ -479,7 +491,7 @@ class PipelineAgent(ReplyProtocol):
                 continue
             if path.is_file() and path.suffix.lower() in self.OUTLINE_EXTS:
                 tree = self._outline(path)
-                outlines.append(f"### Current structure of `{rel}`\n"
+                outlines.append(f"### This is my file hierarchy: {rel}\n"
                                 + ("\n".join(tree) or "(no declarations)"))
         return APPLY_FIX_PROMPT.format(
             problems=problems,
@@ -615,6 +627,19 @@ class PipelineAgent(ReplyProtocol):
                 kept.append(it)
         return kept, refused
 
+    def apply_items(self, items: list[dict], root: Path) -> list[Path]:
+        """
+        Inputs: items (list[dict]) - parse_code_reply() items for files of this agent's
+        type; root (Path) - resolved working folder.
+        Output: list[Path] - files written. How THIS agent edits its own file type: the
+        code agents use the shared editor (apply_code_items: the language helper of each
+        file's extension finds the declarations its %%% path names); LatexAgent (section
+        paths) and the Markdown / Text agents (whole files only) override it. Afterwards
+        self.apply_errors / self.unchanged_paths hold the parts of this call that were not
+        applied / were resent unchanged. MultiAgent calls it per file type.
+        """
+        return list(self.apply_code_items(items, root) or [])
+
     def _apply_solution(self, solution: str, root: Path,
                         tests: "TestLedger | dict[str, list[dict]] | None" = None) -> list[Path]:
         """
@@ -636,7 +661,7 @@ class PipelineAgent(ReplyProtocol):
                         "skipped; the other windows were applied. Resend only this "
                         "part, with its header copied exactly from HEADERS.")
                    for line, reason in getattr(self, "skipped_windows", [])]
-        written = self.apply_code_items(items, root)      # resets self.apply_errors
+        written = self.apply_items(items, root)           # resets self.apply_errors
         errors = skipped + refused + list(self.apply_errors)
 
         if isinstance(tests, TestLedger):
@@ -775,11 +800,13 @@ class PipelineAgent(ReplyProtocol):
         """
         Inputs: root (Path) - resolved working folder; target_path (Path|None);
         include_source (bool) - put target_path's full code in the prompt;
-        include_cascade (bool) - put every source file's declarations in the
-        prompt; error_text (str) - latest failure output; kept for the callers
-        but no longer used: files named in the error are NOT sent in full (the
-        error shows file and line, the structure shows the declarations, and the
-        LLM asks for the parts it needs with '### extra file needed').
+        include_cascade (bool) - kept for the callers but no longer used: the
+        folder structure lists folders and files only, never the declarations
+        inside a file (the LLM asks for a file and first gets its hierarchy, see
+        ChatSession._answer_block); error_text (str) - latest failure output; kept
+        for the callers but no longer used: files named in the error are NOT sent
+        in full (the error shows file and line, and the LLM asks for the parts it
+        needs with '### extra file needed').
         Output: str - the context block, read from disk now so it reflects
         earlier edits. It always starts with "### Structure of the target folder".
         An empty (or not yet created) folder: EMPTY_FOLDER_STRUCTURE ("(nothing -
@@ -807,17 +834,16 @@ class PipelineAgent(ReplyProtocol):
             if not tree:                       # nothing at all: same heading, "nothing"
                 parts = [EMPTY_FOLDER_STRUCTURE + EMPTY_FOLDER_NOTE.rstrip("\n")]
             else:                              # other files only: show them as usual
-                parts = ["### Structure of the target folder (paths relative to it)\n"
-                         + self._folder_cascade(root, include_cascade)
+                parts = ["### This is my folder hierarchy:\n"
+                         + self._folder_cascade(root, with_outlines=False)
                          + (f"\nNo {exts} file yet: create the ones the task needs with "
                             "'### This is a newfile code'." if exts else "")]
             if missing_target:
                 parts.append(missing_target)
             return "\n\n".join(parts)
 
-        parts = ["### Structure of the target folder (paths relative to it; under each "
-                 "source file: its declarations as [kind, name])\n"
-                 + self._folder_cascade(root, include_cascade)]
+        parts = ["### This is my folder hierarchy:\n"
+                 + self._folder_cascade(root, with_outlines=False)]
         if missing_target:
             parts.append(missing_target)
 
@@ -826,13 +852,8 @@ class PipelineAgent(ReplyProtocol):
             full.append(target_path)
         full += [p for p in inputs if p not in full]
         for f in full:
-            parts.append(f"### Current code of `{self._rel(f, root)}`:\n"
+            parts.append(f"### This is my file content: {self._rel(f, root)}\n"
                          + f.read_text(encoding="utf-8", errors="replace"))
-
-        if len(full) < len(files):
-            parts.append("Other files' code is not included (also not the files named in "
-                         "the error). If you need to see a file first, ask with "
-                         "'### extra file needed'.")
         return "\n\n".join(parts)
 
     # ------------------------------------------------------------------
@@ -1019,10 +1040,18 @@ class PipelineAgent(ReplyProtocol):
         kind = self.docker_kind
         if not self.docker_on or kind not in docker_env.IMAGE_KINDS:
             return None, ""
-        tag, problem = docker_env.ensure_image(kind, root, self._session_dir() / "docker")
+        # Runtime version: Manual (the GUI) wins over docker/<lang>-version.txt.
+        versions = getattr(self.bot, "docker_versions", None) or None
+        tag, problem = docker_env.ensure_image(kind, root, self._session_dir() / "docker",
+                                               versions)
         if problem or not tag:
             return None, problem
-        return docker_env.DockerRunner(tag, root, kind), ""
+        # Python / Node packages are installed at check time, not built into the image.
+        runner = docker_env.DockerRunner(tag, root, kind)
+        problem = runner.install_packages(*docker_env.package_lists(root, [kind]))
+        if problem:
+            return None, problem
+        return runner, ""
 
     def _run_check(self, root: Path, target_path: Path | None,
                    ledger: TestLedger, timeout: int) -> tuple[bool, str, dict]:
@@ -1290,6 +1319,34 @@ class PipelineAgent(ReplyProtocol):
                 + "\n".join(self._problem_line(rel, msg)
                             for rel, msg in self.pending_apply_notes))
 
+    def _install_need_providers(self, task: str | None, root: Path) -> None:
+        """
+        Inputs: task (str|None) - the session task; root (Path) - the working folder.
+        Output: None. Gives the bot what it answers "### I need: session task /
+        current task list / folder hierarchy" with (ChatSession._need_blocks): the
+        task text, this run's task checklist (its JSON, None before the LLM sent one)
+        and the folder tree now (folders and files only, the Ignore / Include lists
+        applied; "(nothing - the folder is empty)" for an empty folder).
+        """
+        bot = self.bot
+
+        def folder() -> str:
+            """Inputs: none. Output: str - the folder tree as it is now."""
+            tree = self._tree(root, Path("."), self.ignore_rules) if root.is_dir() else {}
+            if not tree:
+                return "(nothing - the folder is empty)"
+            return self._folder_cascade(root, with_outlines=False)
+
+        def task_list() -> str | None:
+            """Inputs: none. Output: str|None - the checklist JSON, None when none came yet."""
+            if self.checklist is None or not self.checklist.received:
+                return None
+            return self.checklist.as_json()
+
+        bot.session_task = task
+        bot.folder_hierarchy_provider = folder
+        bot.task_list_provider = task_list
+
     async def _run_check_loop(
         self,
         task: str,
@@ -1336,65 +1393,50 @@ class PipelineAgent(ReplyProtocol):
         name = self.pipeline_name
         rounds = bot.max_retries
         ledger = TestLedger()
-        self.checklist = TaskChecklist(self._session_dir())
+        self.checklist = bot.new_checklist()
         self.checklist_note = ""
         self.pending_apply_notes = []
         self._round = 0
         self.git = None
         need_checklist = self.requires_checklist
-        resend_task = getattr(bot, "resend_task", True)   # False: task text only in the first prompt
         best: dict | None = None      # {"attempt", "sha", "score", "ids", "ok", "error"}
 
         def make_prompt(error_text: str = "", notes=(), status_text: str = "",
                         first: bool = False) -> str:
             """
             Inputs: error_text (str) - latest failure output; notes (Iterable[str])
-            - extra notes (rollback, parts not applied, checklist reminder);
+            - short notes (rollback, parts not applied, checklist reminder);
             status_text (str) - body for a round whose checks pass; first (bool)
-            - the opening prompt (shows the acceptance tests and ends with
-            TASK_START_NOTE, so the task is not answered with "OK").
-            Output: str - full prompt (folder context read from disk now). With
-            error_text the prompt OPENS with it ("I ran the project and it
-            failed." + "### Error:"), before the extra prompt, the folder
-            structure and code, the tests, the checklist and the notes; the task
-            reference comes last. The first prompt always holds the task text;
-            follow-up prompts repeat it under "### Task (for reference)" unless
-            bot.resend_task is False, in which case one line points back to the
-            first message.
+            - the opening prompt.
+            Output: str - the prompt. The FIRST one holds the extra prompt, "### This
+            is my folder hierarchy:" (and, as "### This is my file content: <path>",
+            the target file and the run's input files, read from disk now), the
+            acceptance tests and "### This is my session task:". Every later one holds
+            only what this round is about: "### This is my current error:" + the
+            error, or the status text of a round whose checks pass; then the notes.
+            No other text is added. The task,
+            the folder, the code, the tests and the checklist are not sent again:
+            the LLM asks for them with "### I need: ..." (ChatSession.upload_local_files).
             """
-            if first or resend_task:
-                task_ref = f"### Task (for reference)\n{task.strip()}\n\n"
-            else:
-                task_ref = ("### Task\nThe same task as in my first task message "
-                            "(not repeated here).\n\n")
             parts = []
-            if error_text:          # the error first, so it is the first thing read
-                parts.append(f"I ran the project and it failed.\n### Error:\n"
-                             f"{error_text.rstrip()}")
-            if extra_prompt:
-                parts.append(extra_prompt.strip())
-            context = self._folder_context(root, target_path, include_source,
-                                           include_cascade, error_text)
-            if context:
-                parts.append(context)
-            acceptance = ledger.acceptance_text()
-            if first and acceptance:
-                parts.append(acceptance)
-            if not first and ledger.tests:
-                parts.append("### Test programs (all kept and re-run on every check)\n"
-                             + ledger.describe())
-            if not first and self.checklist.received:
-                parts.append("### Your task checklist so far\n" + self.checklist.as_json())
-            parts += [n.strip() for n in notes if n and n.strip()]
-            if error_text:
-                parts.append(f"{task_ref.rstrip()}\n\nFix the error shown at the top "
-                             "of this message.\n")
-            elif status_text:
-                parts.append(f"{task_ref}{status_text}\n")
-            else:
-                parts.append(f"### Task\n{task.strip()}\n")
             if first:
-                parts.append(TASK_START_NOTE.strip())
+                if extra_prompt:
+                    parts.append(extra_prompt.strip())
+                context = self._folder_context(root, target_path, include_source,
+                                               include_cascade)
+                if context:
+                    parts.append(context)
+                acceptance = ledger.acceptance_text()
+                if acceptance:
+                    parts.append(acceptance)
+                parts.append(f"### This is my session task:\n{task.strip()}")
+                return "\n\n".join(parts)
+
+            if error_text:
+                parts.append(f"### This is my current error:\n{error_text.rstrip()}")
+            elif status_text:
+                parts.append(status_text.strip())
+            parts += [n.strip() for n in notes if n and n.strip()]
             return "\n\n".join(parts)
 
         def apply(solution: str) -> list[Path]:
@@ -1441,7 +1483,6 @@ class PipelineAgent(ReplyProtocol):
                 return
             try:
                 record(name, phase, folder=str(root),
-                       checklist=dict(self.checklist.items),
                        checkpoints=str(self.git.git_dir) if self.git else None,
                        best_attempt=best["attempt"] if best else None,
                        tests=len(ledger.ids()),
@@ -1461,7 +1502,6 @@ class PipelineAgent(ReplyProtocol):
                 error = (error or "") + restore_best()
             bot.record_run_result(
                 name, ok, error, folder=str(root),
-                checklist=dict(self.checklist.items),
                 checkpoints=str(self.git.git_dir) if self.git else None,
                 best_attempt=best["attempt"] if best else None,
                 tests=len(ledger.ids()),
@@ -1481,6 +1521,7 @@ class PipelineAgent(ReplyProtocol):
         try:
             ledger.add_acceptance(acceptance_tests if acceptance_tests is not None
                                   else getattr(bot, "acceptance_tests", None))
+            self._install_need_providers(task, root)
             progress("starting the chat")
             await self._start_session(root.name, resume_url)
             self.git = self._init_checkpoints(root)
@@ -1509,6 +1550,7 @@ class PipelineAgent(ReplyProtocol):
             for attempt in range(1, rounds + 2):
                 print(f"\n[Pipeline] Check {attempt}")
                 progress(f"check {attempt}: running", attempt=attempt)
+                bot.full_tracebacks = []       # "### I need: full traceback" answers this check's
                 ok, error_text, info = await asyncio.to_thread(
                     self._run_check, root, target_path, ledger, timeout)
                 if not ok and self._environment_failure(error_text):
@@ -1658,7 +1700,7 @@ class PipelineAgent(ReplyProtocol):
         bot = self.bot
         name = self.pipeline_name
         search_root = Path(search_root)
-        self.checklist = TaskChecklist(self._session_dir())
+        self.checklist = bot.new_checklist()
         self.checklist_note = ""
         self._round = 0
 
@@ -1682,8 +1724,7 @@ class PipelineAgent(ReplyProtocol):
             if record is None:
                 return
             try:
-                record(name, phase, folder=str(search_root),
-                       checklist=dict(self.checklist.items), **fields)
+                record(name, phase, folder=str(search_root), **fields)
             except Exception as e:
                 print(f"[Log] Could not record progress: {e}")
 

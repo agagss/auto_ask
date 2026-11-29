@@ -59,6 +59,23 @@ class TextDocAgent(PipelineAgent):
         _ask_apply sends them back. Test windows are ignored.
         """
         items = self.parse_code_reply(solution)
+        skipped = [("", f"window: {line} can't be applied ({reason}), so it was skipped; "
+                        "resend it with a header copied exactly from HEADERS.")
+                   for line, reason in getattr(self, "skipped_windows", [])]
+        written = self.apply_items(items, root)            # sets self.apply_errors
+        self.apply_errors = skipped + list(self.apply_errors)
+        return written
+
+    def apply_items(self, items: list[dict], root: Path) -> list[Path]:
+        """
+        Inputs: items (list[dict]) - parse_code_reply() items; root (Path) - resolved
+        project folder.
+        Output: list[Path] - files written. This file type's edit rule: whole-file parts
+        (newfile, modified without a hierarchy, added at the end) are applied with
+        apply_code_items; parts with a hierarchy path and deleted parts are refused, and
+        only "code" items are used (no tests, file operations or images). Afterwards
+        self.apply_errors lists every refused or failed part.
+        """
         refused = []
         for it in items:
             if it["kind"] == "code" and (it["op"] == "deleted" or it["hier"]):
@@ -69,11 +86,8 @@ class TextDocAgent(PipelineAgent):
                     f"'### This is an added code:{it['path']}').")))
         whole = [it for it in items if it["kind"] == "code"
                  and it["op"] != "deleted" and not it["hier"]]
-        skipped = [("", f"window: {line} can't be applied ({reason}), so it was skipped; "
-                        "resend it with a header copied exactly from HEADERS.")
-                   for line, reason in getattr(self, "skipped_windows", [])]
         written = self.apply_code_items(whole, root)       # resets self.apply_errors
-        self.apply_errors = skipped + refused + list(self.apply_errors)
+        self.apply_errors = refused + list(self.apply_errors)
         return written
 
     # ------------------------------------------------------------------

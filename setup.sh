@@ -9,7 +9,7 @@
 #   bash setup.sh --group-presets  only sort gui/presets.json into groups (see step 4)
 #
 # What it does:
-#   1. creates <project>/.venv (or reuses a working one) and pip-installs
+#   1. creates <project>/.venv (or reuses a working one made for this folder) and pip-installs
 #      <project>/requirements.txt - only again when that file changed
 #   2. downloads Playwright's Chromium
 #   3. checks that "google-chrome" can be started (uses Chromium through a shim if not)
@@ -91,14 +91,29 @@ find_python() {
   return 1
 }
 
+venv_matches_folder() {
+  # Inputs: none. Output: 0 when VENV's scripts were made for this folder, 1 when they
+  # name another one (the project was moved or copied: bin/pip, bin/activate, ... still
+  # point at the old .venv). Read from pip's script: its "#!<venv>/bin/python" line, or,
+  # for a long path, the "exec '<venv>/bin/python'" line pip writes instead.
+  local pip_script="$VENV/bin/pip" head
+  [[ -f $pip_script ]] || return 1
+  head=$(head -n 2 "$pip_script" 2>/dev/null) || return 1
+  [[ $head == "#!$VENV/bin/python"* || $head == *"'$VENV/bin/python"* \
+      || $head == *"\"$VENV/bin/python"* ]]
+}
+
 setup_venv() {
   # Inputs: none. Output: none; makes sure VENV runs Python 3.10+ with pip (an existing
   # working venv is kept), offering python3-venv on Debian/Ubuntu when it is missing.
   step "Python environment ($VENV)"
   if [[ -x $VENV/bin/python ]] && py_version_ok "$VENV/bin/python" \
-      && "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+      && "$VENV/bin/python" -m pip --version >/dev/null 2>&1 && venv_matches_folder; then
     ok "Using the existing venv ($("$VENV/bin/python" -V 2>&1))"
     return 0
+  fi
+  if [[ -d $VENV ]] && ! venv_matches_folder; then
+    warn "the venv was made for another folder (the project was moved or copied); rebuilding it."
   fi
   local py minor
   py=$(find_python) || die "Python 3.$MIN_PY_MINOR or newer was not found. Install it (e.g. sudo apt install python3 python3-venv) and run this again."

@@ -1,9 +1,6 @@
 import asyncio
-import json
-import mimetypes
 import re
 import shutil
-import subprocess
 import tempfile
 
 from pathlib import Path
@@ -15,8 +12,15 @@ from llm.session.llm_session import ChatSession
 class GeminiSession(ChatSession):
 
     BASE_URL = "https://gemini.google.com"
+    HOST = "gemini.google.com"
 
-    COMPOSER_READY_TIMEOUT_SEC = 60
+    # A chat's address: /app/<id> (also /u/<n>/app/<id>); a notebook: /notebook/<id>.
+    CHAT_ID_RE = re.compile(r"/(?:app|notebook)/([^/]+)")
+    CHAT_URL_PATH = "/app/{id}"
+
+    DEFAULT_DEBUG_PORT = 9224         # its own port: ChatGPT 9222, Claude 9223, DeepSeek 9225
+    PROFILE_DIR_NAME = "playwright-gemini"
+
     NEW_TURN_TIMEOUT_SEC = 300              # wait for the reply to the sent prompt to start
     STOP_BUTTON_APPEAR_TIMEOUT_MS = 10000   # wait for the stop button to show up
     RESPONSE_TIMEOUT_MS = 900000            # wait for the stop button to go away (reply done)
@@ -36,6 +40,7 @@ class GeminiSession(ChatSession):
         'div[contenteditable="true"][aria-label*="prompt" i]',
         'div[contenteditable="true"][role="textbox"]',
     ]
+    COMPOSER_PICK = "last"
 
     # From the supplied HTML: div[data-test-id="send-button-container"] >
     # gem-icon-button.send-button > button[aria-label="Send message"]. The container
@@ -66,22 +71,12 @@ class GeminiSession(ChatSession):
         'copy-button button[aria-label="Copy"]',
     ]
 
-    CODE_BLOCK_SELECTOR = 'code[data-test-id="code-content"]'
-
-    CODE_COPY_BUTTON = (
-        'gem-icon-button[data-test-id="gem-copy-button"] button'
-    )
-
-    CODE_DOWNLOAD_BUTTON = (
-        'gem-icon-button[aria-label="Download code"] button'
-    )
-
-    REGENERATE_BUTTON = '[data-test-id="regenerate-button"]'
-
-    MORE_OPTIONS_BUTTON = '[data-test-id="more-menu-button"]'
-
     # One element per reply, in chat order: reply number k is the k-th one.
     RESPONSE_SELECTOR = 'model-response'
+
+    # The reply = the first reply after your last message (wait_reply_after_prompt).
+    USER_MSG_SELECTOR = 'user-query'
+    REPLY_MSG_SELECTOR = 'model-response'
 
     # Any message turn of an open chat (ChatSession._chat_has_history): a saved chat
     # that shows none of these was deleted or not found.
@@ -118,7 +113,6 @@ class GeminiSession(ChatSession):
     # --------------------------------------------------
 
     NOTEBOOK_SELECTOR = 'a[href^="/notebook/"]'
-    NOTEBOOK_TITLE_SELECTOR = ".title-text"
 
     SOURCES_PANEL_SELECTOR = "project-create-sources"
 
@@ -134,21 +128,7 @@ class GeminiSession(ChatSession):
         '[data-test-id="hidden-local-file-upload-button"]'
     )
 
-    DRIVE_UPLOAD_SELECTOR = (
-        '[data-test-id="uploader-drive-button"]'
-    )
-
-    WEBSITE_UPLOAD_SELECTOR = (
-        '[data-test-id="website-uploader-button"]'
-    )
-
-    COPIED_TEXT_UPLOAD_SELECTOR = (
-        '[data-test-id="copied-text-button"]'
-    )
-
     FILES_AREA_SELECTOR = ".files-preview-area"
-
-    CLOSE_SOURCES_SELECTOR = 'button[aria-label="Close"]'
 
     # --------------------------------------------------
     # Attachment chip selectors
@@ -160,8 +140,9 @@ class GeminiSession(ChatSession):
     # Supported Notebook file extensions
     # --------------------------------------------------
 
-    # This is a configurable allowlist, not a guarantee
-    # that Google accepts every format in every account.
+    # Uploaded as they are (_prepare_upload_file); any other extension in
+    # PROJECT_FILE_EXTS goes up as a .txt copy. This is a configurable allowlist,
+    # not a guarantee that Google accepts every format in every account.
     SUPPORTED_FILE_EXTENSIONS = {
         ".pdf",
         ".docx",
@@ -222,70 +203,28 @@ class GeminiSession(ChatSession):
         headless: bool = False,
         login_to_gemini: bool = False,
         profile_dir: str | Path | None = None,
-        debug_port: int = 9222,
+        debug_port: int | None = None,
         agent_skill: str | None = None,
         chat_title: str | None = None,
     ):
-
+        """
+        Inputs: headless (bool); login_to_gemini (bool) - persistent Chrome profile
+        over CDP (Gemini also runs signed out with it off); profile_dir
+        (str|Path|None); debug_port (int|None, None = 9224); agent_skill (str|None);
+        chat_title (str|None).
+        Output: None (configures the instance).
+        """
         super().__init__(
             headless=headless,
             agent_skill=agent_skill,
             chat_title=chat_title,
+            login=login_to_gemini,
+            profile_dir=profile_dir,
+            debug_port=debug_port,
         )
-
-        # Keep the original parameter name for compatibility
-        # with code that previously instantiated ChatGPTSession.
-        self.login_to_gemini = login_to_gemini
-
-        self.profile_dir = (
-            Path(profile_dir)
-            if profile_dir
-            else Path.home()
-            / ".config"
-            / "playwright-gemini"
-        )
-
-        self.debug_port = debug_port
-
-        self.chrome_process = None
-
-        self.playwright = None
-        self.browser = None
-        self.context = None
-        self.page = None
 
         # The last is_logged_in() result printed, so a changed state is logged once.
         self._login_reason: str | None = None
-
-    # --------------------------------------------------
-    # Browser initialization
-    # --------------------------------------------------
-
-    async def _initialize_provider(self):
-
-        """
-        Inputs: none.
-        Output: None. Starts Playwright and opens Gemini: persistent Chrome over
-        CDP when login_to_gemini, else a fresh Chromium; both honour self.headless.
-        """
-
-        await self.open_browser(
-            login=self.login_to_gemini,
-            host="gemini.google.com",
-            tag="Gemini",
-        )
-
-        print("[Gemini] Navigating to Gemini...")
-
-        await self.page.goto(
-            self.BASE_URL,
-            wait_until="domcontentloaded",
-        )
-
-        if self.login_to_gemini:
-            await self._wait_for_login()
-
-        print("[Gemini] Session initialized.")
 
     # --------------------------------------------------
     # Login detection
@@ -314,59 +253,6 @@ class GeminiSession(ChatSession):
             self._login_reason = reason
             print(f"[Gemini] Login check: {reason}")
         return found
-
-    # --------------------------------------------------
-    # Composer
-    # --------------------------------------------------
-
-    # Seconds get_composer keeps looking for the prompt box (all COMPOSER_SELECTORS in
-    # turn), e.g. while the page re-renders after a long fill() stalled.
-    COMPOSER_FIND_SEC = 30
-
-    async def get_composer(self):
-        """
-        Inputs: none.
-        Output: Locator - the visible Gemini prompt box: the last VISIBLE match of the
-        first COMPOSER_SELECTORS entry that has one (hidden matches such as Quill's
-        div.ql-clipboard are skipped). All selectors are tried in turn, again and
-        again, for up to COMPOSER_FIND_SEC (the tab is brought to the front after the
-        first round). Raises RuntimeError with the URL and the last error when none
-        shows up, or as soon as the session stops.
-        """
-        self.ensure_running()
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.COMPOSER_FIND_SEC
-        last_error = None
-        rounds = 0
-        while True:
-            for selector in self.COMPOSER_SELECTORS:
-                try:
-                    # ">> visible=true" keeps only visible matches, so .last can never be
-                    # a hidden contenteditable that wait_for(visible) would wait on forever.
-                    locator = self.page.locator(f"{selector} >> visible=true").last
-                    await locator.wait_for(state="visible", timeout=1000)
-                    print(f"[Gemini] Composer found: {selector}")
-                    return locator
-                except Exception as exc:
-                    last_error = exc
-            rounds += 1
-            self.ensure_running()
-            if loop.time() >= deadline:
-                break
-            if rounds == 1:
-                print("[Gemini] Composer not visible yet; still looking "
-                      f"(up to {self.COMPOSER_FIND_SEC}s).")
-                try:
-                    await self.page.bring_to_front()
-                except Exception:
-                    pass
-            await asyncio.sleep(0.5)
-
-        raise RuntimeError(
-            "Gemini composer not found. "
-            f"Current URL: {self.page.url}. "
-            f"Last error: {last_error}"
-        )
 
     # --------------------------------------------------
     # Submit (click Send, checked)
@@ -417,22 +303,22 @@ class GeminiSession(ChatSession):
         """
         Inputs: turns_before (int) - USER_TURN_SELECTOR count before the send;
         composer (Locator) - the prompt box.
-        Output: bool - True when, within SEND_CONFIRM_SEC, the prompt went out: a new
-        user turn appeared, a Stop button showed up, or the prompt box emptied.
+        Output: bool - True when, within SEND_CONFIRM_SEC, the prompt went out: the
+        prompt box emptied (checked first), else a new user turn or a Stop button
+        (wait_prompt_sent); False when none of them showed up in time.
         """
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.SEND_CONFIRM_SEC
-        while True:
-            self.ensure_running()
-            if await self._count(self.USER_TURN_SELECTOR) > turns_before:
-                return True
-            if await self._generating():
-                return True
-            if not await self._composer_text(composer):
-                return True
-            if loop.time() >= deadline:
-                return False
-            await asyncio.sleep(0.25)
+        async def new_turn() -> bool:
+            """Inputs: none. Output: bool - a user turn was added since the send."""
+            return await self._count(self.USER_TURN_SELECTOR) > turns_before
+
+        try:
+            how = await self.wait_prompt_sent(
+                composer, self.SEND_CONFIRM_SEC,
+                also=[("new user turn", new_turn), ("stop button", self._generating)])
+        except RuntimeError:
+            return False
+        print(f"[Gemini] Send confirmed ({how}).")
+        return True
 
     async def _submit_prompt(self, composer) -> str:
         """
@@ -501,27 +387,7 @@ class GeminiSession(ChatSession):
         self.ensure_running()
 
         composer = await self.get_composer()
-
-        for _ in range(self.COMPOSER_READY_TIMEOUT_SEC):
-
-            try:
-
-                if (
-                    await composer.is_visible()
-                    and await composer.is_editable()
-                ):
-                    break
-
-            except Exception:
-                pass
-
-            await asyncio.sleep(1)
-
-        else:
-
-            raise RuntimeError(
-                "Gemini composer did not become ready."
-            )
+        await self.wait_composer_ready(composer)
 
         print(
             "[Gemini] Prompt length:",
@@ -531,185 +397,107 @@ class GeminiSession(ChatSession):
         # The reply to this prompt is reply number index + 1 on the page.
         index = await self.reply_slot(self.RESPONSE_SELECTOR, "reply")
 
-        # fill() focuses the composer and replaces what is in it, so no
-        # click / Ctrl+A / Backspace is needed.
+        # Insert the complete prompt (ChatSession._insert_prompt: chunked paste; it
+        # clears the composer first and raises if the prompt did not land, so no
+        # separate check, which could block 30 s on a frozen page, is needed).
         composer = await self._insert_prompt(composer, prompt_text)
-
-        current_text = await composer.inner_text()
-
-        if not current_text.strip():
-
-            raise RuntimeError(
-                "Prompt was not inserted into Gemini composer."
-            )
 
         # Preserve the ChatSession pause functionality.
         await self.pause_before_next_send(composer)
+
+        # Your messages already in the page: none of them is this prompt.
+        before = await self.mark_old_prompts()
 
         await self._submit_prompt(composer)
 
         print(f"[Gemini] Prompt submitted; waiting for reply #{index + 1}.")
 
-        # Wait for this prompt's reply to appear.
+        # The reply = the first model-response after your last message (scrolled to
+        # the bottom); done = no Stop button AND its own Copy button is there (inside
+        # the reply or right after it: the action bar sits in the response footer).
         try:
-            await self.wait_nth(self.RESPONSE_SELECTOR, index,
-                                self.NEW_TURN_TIMEOUT_SEC * 1000, "the Gemini reply")
+            response, copy = await self.wait_reply_after_prompt(
+                prompt_text, before, self.COPY_BUTTON_SELECTORS[0],
+                start_timeout_ms=self.NEW_TURN_TIMEOUT_SEC * 1000,
+                timeout_ms=self.RESPONSE_TIMEOUT_MS,
+                appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS,
+                what=f"Gemini reply #{index + 1}")
         except RuntimeError as exc:
-            raise RuntimeError(
-                f"Gemini prompt was not sent. No new response appeared: {exc}"
-            ) from exc
+            raise RuntimeError(f"Gemini prompt was not answered: {exc}") from exc
 
-        return await self.get_response(index, prompt_text)
-
-    # --------------------------------------------------
-    # Wait for generation completion
-    # --------------------------------------------------
-
-    async def _wait_for_response(self, response=None):
-        """
-        Inputs: response (Locator | None) - the reply to wait for (None = the last
-        one on the page).
-        Output: None. Waits for the stop button to appear (up to
-        STOP_BUTTON_APPEAR_TIMEOUT_MS) and go away (up to RESPONSE_TIMEOUT_MS). (The
-        wait for the reply's text to stop changing is commented out.)
-        """
-
-        await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS,
-                                       appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS)
-
-        if response is None:
-            response = self.page.locator(self.RESPONSE_SELECTOR).last
-
-        # Text-stability wait commented out: the stop button going away already
-        # means the reply is finished (get_response then waits 1 s more).
-        # # Wait until this response's text stabilizes.
-        # previous_text = None
-        # stable_count = 0
-        #
-        # for _ in range(120):
-        #
-        #     try:
-        #
-        #         if await response.count():
-        #
-        #             text = await response.inner_text()
-        #
-        #             if text and text == previous_text:
-        #
-        #                 stable_count += 1
-        #
-        #             else:
-        #
-        #                 stable_count = 0
-        #                 previous_text = text
-        #
-        #             if stable_count >= 4:
-        #                 return
-        #
-        #     except Exception:
-        #         pass
-        #
-        #     await asyncio.sleep(0.5)
+        return await self.get_response(index, prompt_text, response=response, copy=copy)
 
     # --------------------------------------------------
     # Get response
     # --------------------------------------------------
 
     async def get_response(self, index: int | None = None,
-                           prompt_text: str | None = None) -> str:
+                           prompt_text: str | None = None,
+                           response=None, copy=None) -> str:
         """
-        Inputs: index (int | None) - 0-based index of the reply to read (None = the
-        newest one); prompt_text (str | None) - the prompt it answers, used to make
-        sure the prompt itself was not copied.
-        Output: str - that reply, copied with ITS Copy button (clipboard), else its
-        page text. Sets round_idx to index + 1 (finish_round). Raises RuntimeError
-        when it cannot be read or the prompt came back instead.
+        Inputs: index (int | None) - 0-based reply number (logging and round_idx;
+        None = the newest reply); prompt_text (str | None) - the prompt it answers,
+        used to make sure the prompt itself was not copied; response, copy
+        (Locator | None) - the reply and its Copy button found by send_prompt
+        (wait_reply_after_prompt: already finished).
+        Output: str - that reply, copied with its Copy button (copy_with_button),
+        else its page text. Without `response` (called on its own): the reply at
+        position index, waited for until no Stop button is shown AND its own Copy
+        button is there (wait_reply_done). Sets round_idx to index + 1
+        (finish_round). Raises RuntimeError when it cannot be read or the prompt
+        came back instead.
         """
 
         self.ensure_running()
 
         if index is None:
-            index = max(await self._count(self.RESPONSE_SELECTOR) - 1, 0)
+            index = (self.round_idx if response is not None
+                     else max(await self._count(self.RESPONSE_SELECTOR) - 1, 0))
 
-        response = await self.wait_nth(self.RESPONSE_SELECTOR, index,
-                                       self.RESPONSE_TIMEOUT_MS, "the Gemini reply")
-
-        await self._wait_for_response(response)
+        if response is None:
+            response = await self.wait_nth(self.RESPONSE_SELECTOR, index,
+                                           self.RESPONSE_TIMEOUT_MS, "the Gemini reply")
+            await self.wait_reply_done(
+                response.locator(self.COPY_BUTTON_SELECTORS[0]).first,
+                self.RESPONSE_TIMEOUT_MS, appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS,
+                what=f"Gemini reply #{index + 1}")
         print(f"[Gemini] Reply #{index + 1} finished.")
 
-        # Allow Angular to finish rendering.
+        # Allow Angular to finish rendering, then mark the reply again (a redraw
+        # drops the marks).
         await asyncio.sleep(1)
+        await self.refresh_reply_marks()
 
         text = ""
-        is_last = await self._count(self.RESPONSE_SELECTOR) == index + 1
+        is_last = (copy is None
+                   and await self._count(self.RESPONSE_SELECTOR) == index + 1)
 
-        # Preferred method: copy this response to the clipboard with its own button
-        # (the page's last Copy button only when this is the newest response).
+        # Preferred method: copy this response with its own button (the page's last
+        # Copy button only when this is the newest response).
         try:
+            await response.scroll_into_view_if_needed(timeout=5000)
+            await response.hover()
+        except Exception:
+            pass
 
-            await self.page.context.grant_permissions(
-                [
-                    "clipboard-read",
-                    "clipboard-write",
-                ]
-            )
+        candidates = [copy] if copy is not None else []
+        for selector in self.COPY_BUTTON_SELECTORS:
+            candidates.append(response.locator(selector).last)
+            if is_last:
+                candidates.append(self.page.locator(selector).last)
 
-            await self.page.evaluate(
-                "navigator.clipboard.writeText('')"
-            )
-
+        for button in candidates:
             try:
-                await response.scroll_into_view_if_needed(timeout=5000)
-                await response.hover()
+                await button.wait_for(state="visible", timeout=5000)
             except Exception:
-                pass
-
-            candidates = []
-            for selector in self.COPY_BUTTON_SELECTORS:
-                candidates.append(response.locator(selector).last)
-                if is_last:
-                    candidates.append(self.page.locator(selector).last)
-
-            for button in candidates:
-
-                try:
-
-                    await button.wait_for(
-                        state="visible",
-                        timeout=5000,
-                    )
-
-                    await self.settle_before_copy(f"reply #{index + 1}")
-                    await button.click(force=True)
-
-                    for _ in range(50):
-
-                        clip = (await self.page.evaluate(
-                            "navigator.clipboard.readText()"
-                        )).strip()
-
-                        if clip:
-                            text = clip
-                            break
-
-                        await asyncio.sleep(0.1)
-
-                    if text:
-                        break
-
-                except Exception:
-                    continue
-
-        except Exception as exc:
-
-            print(
-                "[Gemini] Clipboard extraction failed:",
-                exc,
-            )
+                continue
+            text = await self.copy_with_button(button, f"reply #{index + 1}")
+            if text:
+                break
 
         # Fallback: extract this response from the DOM.
         if not text:
-            text = (await response.inner_text()).strip()
+            text = (await response.inner_text(timeout=10000)).strip()
 
         if not text:
             raise RuntimeError(
@@ -726,348 +514,30 @@ class GeminiSession(ChatSession):
         return text
 
     # --------------------------------------------------
-    # Code blocks
+    # Chat addresses (chat or notebook)
     # --------------------------------------------------
 
-    async def get_code_blocks(self) -> list[str]:
-
-        self.ensure_running()
-
-        blocks = self.page.locator(
-            self.CODE_BLOCK_SELECTOR
-        )
-
-        count = await blocks.count()
-
-        result = []
-
-        for i in range(count):
-
-            text = await blocks.nth(i).inner_text()
-
-            result.append(text)
-
-        return result
-
-    async def get_code_block_count(self) -> int:
-
-        return await self.page.locator(
-            self.CODE_BLOCK_SELECTOR
-        ).count()
-
-    async def copy_code_block(
-        self,
-        index: int = -1,
-    ) -> str:
-
-        self.ensure_running()
-
-        blocks = self.page.locator(
-            self.CODE_BLOCK_SELECTOR
-        )
-
-        count = await blocks.count()
-
-        if count == 0:
-
-            raise RuntimeError(
-                "No Gemini code blocks found."
-            )
-
-        if index < 0:
-            index = count + index
-
-        if index < 0 or index >= count:
-
-            raise IndexError(
-                "Invalid code block index."
-            )
-
-        block = blocks.nth(index)
-
-        # Locate the surrounding code container.
-        container = block.locator(
-            "xpath=ancestor::*[.//gem-icon-button[@data-test-id='gem-copy-button']][1]"
-        )
-
-        copy_button = container.locator(
-            self.CODE_COPY_BUTTON
-        ).first
-
-        if await copy_button.count() == 0:
-
-            raise RuntimeError(
-                "Code block copy button not found."
-            )
-
-        await self.page.context.grant_permissions(
-            [
-                "clipboard-read",
-                "clipboard-write",
-            ]
-        )
-
-        await self.page.evaluate(
-            "navigator.clipboard.writeText('')"
-        )
-
-        await copy_button.click()
-
-        for _ in range(50):
-
-            text = await self.page.evaluate(
-                "navigator.clipboard.readText()"
-            )
-
-            if text.strip():
-                return text
-
-            await asyncio.sleep(0.1)
-
-        return await block.inner_text()
-
-    # --------------------------------------------------
-    # Chat management
-    # --------------------------------------------------
-
-    async def ensure_chat(
-        self,
-        chat_title: str,
-    ) -> bool:
-
-        self.ensure_running()
-
-        if not await self.is_logged_in():
-            return True
-
-        print(
-            f"[Gemini] Looking for chat: '{chat_title}'"
-        )
-
-        # Gemini chats are generally under /app/.
-        chats = self.page.locator(
-            'a[href^="/app/"]'
-        )
-
-        for i in range(await chats.count()):
-
-            candidate = chats.nth(i)
-
-            try:
-
-                text = await candidate.inner_text()
-
-                if text.strip() == chat_title:
-
-                    if await candidate.is_visible():
-
-                        await candidate.click()
-
-                        await self.page.wait_for_timeout(
-                            1000
-                        )
-
-                        return True
-
-            except Exception:
-                continue
-
-        print(
-            f"[Gemini] Chat '{chat_title}' not found."
-        )
-
-        return True
-
-    async def _resume_chat(
-        self,
-        chat_title: str,
-    ) -> bool:
-
-        self.ensure_running()
-
-        meta_file = (
-            Path("log")
-            / chat_title
-            / "meta.json"
-        )
-
-        if not meta_file.exists():
-            return False
-
-        try:
-
-            with open(
-                meta_file,
-                "r",
-                encoding="utf-8",
-            ) as f:
-
-                meta = json.load(f)
-
-            urlid = meta.get("urlid")
-
-            if not urlid:
-                return False
-
-            kind = meta.get("kind", "chat")
-
-            if kind == "notebook":
-
-                url = (
-                    f"{self.BASE_URL}/notebook/{urlid}"
-                )
-
-            else:
-
-                url = (
-                    f"{self.BASE_URL}/app/{urlid}"
-                )
-
-            print(
-                f"[Gemini] Resuming {kind}: {url}"
-            )
-
-            await self.page.goto(
-                url,
-                wait_until="domcontentloaded",
-            )
-
-            # Give a deleted chat time to redirect away (see CHECK_REDIRECT_TIMEOUT_MS).
-            await self.page.wait_for_timeout(self.CHECK_REDIRECT_TIMEOUT_MS)
-
-            if urlid in self.page.url:
-                return True
-
-            return False
-
-        except (
-            OSError,
-            json.JSONDecodeError,
-        ) as exc:
-
-            print(
-                f"[Gemini] Could not resume chat: {exc}"
-            )
-
-            return False
-
-    async def _save_chat_token(
-        self,
-        chat_title: str,
-    ) -> bool:
-
-        self.ensure_running()
-
-        current_url = self.page.url
-
-        parsed = urlparse(current_url)
-
-        parts = parsed.path.strip("/").split("/")
-
-        if len(parts) < 2:
-            return False
-
-        if parts[0] == "app":
-
-            urlid = parts[1]
-            kind = "chat"
-
-        elif parts[0] == "notebook":
-
-            urlid = parts[1]
-            kind = "notebook"
-
-        else:
-
-            print(
-                "[Gemini] No chat or Notebook ID in URL."
-            )
-
-            return False
-
-        meta_dir = Path("log") / chat_title
-        meta_file = meta_dir / "meta.json"
-
-        try:
-
-            meta_dir.mkdir(
-                parents=True,
-                exist_ok=True,
-            )
-
-            meta = {}
-
-            if meta_file.exists():
-
-                try:
-
-                    with open(
-                        meta_file,
-                        "r",
-                        encoding="utf-8",
-                    ) as f:
-
-                        meta = json.load(f)
-
-                except json.JSONDecodeError:
-                    pass
-
-            meta["urlid"] = urlid
-            meta["kind"] = kind
-            meta["round_idx"] = self.round_idx
-
-            with open(
-                meta_file,
-                "w",
-                encoding="utf-8",
-            ) as f:
-
-                json.dump(
-                    meta,
-                    f,
-                    indent=4,
-                )
-
-            print(
-                f"[Gemini] Saved {kind} ID: {urlid}"
-            )
-
-            return True
-
-        except OSError as exc:
-
-            print(
-                f"[Gemini] Could not save ID: {exc}"
-            )
-
-            return False
+    def _token_extra(self) -> dict:
+        """
+        Inputs: none (uses the page URL).
+        Output: dict - {"kind": "notebook"} for a notebook page, else {"kind": "chat"};
+        stored in the resume token so the right address is opened again.
+        """
+        is_notebook = "/notebook/" in urlparse(self.page.url).path
+        return {"kind": "notebook" if is_notebook else "chat"}
+
+    def chat_url_for(self, urlid: str, token: dict | None = None) -> str:
+        """
+        Inputs: urlid (str); token (dict|None) - the resume token ("kind").
+        Output: str - BASE_URL/notebook/<id> for a notebook, else BASE_URL/app/<id>.
+        """
+        if (token or {}).get("kind") == "notebook":
+            return f"{self.BASE_URL}/notebook/{urlid}"
+        return super().chat_url_for(urlid, token)
 
     # --------------------------------------------------
     # Delete chat
     # --------------------------------------------------
-
-    def _current_conversation_id(self) -> str:
-
-        """
-        Inputs: none.
-        Output: str - the conversation id from the current URL
-        (gemini.google.com/app/<id>, also /u/<n>/app/<id>).
-        Raises RuntimeError if the page is not a conversation.
-        """
-
-        parts = urlparse(self.page.url).path.strip("/").split("/")
-
-        if "app" in parts:
-
-            i = parts.index("app")
-
-            if i + 1 < len(parts) and parts[i + 1]:
-                return parts[i + 1]
-
-        raise RuntimeError(
-            "Cannot delete the current conversation: "
-            f"the current URL is not a conversation URL: {self.page.url}"
-        )
 
     async def _first_visible(
         self,
@@ -1121,7 +591,7 @@ class GeminiSession(ChatSession):
         page = self.page
 
         # 1. Identify the conversation (/app/<id>).
-        conversation_id = self._current_conversation_id()
+        conversation_id = self._current_chat_id()
 
         print(
             f"[Gemini] Preparing to delete conversation {conversation_id}."
@@ -1236,28 +706,7 @@ class GeminiSession(ChatSession):
         await confirm_button.click()
 
         # 6. Verify it disappeared from the sidebar.
-        for _ in range(40):
-
-            try:
-
-                if await page.locator(link_selector).count() == 0:
-
-                    print(
-                        "[Gemini] Successfully deleted conversation "
-                        f"{conversation_id}."
-                    )
-
-                    return
-
-            except Exception:
-                pass
-
-            await asyncio.sleep(0.5)
-
-        raise RuntimeError(
-            "Deletion was requested, but the conversation could not be "
-            f"verified as removed from the sidebar: {conversation_id}"
-        )
+        await self._wait_link_gone(link_selector, conversation_id)
 
     # --------------------------------------------------
     # Notebook navigation
@@ -1692,59 +1141,3 @@ class GeminiSession(ChatSession):
             )
 
             return False
-
-    # --------------------------------------------------
-    # Close Sources panel
-    # --------------------------------------------------
-
-    async def _close_project_files(self):
-
-        close_button = self.page.locator(
-            self.CLOSE_SOURCES_SELECTOR
-        ).last
-
-        await close_button.click()
-
-        await self.page.locator(
-            self.SOURCES_PANEL_SELECTOR
-        ).wait_for(
-            state="hidden",
-            timeout=5000,
-        )
-
-    # --------------------------------------------------
-    # Stop
-    # --------------------------------------------------
-
-    async def stop(self):
-
-        """
-        Stop Gemini and Chrome.
-
-        Chrome is terminated only when this class started it.
-        """
-
-        try:
-
-            await super().stop()
-
-        finally:
-
-            if self.chrome_process:
-
-                try:
-
-                    self.chrome_process.terminate()
-
-                    self.chrome_process.wait(
-                        timeout=5
-                    )
-
-                except Exception:
-
-                    try:
-                        self.chrome_process.kill()
-                    except Exception:
-                        pass
-
-                self.chrome_process = None

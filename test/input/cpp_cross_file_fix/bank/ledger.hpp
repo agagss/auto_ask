@@ -2,7 +2,7 @@
 #include <string>
 #include <vector>
 #include "bank/money.hpp"
-#include "bank/account.h"
+#include "bank/account.hpp"
 
 // Moves money between accounts and keeps a log line per transfer.
 class Ledger {

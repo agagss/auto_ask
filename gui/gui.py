@@ -3,16 +3,20 @@ gradio_gui.py - Gradio front end for the LLM agent pipelines.
 
 Run from the project root:   pip install "gradio>=5" && python gradio_gui.py
 
-Top right: language picker (English / 中文), remembered in gui/settings.json.
+Top right: ⚙️ Settings - a small panel with the language (English / 中文), the font size
+           and the font style of the whole page (built-in styles or font files dropped in
+           gui/fonts/: gui/appearance.py), all remembered in gui/settings.json.
 Left bar : "New run", the collapsible "AI records" section (one button per LLM: ChatGPT /
            Claude / Gemini / DeepSeek) and, under it, "📜 Show log" (the run-log history)
-           and "📖 Tutorial" (how to use the GUI, with diagrams: gui/tutorial.py).
+           and "📖 Tutorial" (a text tutorial with a worked example and what every tab
+           is for: gui/tutorial.py).
 Centre   : - New run   -> LLM, task, input root folder (+ its Include / Ignore lists; the
                           whole input group collapses with its ▾ button), output folder (empty
                           = the root, edited in place; every version is kept in the file
-                          history), agent prompt, live log. There is no agent choice: the agent
-                          is picked from the root's file types, and the prompt (one protocol
-                          for every language, with the docker/ folder rule) covers whatever
+                          history), agent prompt, live log. There is no agent choice: every
+                          file is edited and checked by the agent of its type
+                          (agents/multi_agent.py), and the prompt (one protocol for every
+                          language, with the docker/ folder rule) covers whatever
                           files the session touches. "Run in Docker" runs every build and
                           test in an image built from the project's docker/ files
                           (local/docker_env.py).
@@ -27,19 +31,20 @@ Centre   : - New run   -> LLM, task, input root folder (+ its Include / Ignore l
                           Claude only: a Normal / Project switch - project mode runs the task
                           in a new chat inside a claude.ai project, after syncing files to it)
            - LLM name  -> every saved conversation title (log/*/meta.json)
-           - a title   -> its ask / answer history as a chat (log/<session>/history.json)
+           - a title   -> its ask / answer history as a chat (log/<session>/history.jsonl)
            - Show log  -> every run started from the GUI (log/gui_runs/<id>.json), newest
                           first; a row opens that run's full console output (<id>.log)
-           - Tutorial  -> the how-to page
+           - Tutorial  -> the how-to page (in the font picked in ⚙️ Settings)
 
 The folders typed into the form (or picked with the 📂 buttons, which open the file explorer
 of the machine running this script) are paths on that machine.
 """
 import asyncio
+import atexit
+import contextvars
 import importlib
 import json
 import os
-import queue
 import re
 import shutil
 import signal
@@ -50,7 +55,6 @@ import time
 import traceback
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 import gradio as gr
 
@@ -63,10 +67,16 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from local.ignore_rules import IgnoreRules, parse_ignore_text  # noqa: E402  (needs sys.path)
 from local.reply_protocol import ReplyProtocol                 # noqa: E402
+from local.docker_env import (DEFAULT_VERSIONS, IMAGE_KINDS,   # noqa: E402
+                              LABELS as DOCKER_LABELS, VERSION_RE)
 
 try:                                    # gui/ as a package (python -m gui.gui) ...
+    from gui.appearance import (FONT_SIZES, FONTS_DIR, app_font_css,       # noqa: E402
+                                clean_font, font_style_choices)
     from gui.tutorial import tutorial_html                     # noqa: E402
 except ImportError:                     # ... or run as a script (gui/ is sys.path[0])
+    from appearance import (FONT_SIZES, FONTS_DIR, app_font_css,           # noqa: E402
+                            clean_font, font_style_choices)
     from tutorial import tutorial_html                         # noqa: E402
 
 LOG_ROOT = PROJECT_ROOT / "log"  # the sessions write log/<time>/ under the project root
@@ -91,15 +101,30 @@ LLMS = {"ChatGPT": "ChatGPTSession", "Claude": "ClaudeSession", "Gemini": "Gemin
 LOGIN_REQUIRED = frozenset({"Claude", "DeepSeek"})
 
 
-# GUI name -> path segment that precedes the conversation id in a chat URL
-# (chatgpt.com/c/<id>, claude.ai/chat/<id>, gemini.google.com/app/<id>,
-# chat.deepseek.com/a/chat/s/<id>).
-CHAT_URL_MARKERS = {"ChatGPT": "/c/", "Claude": "/chat/", "Gemini": "/app/",
-                    "DeepSeek": "/chat/s/"}
+# GUI name -> (module, class) of its session. The chat-URL rules (what a chat address
+# looks like, its id) live in the session class (CHAT_ID_RE, chat_id_from_url), so the
+# GUI asks the class instead of keeping a copy of them.
+SESSION_CLASSES = {
+    "ChatGPT": ("llm.session.chatgpt_session", "ChatGPTSession"),
+    "Claude": ("llm.session.claude_session", "ClaudeSession"),
+    "Gemini": ("llm.session.gemini_session", "GeminiSession"),
+    "DeepSeek": ("llm.session.deepseek_session", "DeepSeekSession"),
+}
+
+
+def session_class(llm: str):
+    """
+    Inputs: llm (str) - "ChatGPT", "Claude", "Gemini" or "DeepSeek".
+    Output: type - its session class (ChatSession subclass), imported on first use so the
+    GUI starts without playwright installed. Raises KeyError for an unknown LLM.
+    """
+    module, name = SESSION_CLASSES[llm]
+    return getattr(importlib.import_module(module), name)
 
 # Chrome remote-debugging ports of the Gemini and DeepSeek persistent profiles. ChatGPT
 # uses 9222 and Claude 9223, so a Chrome left over from one LLM never answers for
-# another (DeepSeekSession's own default, 9224, is Gemini's here, so it gets 9225).
+# another (the sessions' own defaults are the same: Gemini 9224, DeepSeek 9225). Runs of
+# the SAME LLM share its Chrome, each in its own tab (ChatSession._CHROME_SHARE).
 GEMINI_DEBUG_PORT = 9224
 DEEPSEEK_DEBUG_PORT = 9225
 
@@ -172,6 +197,9 @@ IGNORE_SUGGESTIONS = tuple(dict.fromkeys(
 
 # Results of deleting one remote chat (delete_remote_chats).
 CHAT_DELETED, CHAT_ERROR = "deleted", "error"
+# Most sessions whose chats are deleted at the same time, one browser tab each
+# (delete_remote_chats); the others wait for a free tab.
+DELETE_TABS_MAX = 4
 
 # Claude run modes (the switch is shown only when Claude is selected).
 NORMAL_MODE, PROJECT_MODE = "Normal", "Project"
@@ -192,10 +220,9 @@ TASK_LINES = 3
 PROMPT_LINES = 3
 
 INPUT_HINT = ("**Input root folder** (required; created empty if it does not exist): the project. Include / Ignore patterns are "
-              "matched inside it, its file tree is sent with the prompt, and the agent is "
-              "picked from the file types they leave visible (an empty folder: its structure is "
-              "sent as nothing and the LLM first lists the files it will create; their types pick "
-              "the agent). **Output folder** (empty = the root): every file is "
+              "matched inside it and its file tree is sent with the prompt. No agent is "
+              "picked: every file is edited and checked by the agent of its type, so a "
+              "project may mix languages and documents. **Output folder** (empty = the root): every file is "
               "created or changed here. Same as the root = edited in place; otherwise the root's "
               "files (minus Ignore) are copied in first, never overwriting what is already "
               "there. Every version of a changed file is kept in the run's file history: "
@@ -213,9 +240,14 @@ IGNORE_HINT = ("\n\n**Include** (blue chips) and **Ignore** (red chips) take git
                "restores them). ▾ / ▸ collapses the whole input group to one summary line.")
 
 DOCKER_HINT = ("\n\n**Run in Docker**: every build, program and test runs in a container "
-               "built from the project's `docker/` folder (language version and packages, "
-               "written by the LLM; rebuilt only when it changes). The web agent's browser "
-               "runs in the Playwright image. Needs a working `docker` for your user.")
+               "built from the project's `docker/` folder (language version and system "
+               "packages, written by the LLM; rebuilt only when they change). Python and "
+               "Node packages are installed into a cache folder when a check starts, so "
+               "projects that differ only in their packages share one image. **Runtime "
+               "version**: *Auto* takes every version from `docker/`; *Manual* sets them "
+               "here, one row per language (✓ adds a row, ✕ removes one), and they win over "
+               "`docker/`. The web agent's browser runs in the Playwright image. Needs a "
+               "working `docker` for your user.")
 
 PROJECT_HINT = ("**Project mode** - *Project name* is the claude.ai project. On Run the bot "
                 "looks for a project with exactly that name and opens it (or creates it when "
@@ -233,10 +265,10 @@ PROJECT_HINT = ("**Project mode** - *Project name* is the claude.ai project. On 
 
 LANG_CHOICES = [("English", "en"), ("中文", "zh")]    # (shown, code) for the language picker
 DEFAULT_LANG = "en"
-SETTINGS_FILE = Path(__file__).resolve().parent / "settings.json"   # remembers the language
+SETTINGS_FILE = Path(__file__).resolve().parent / "settings.json"   # language, tutorial font
 
-INPUT_HINT_ZH = ("**输入根文件夹**（必填；不存在时会新建一个空文件夹）：项目本身。包含/忽略模式在其中匹配，其文件树随提示发送，智能体根据"
-                 "包含/忽略后可见的文件类型选择（空文件夹时结构显示为空，LLM 先列出要创建的文件，并按这些文件的类型选择智能体）。**输出文件夹**"
+INPUT_HINT_ZH = ("**输入根文件夹**（必填；不存在时会新建一个空文件夹）：项目本身。包含/忽略模式在其中匹配，其文件树随提示发送。不预先选择"
+                 "智能体：每个文件都由其类型对应的智能体修改和检查，因此一个项目可以混合多种语言和文档。**输出文件夹**"
                  "（留空 = 根文件夹）：所有文件都在这里创建或修改。与根相同即原地修改；否则先把根中的文件"
                  "（去掉忽略项）复制进来，绝不覆盖已有内容。每个被修改文件的所有版本都保存在本次运行的"
                  "文件历史中：`python -m local.file_history log/<time> list` / "
@@ -251,8 +283,11 @@ IGNORE_HINT_ZH = ("\n\n**包含**（蓝色标签）和**忽略**（红色标签�
                   "默认）。▾ / ▸ 可把整个输入组折叠成一行摘要。")
 
 DOCKER_HINT_ZH = ("\n\n**在 Docker 中运行**：所有构建、程序和测试都在一个由项目 `docker/` 文件夹"
-                  "（语言版本和软件包，由 LLM 编写；只在其变化时重新构建）构建的容器中运行。Web 智能体"
-                  "的浏览器在 Playwright 镜像中运行。需要当前用户可以使用 `docker`。")
+                  "（语言版本和系统软件包，由 LLM 编写；只在其变化时重新构建）构建的容器中运行。"
+                  "Python 和 Node 软件包在检查开始时安装到缓存文件夹中，因此只有软件包不同的项目共用"
+                  "同一个镜像。**运行时版本**：*自动* 从 `docker/` 读取所有版本；*手动* 在这里设置，"
+                  "每种语言一行（✓ 添加一行，✕ 删除一行），并优先于 `docker/`。Web 智能体的浏览器在 "
+                  "Playwright 镜像中运行。需要当前用户可以使用 `docker`。")
 
 PROJECT_HINT_ZH = ("**项目模式** - *项目名称* 即 claude.ai 项目。点击运行时，机器人会查找同名项目并"
                    "打开（没有则新建），把 *同步到项目的文件* 上传到项目文件中（只传新增或修改过的"
@@ -268,6 +303,15 @@ I18N: dict[str, dict[str, str]] = {
     "records_label": {"en": "🤖 AI records", "zh": "🤖 AI 记录"},
     "show_log": {"en": "📜 Show log", "zh": "📜 查看日志"},
     "tutorial": {"en": "📖 Tutorial", "zh": "📖 教程"},
+    "settings": {"en": "⚙️ Settings", "zh": "⚙️ 设置"},
+    "settings_head": {"en": "### ⚙️ Settings", "zh": "### ⚙️ 设置"},
+    "font_size": {"en": "Font size (px)", "zh": "字号（px）"},
+    "font_style": {"en": "Font style", "zh": "字体"},
+    "font_note": {"en": "Font files (.woff2 .woff .ttf .otf) put in `{dir}` are listed as "
+                        "📁 *name* the next time this panel opens; its README.md lists free "
+                        "fonts to download.",
+                  "zh": "放进 `{dir}` 的字体文件（.woff2 .woff .ttf .otf）会在下次打开本面板时以 "
+                        "📁 *名称* 列出；该文件夹的 README.md 列出了可免费下载的字体。"},
     "lang_label": {"en": "Language", "zh": "语言"},
     # run form
     "head_normal": {"en": "## New run", "zh": "## 新建运行"},
@@ -317,7 +361,7 @@ I18N: dict[str, dict[str, str]] = {
     "sync_ph": {"en": "one pattern per line or comma-separated, relative to the output "
                       "folder\ne.g. src/\n*.md\n!tests/",
                 "zh": "每行一个模式或用逗号分隔，相对于输出文件夹\n例如 src/\n*.md\n!tests/"},
-    "prompt": {"en": "Agent prompt (every language)", "zh": "智能体提示词（所有语言）"},
+    "prompt": {"en": "Initial Agent prompt", "zh": "初始智能体提示词"},
     "reset_prompt": {"en": "Reset prompt to preset", "zh": "恢复默认提示词"},
     "login": {"en": "Login to LLM", "zh": "登录 LLM"},
     "login_forced": {"en": "Login to LLM (required for {llm})",
@@ -325,6 +369,23 @@ I18N: dict[str, dict[str, str]] = {
     "headless": {"en": "Headless", "zh": "无头模式"},
     "delete_chat": {"en": "Delete chat when finished", "zh": "完成后删除对话"},
     "docker": {"en": "Run in Docker", "zh": "在 Docker 中运行"},
+    "docker_vmode": {"en": "Runtime version", "zh": "运行时版本"},
+    "vmode_auto": {"en": "Auto", "zh": "自动"},
+    "vmode_manual": {"en": "Manual", "zh": "手动"},
+    "ver_lang": {"en": "Language", "zh": "语言"},
+    "ver_value": {"en": "Version", "zh": "版本"},
+    "ver_ph": {"en": "e.g. 3.12", "zh": "例如 3.12"},
+    "ver_need": {"en": "Pick a language and type its version first.",
+                 "zh": "请先选择语言并输入版本。"},
+    "ver_bad": {"en": "{value} is not a version (e.g. {example}).",
+                "zh": "{value} 不是有效的版本（例如 {example}）。"},
+    "ver_dup": {"en": "{name} already has a version - remove that row first.",
+                "zh": "{name} 已经设置了版本 - 请先删除那一行。"},
+    "err_docker_version": {"en": "Runtime version: {value} is not a version for {name} "
+                                 "(e.g. {example}).",
+                           "zh": "运行时版本：{value} 不是有效的 {name} 版本（例如 {example}）。"},
+    "err_docker_dup": {"en": "Runtime version: {name} is set twice.",
+                       "zh": "运行时版本：{name} 设置了两次。"},
     "rounds": {"en": "Max rounds", "zh": "最大轮数"},
     "retries": {"en": "Retries", "zh": "重试次数"},
     "run": {"en": "Run", "zh": "运行"},
@@ -337,6 +398,19 @@ I18N: dict[str, dict[str, str]] = {
     "quit_yes": {"en": "⏻ Yes, quit", "zh": "⏻ 确认退出"},
     "idle": {"en": "Idle", "zh": "空闲"},
     "log": {"en": "Log", "zh": "日志"},
+    # live logs of the runs (one collapsible panel per run, newest first)
+    "run_and_more": {"en": " and more", "zh": " 等"},
+    "run_started": {"en": "▶ Started **{title}** ({where}) - its live log is below.",
+                    "zh": "▶ 已开始 **{title}**（{where}）- 实时日志在下方。"},
+    "run_busy_output": {"en": "The output folder {path} is in use by the run **{title}** - "
+                              "wait for it or pick another folder.",
+                        "zh": "输出文件夹 {path} 正被运行 **{title}** 使用 - 请等待其结束或换一个文件夹。"},
+    "run_busy_title": {"en": "The run **{title}** already uses the {llm} chat '{name}' - "
+                             "give this run another title.",
+                       "zh": "运行 **{title}** 已在使用 {llm} 对话“{name}” - 请给本次运行换一个标题。"},
+    "stopping_all": {"en": "Stopping {n} run(s)…", "zh": "正在停止 {n} 个运行…"},
+    "run_dismiss": {"en": "remove this finished run from the list",
+                    "zh": "从列表中移除这个已结束的运行"},
     # history / chat pages
     "hist_heading": {"en": "## {llm} history", "zh": "## {llm} 历史记录"},
     "hist_sub": {"en": "{chats} conversation(s) and {syncs} project sync(s) - click a title to "
@@ -399,11 +473,20 @@ I18N: dict[str, dict[str, str]] = {
                 "zh": "[… 前 {n} 个字符未显示 …]"},
     # presets
     "load_preset_head": {"en": "### Load preset", "zh": "### 加载预设"},
-    "preset_list": {"en": "Saved presets by group - click a group to open or close it, pick a "
-                          "preset to fill in the New run form.",
-                    "zh": "按分组列出的预设 - 点击分组展开或收起，选择一个预设填入新建运行表单。"},
+    "preset_list": {"en": "Saved presets by group - click a group to open or close it, click a "
+                          "preset to fill in the New run form. The red ✕ deletes a preset, "
+                          "**move** puts it in another group.",
+                    "zh": "按分组列出的预设 - 点击分组展开或收起，点击一个预设填入新建运行表单。"
+                          "红色 ✕ 删除预设，**移动** 把它放到另一个分组。"},
     "preset_group_head": {"en": "📁 {group} ({n})", "zh": "📁 {group}（{n}）"},
     "close": {"en": "Close", "zh": "关闭"},
+    "preset_move_btn": {"en": "move", "zh": "移动"},
+    "preset_move_head": {"en": "### Move **{name}**\nNow in **{group}** - pick the group to move "
+                               "it to, or type a new one.",
+                         "zh": "### 移动 **{name}**\n当前分组 **{group}** - 选择目标分组，或输入新分组。"},
+    "preset_move_current": {"en": "  (current)", "zh": "（当前）"},
+    "preset_move_new": {"en": "New group", "zh": "新分组"},
+    "preset_move_new_btn": {"en": "Move", "zh": "移动"},
     "no_presets": {"en": "No presets saved yet - fill in the form and press **💾 Save preset**.",
                    "zh": "还没有保存的预设 - 填写表单后点击 **💾 保存预设**。"},
     "preset_gone": {"en": "⚠️ Preset **{name}** no longer exists.",
@@ -415,7 +498,18 @@ I18N: dict[str, dict[str, str]] = {
                      "zh": "💾 已保存预设 **{name}**（分组 **{group}**）。"},
     "preset_updated": {"en": "💾 Updated preset **{name}** in group **{group}**.",
                        "zh": "💾 已更新预设 **{name}**（分组 **{group}**）。"},
-    "preset_del_label": {"en": "Delete presets (pick one or more)", "zh": "删除预设（可多选）"},
+    "preset_del_label": {"en": "Presets to delete or move (pick one or more)",
+                         "zh": "要删除或移动的预设（可多选）"},
+    "preset_mv_group": {"en": "Move to group", "zh": "移动到分组"},
+    "preset_mv_group_info": {"en": "pick a group or type a new one",
+                             "zh": "选择分组或输入新分组"},
+    "preset_mv_btn": {"en": "📁 Move", "zh": "📁 移动"},
+    "preset_mv_pick_first": {"en": "⚠️ Pick the preset(s) to move first.",
+                             "zh": "⚠️ 请先选择要移动的预设。"},
+    "preset_moved": {"en": "📁 Moved {n} preset(s) to group **{group}**: {names}.",
+                     "zh": "📁 已将 {n} 个预设移动到分组 **{group}**：{names}。"},
+    "preset_mv_err": {"en": "⚠️ Could not move the preset(s): {exc}",
+                      "zh": "⚠️ 无法移动预设：{exc}"},
     "preset_del_btn": {"en": "🗑 Delete", "zh": "🗑 删除"},
     "preset_del_pick_first": {"en": "⚠️ Pick the preset(s) to delete first.",
                               "zh": "⚠️ 请先选择要删除的预设。"},
@@ -425,12 +519,17 @@ I18N: dict[str, dict[str, str]] = {
                        "zh": "⚠️ 无法删除预设：{exc}"},
     "preset_del_ask": {"en": "Delete **{n}** preset(s): {names}? This cannot be undone.",
                        "zh": "删除 **{n}** 个预设：{names}？此操作无法撤销。"},
+    "preset_autosave_reserved": {
+        "en": "⚠️ **autosave** is kept by the app (one record, written when the app closes "
+              "and when you load another preset) - pick another name and group.",
+        "zh": "⚠️ **autosave** 由应用自动维护（只保存一条，在关闭应用和加载其他预设时写入）"
+              "- 请换一个名称和分组。"},
     # run status
     "running": {"en": "⏳ Running with {where}…", "zh": "⏳ 正在运行：{where}…"},
     "where_project": {"en": ", project **{project}**, {n} sync pattern(s)",
                       "zh": "，项目 **{project}**，{n} 个同步模式"},
     "where_docker": {"en": ", in Docker", "zh": "，在 Docker 中"},
-    "agent_auto": {"en": "agent chosen by the LLM", "zh": "由 LLM 选择智能体"},
+    "where_versions": {"en": " ({versions})", "zh": "（{versions}）"},
     "syncing": {"en": "⏳ Syncing {n} pattern(s) to project **{project}**…",
                 "zh": "⏳ 正在同步 {n} 个模式到项目 **{project}**…"},
     "already_running": {"en": "⚠️ A run is already in progress.", "zh": "⚠️ 已有任务在运行。"},
@@ -521,6 +620,56 @@ def save_lang(lang: str) -> None:
         print(f"[GUI] Could not save the language setting: {exc}")
 
 
+def load_font() -> tuple[int, str]:
+    """
+    Inputs: none.
+    Output: (size, style) - the page's font size (px) and font-style key saved in
+    gui/settings.json under "font" (or the older "tutorial_font"); the defaults
+    (gui/appearance.py) when there is none, it cannot be read, or its font file is gone.
+    """
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        saved = data.get("font") or data.get("tutorial_font")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        saved = None
+    saved = saved if isinstance(saved, dict) else {}
+    return clean_font(saved.get("size"), saved.get("style"))
+
+
+def save_font(size, style) -> None:
+    """
+    Inputs: size (int | float) - font size in px; style (str) - a font-style key.
+    Output: None. Stores them (cleaned: clean_font) in gui/settings.json under "font",
+    keeping the other keys; write errors are printed, never raised.
+    """
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        data = data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    size, style = clean_font(size, style)
+    data["font"] = {"size": size, "style": style}
+    data.pop("tutorial_font", None)
+    try:
+        SETTINGS_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        print(f"[GUI] Could not save the font setting: {exc}")
+
+
+# ⚙️ Settings: the button at the right end of the top bar and the panel it opens, floating
+# under it. #font-css holds the page's font <style> (app_font_css) and is never shown.
+SETTINGS_CSS = """
+#font-css { display: none !important; }
+#settings-btn { flex-grow: 0 !important; margin-left: auto; white-space: nowrap; }
+#settings-panel {
+    position: fixed !important; top: 60px; right: 18px; z-index: 1001;
+    width: min(440px, 94vw) !important; max-height: 80vh; overflow-y: auto;
+    padding: 14px; border-radius: 12px; background: var(--background-fill-primary);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, .35);
+}
+"""
+
+
 def mode_choices(lang: str) -> list[tuple[str, str]]:
     """
     Inputs: lang (str). Output: list[(label, value)] - the Normal / Project switch choices
@@ -553,11 +702,167 @@ def login_update(llm: str | None, lang: str = DEFAULT_LANG) -> dict:
         return gr.update(value=True, interactive=False, label=t(lang, "login_forced", llm=llm))
     return gr.update(interactive=True, label=t(lang, "login"))
 
-# The run in progress: its worker thread, event loop, task and bot; when Stop was
-# pressed (time.monotonic()); the thread given up on by a forced stop; and the id of
-# its run log (log/gui_runs/<id>.*).
-JOB: dict = {"thread": None, "loop": None, "task": None, "bot": None,
-             "stop_requested": None, "abandoned": None, "run_log": None}
+
+# ===========================================================================
+# "Run in Docker" > "Runtime version": Auto / Manual and the version rows
+# ===========================================================================
+
+# Auto takes every runtime version from the project's docker/ folder; Manual sets them in
+# the form, one row per language, and they win over docker/<lang>-version.txt
+# (cfg["docker_versions"] -> bot.docker_versions -> local/docker_env.read_spec). The rows
+# live in the docker_rows state as [kind, version, done]: a row is done (locked, with a
+# ✕) once its ✓ was clicked, and there is always one open row at the end.
+VMODE_AUTO, VMODE_MANUAL = "auto", "manual"
+VMODES = (VMODE_AUTO, VMODE_MANUAL)
+
+
+def vmode_choices(lang: str) -> list[tuple[str, str]]:
+    """
+    Inputs: lang (str). Output: list[(label, value)] - the Auto / Manual switch choices
+    with translated labels (the values stay VMODE_AUTO / VMODE_MANUAL).
+    """
+    return [(t(lang, "vmode_auto"), VMODE_AUTO), (t(lang, "vmode_manual"), VMODE_MANUAL)]
+
+
+def version_lang_choices() -> list[tuple[str, str]]:
+    """
+    Inputs: none.
+    Output: list[(label, kind)] - the languages a version row can set: every language
+    with a Docker image (docker_env.IMAGE_KINDS), labelled "Python", "C#", ...
+    """
+    return [(DOCKER_LABELS.get(k, k), k) for k in IMAGE_KINDS]
+
+
+def version_rows(value) -> list[list]:
+    """
+    Inputs: value - the docker_rows state, or a preset's "docker_versions" ([kind,
+    version] pairs, maybe from an older GUI or None).
+    Output: list[list] - clean rows [kind | None, version (str), done (bool)]: an
+    unknown language becomes None, whitespace is removed from the version, a pair
+    without the flag counts as done when both are filled, a row can only be done when
+    both are filled; one open (not done) row is added at the end when the last is done.
+    """
+    rows = []
+    for row in value if isinstance(value, (list, tuple)) else []:
+        if not isinstance(row, (list, tuple)) or not row:
+            continue
+        kind = row[0] if row[0] in IMAGE_KINDS else None
+        ver = "".join(str(row[1] if len(row) > 1 and row[1] is not None else "").split())
+        done = bool(row[2]) if len(row) > 2 else True
+        rows.append([kind, ver, done and bool(kind and ver)])
+    if not rows or rows[-1][2]:
+        rows.append([None, "", False])
+    return rows
+
+
+def version_pairs(value) -> list[list[str]]:
+    """
+    Inputs: value - the docker_rows state (or a preset's pairs).
+    Output: list[[kind, version]] - every row with both a language and a version, done
+    or not (a row typed but not ✓-ed still counts), in order. What a preset stores.
+    """
+    return [[kind, ver] for kind, ver, _ in version_rows(value) if kind and ver]
+
+
+def versions_from_rows(value, lang: str = DEFAULT_LANG) -> tuple[dict, str | None]:
+    """
+    Inputs: value - the docker_rows state; lang (str) - language of the error.
+    Output: (versions, error) - {kind: version} for the run and None, or ({}, the reason)
+    when a version is not one (docker_env.VERSION_RE) or a language is set twice.
+    """
+    out: dict[str, str] = {}
+    for kind, ver in version_pairs(value):
+        label = DOCKER_LABELS.get(kind, kind)
+        if not VERSION_RE.match(ver):
+            return {}, t(lang, "err_docker_version", name=label, value=ver,
+                         example=DEFAULT_VERSIONS.get(kind, "1.0"))
+        if kind in out:
+            return {}, t(lang, "err_docker_dup", name=label)
+        out[kind] = ver
+    return out, None
+
+
+def set_version_row(rows, i: int, col: int, value) -> list[list]:
+    """
+    Inputs: rows - the docker_rows state; i (int) - a row; col (int) - 0 = language,
+    1 = version; value - what was picked / typed.
+    Output: list[list] - the rows with that cell set (a done row is left alone). Called
+    on every keystroke, so it never re-draws the rows (that would take the focus away).
+    """
+    rows = version_rows(rows)
+    if 0 <= i < len(rows) and not rows[i][2]:
+        rows[i][col] = (value if value in IMAGE_KINDS else None) if col == 0 else \
+            "".join(str(value or "").split())
+    return rows
+
+
+def confirm_version_row(rows, view, i: int, kind, ver, lang: str = DEFAULT_LANG):
+    """
+    Inputs: rows - the docker_rows state; view (int) - the docker_rows_view counter; i
+    (int) - the row whose ✓ was clicked; kind, ver - its language and version as shown
+    now; lang (str).
+    Output: (rows, view) - the row locked (done) and a new open row added, view + 1 so
+    the rows are re-drawn; with a warning and no re-draw when the language or version is
+    missing, the version is not one, or the language is already in a done row.
+    """
+    rows = version_rows(rows)
+    ver = "".join(str(ver or "").split())
+    if not 0 <= i < len(rows):
+        return rows, view
+    rows[i][0], rows[i][1] = (kind if kind in IMAGE_KINDS else None), ver
+    if not rows[i][0] or not ver:
+        gr.Warning(t(lang, "ver_need"))
+        return rows, view
+    if not VERSION_RE.match(ver):
+        gr.Warning(t(lang, "ver_bad", value=ver, example=DEFAULT_VERSIONS.get(kind, "1.0")))
+        return rows, view
+    if any(r[0] == kind and r[2] for j, r in enumerate(rows) if j != i):
+        gr.Warning(t(lang, "ver_dup", name=DOCKER_LABELS.get(kind, kind)))
+        return rows, view
+    rows[i][2] = True
+    return version_rows(rows), (view or 0) + 1
+
+
+def remove_version_row(rows, view, i: int):
+    """
+    Inputs: rows - the docker_rows state; view (int) - the re-draw counter; i (int) -
+    the row whose ✕ was clicked.
+    Output: (rows, view + 1) - that row removed (an open row is kept at the end).
+    """
+    rows = version_rows(rows)
+    if 0 <= i < len(rows):
+        del rows[i]
+    return version_rows(rows), (view or 0) + 1
+
+
+def docker_visibility(docker: bool, vmode: str):
+    """
+    Inputs: docker (bool) - the "Run in Docker" box; vmode (str) - the Runtime version
+    switch.
+    Output: (switch, version rows) visibility updates: the switch only when Docker is
+    ticked, the rows only when it is also set to Manual.
+    """
+    return (gr.update(visible=bool(docker)),
+            gr.update(visible=bool(docker) and vmode == VMODE_MANUAL))
+
+# Every run started from the page since the app started, by run id (= its run-log id),
+# until it is removed from the list (✕ on a finished run). Several runs may go at the
+# same time: each has its own worker thread and event loop, its own bot and browser tab
+# (runs of the same LLM share that LLM's Chrome, ChatSession._CHROME_SHARE) and its own
+# live log. A run is a dict: id, cfg, lang, title, llm, where, thread, loop, task, bot,
+# stop_requested (time.monotonic() of the first Stop), abandoned (forced stop), done,
+# status (the result line once done), log (the newest RUN_LOG_KEEP characters of its
+# console output), rev (+1 per change of log/status), open (its panel is expanded),
+# run_log (RunLog: the whole output on disk), lock.
+RUNS: dict[str, dict] = {}
+RUNS_LOCK = threading.RLock()
+# The run the code now running works for. Set in the run's worker thread before its event
+# loop starts; asyncio copies it into every task and asyncio.to_thread call of that run,
+# so whatever the run prints lands in its own live log (RunRouter), never in another's.
+CURRENT_RUN: contextvars.ContextVar = contextvars.ContextVar("current_run", default=None)
+RUN_LOG_KEEP = 200_000    # characters of a run's live log kept in memory (the file has all)
+RUN_TITLE_CHARS = 20      # a live log's title: the task's first 20 characters + " and more"
+RUN_POLL_SEC = 1.0        # how often the page refreshes the live logs and the run list
 
 BROWSER_POLL_SEC = 1.0    # how often a run checks that its browser window is still there
 BOT_STOP_TIMEOUT = 15     # seconds bot.stop() may take (a dead browser can hang it)
@@ -689,6 +994,24 @@ LANG_CSS = """
 #records-acc { margin-top: 6px; }
 #records-acc button.lg, #records-acc button.md, #records-acc button.sm { width: 100%; }
 #logs-btn, #tutorial-btn { margin-top: 4px; }
+/* live logs: one panel per run, stacked; ▾ / ▸ + title on one row */
+.run-panel { margin-top: 8px; }
+.run-head { align-items: center !important; flex-wrap: nowrap !important; gap: 8px; }
+.run-head .run-title { flex: 1 1 auto; min-width: 0; }
+.run-head .run-title p { margin: 0 !important; white-space: nowrap; overflow: hidden;
+                         text-overflow: ellipsis; }
+"""
+
+# The options row: Max rounds / Retries and the browser boxes on the left, the Docker
+# settings on the right (a thin line between them); the version rows are compact, the
+# ✓ / ✕ button sits at the bottom of its row, level with the fields.
+DOCKER_CSS = """
+#docker-box { border-left: 1px solid var(--border-color-primary); padding-left: 12px !important; }
+#docker-vmode .wrap { flex-wrap: nowrap !important; }
+#docker-versions .docker-ver-row { align-items: flex-end !important; flex-wrap: nowrap !important;
+                                   gap: 6px !important; margin-bottom: 4px; }
+#docker-versions .docker-ver-btn { flex: none !important; width: 40px !important;
+                                   min-width: 40px !important; margin-bottom: 4px; }
 """
 
 
@@ -719,14 +1042,46 @@ def sync_title(meta: dict) -> str:
     return f"{head}: {counts}" if counts else head
 
 
+def session_chat_urls(meta: dict) -> list[str]:
+    """
+    Inputs: meta (dict) - a log/<session>/meta.json.
+    Output: list[str] - every chat URL of that run: meta["chat_urls"] (oldest first) plus
+    meta["url"] when it is not in that list, no duplicates, no empty values.
+    """
+    urls = meta.get("chat_urls") if isinstance(meta.get("chat_urls"), list) else []
+    return [str(u) for u in dict.fromkeys([*urls, meta.get("url")]) if u]
+
+
+def session_status(meta: dict, folder: Path) -> str:
+    """
+    Inputs: meta (dict) - a log/<session>/meta.json; folder (Path) - its folder.
+    Output: str - meta["status"] ("" when missing). "running" is kept only while it is
+    one of this app's active runs (its bot writes that folder); any other "running" was left by
+    a run that ended without recording a result (the app was closed or crashed) and is
+    shown as "interrupted", as on the run-log page (run_log_state).
+    """
+    status = str(meta.get("status") or "")
+    if status != "running":
+        return status
+    try:
+        current = Path(folder).resolve() in active_session_dirs()
+    except Exception:
+        current = False
+    return status if current else "interrupted"
+
+
 def load_sessions(bot_class: str) -> list[dict]:
     """
     Inputs: bot_class (str) - "ChatGPTSession", "ClaudeSession", "GeminiSession" or
     "DeepSeekSession" (the "bot" field of meta.json).
     Output: list[dict] - newest first, each {"title", "time", "rounds", "dir", "history",
-    "url", "kind", "status"} (paths as str). kind is "chat" for a log/<session>/ with a
-    history.json, "sync" for a project-sync run (meta.json "pipeline" == "sync"; it may
-    have no history.json). log/<chat title>/meta.json files holding only a conversation
+    "url", "urls", "kind", "status"} (paths as str). kind is "chat" for a log/<session>/
+    with a history.jsonl (one JSON line per exchange), "sync" for a project-sync run
+    (meta.json "pipeline" == "sync"; it may have no history.jsonl). "urls" is every chat
+    URL the run used (meta.json "chat_urls": a chat that was full was replaced by a new
+    one), oldest first, with "url" (the chat at the last exchange) added when missing.
+    "status" is session_status(): a "running" left by a run that is not going any more
+    becomes "interrupted". log/<chat title>/meta.json files holding only a conversation
     id are skipped (they name no bot).
     """
     sessions = []
@@ -740,7 +1095,7 @@ def load_sessions(bot_class: str) -> list[dict]:
             continue
         if not isinstance(meta, dict) or meta.get("bot") != bot_class:
             continue
-        history = meta_path.with_name("history.json")
+        history = meta_path.with_name("history.jsonl")
         is_sync = meta.get("pipeline") == "sync"
         if not history.is_file() and not is_sync:
             continue
@@ -753,8 +1108,9 @@ def load_sessions(bot_class: str) -> list[dict]:
             "dir": str(meta_path.parent),
             "history": str(history),
             "url": meta.get("url"),
+            "urls": session_chat_urls(meta),
             "kind": "sync" if is_sync else "chat",
-            "status": meta.get("status", ""),
+            "status": session_status(meta, meta_path.parent),
         })
 
     sessions.sort(key=lambda s: s["time"], reverse=True)
@@ -789,14 +1145,27 @@ def sync_summary(session: dict) -> str:
 
 def load_history(path: str) -> list[dict]:
     """
-    Inputs: path (str) - a history.json file.
-    Output: list[dict] - the {"round", "ask", "answer"} entries ([] if unreadable).
+    Inputs: path (str) - a history.jsonl file (one JSON object per line, appended once
+    per exchange).
+    Output: list[dict] - the {"round", "ask", "answer"} entries in file order ([] if the
+    file cannot be read). A line that is not a JSON object is skipped, e.g. the last one
+    when a crash cut it off or a run is writing it right now.
     """
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
         return []
-    return [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+    entries = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
 
 
 # ===========================================================================
@@ -839,6 +1208,8 @@ class RunLog:
         self.meta_path = RUN_LOG_DIR / f"{self.id}.json"
         self.started = time.time()
         self.ok = True
+        self._fh = None                   # <id>.log, open for appending while the run goes
+        self.closed = False               # finish() was called: later output is dropped
         self.meta = {
             "id": self.id,
             "started": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -847,12 +1218,12 @@ class RunLog:
             "seconds": None,
             "llm": cfg.get("llm", ""),
             "task": cfg.get("task", ""),
-            "kind": cfg.get("kind"),
             "root": str(cfg.get("root", "")),
             "output": str(cfg.get("output", "")),
             "project": cfg.get("project"),
             "sync_only": bool(cfg.get("sync_only")),
             "docker": bool(cfg.get("docker")),
+            "docker_versions": dict(cfg.get("docker_versions") or {}),
             "status": "running",
             "result": "",
             "pid": os.getpid(),
@@ -873,10 +1244,13 @@ class RunLog:
         Output: None. Prints it to the real console (not into the run's own log) and stops
         writing this log.
         """
-        if self.ok:
-            print(f"[GUI] Could not write the run log {self.log_path}: {exc}",
-                  file=sys.__stderr__)
-        self.ok = False
+        first, self.ok = self.ok, False   # set first: a failing print must not loop
+        if first:
+            try:
+                print(f"[GUI] Could not write the run log {self.log_path}: {exc}",
+                      file=sys.__stderr__)
+            except Exception:             # the console itself can be on the full disk
+                pass
 
     def _write_meta(self) -> None:
         """
@@ -890,13 +1264,16 @@ class RunLog:
     def append(self, text: str) -> None:
         """
         Inputs: text (str) - console output the run just printed.
-        Output: None. Appends it to <id>.log.
+        Output: None. Appends it to <id>.log (kept open, line-buffered, so every line is
+        on disk at once). Ignored after finish().
         """
-        if not self.ok or not text:
+        if not self.ok or not text or self.closed:
             return
         try:
-            with self.log_path.open("a", encoding="utf-8", errors="replace") as f:
-                f.write(text)
+            if self._fh is None:
+                self._fh = self.log_path.open("a", encoding="utf-8", errors="replace",
+                                              buffering=1)
+            self._fh.write(text)
         except OSError as exc:
             self._fail(exc)
 
@@ -905,9 +1282,18 @@ class RunLog:
         Inputs: status (str) - "success", "unresolved", "stopped", "failed" or "detached";
         result (str) - the status line the GUI showed, e.g. "✅ Finished: success.".
         Output: None. Appends the result to <id>.log and records it, the end time and the
-        duration in <id>.json.
+        duration in <id>.json, then closes <id>.log. Only the first call counts.
         """
+        if self.closed:
+            return
         self.append(f"\n[GUI] {result}\n")
+        self.closed = True
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
         if not self.ok:
             return
         self.meta.update(status=status, result=result,
@@ -938,8 +1324,27 @@ def load_run_logs() -> list[dict]:
         logs.append({**meta, "id": str(meta.get("id") or meta_path.stem),
                      "meta_path": str(meta_path),
                      "log_path": str(meta_path.with_suffix(".log"))})
-    logs.sort(key=lambda e: e["id"], reverse=True)
+    # Newest first by start time: ids sort as text, so "<time>_10" would come before
+    # "<time>_9" (runs started in the same second); the id only breaks ties.
+    logs.sort(key=lambda e: (_start_ts(e), e["id"]), reverse=True)
     return logs
+
+
+def _start_ts(entry: dict) -> float:
+    """
+    Inputs: entry (dict) - a run log's <id>.json fields.
+    Output: float - its "started_ts" (seconds since the epoch); for an older log without
+    it, the time parsed from its id ("%Y%m%d_%H%M%S", a "_N" suffix ignored); 0.0 when
+    neither can be read.
+    """
+    try:
+        return float(entry["started_ts"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        return datetime.strptime(str(entry.get("id", ""))[:15], "%Y%m%d_%H%M%S").timestamp()
+    except ValueError:
+        return 0.0
 
 
 def find_run_log(logs, log_id) -> dict | None:
@@ -958,7 +1363,7 @@ def run_log_state(entry: dict) -> str:
     log left "running" by an earlier app process (closed or crashed mid-run).
     """
     status = str(entry.get("status") or "?")
-    if status == "running" and JOB.get("run_log") != entry.get("id"):
+    if status == "running" and entry.get("id") not in active_run_ids():
         return "interrupted"
     return status
 
@@ -1133,7 +1538,7 @@ def is_default_prompt(prompt: str | None) -> bool:
 
 
 # ===========================================================================
-# Input root / output folders, agent choice and Ignore defaults
+# Input root / output folders and Ignore defaults
 # ===========================================================================
 
 def clean_path(text: str | None) -> str:
@@ -1185,41 +1590,6 @@ def scan_files(folder: Path | None, rules: IgnoreRules | None = None,
         if len(names) >= limit:
             break
     return names
-
-
-def guess_kind(folder: Path | None, ignore=None, include=None) -> str | None:
-    """
-    Inputs: folder (Path | None) - the input root; ignore (list[str] | None) - the
-    Ignore list (None = SCAN_SKIP); include (list[str] | None) - the Include list (empty
-    / None = everything).
-    Output: str|None - the agent kind for the run, from the types of the files the LLM
-    will see there (ReplyProtocol.kind_for_paths); None when no known type is found (an
-    empty or new folder: the LLM first lists the files it will create, and their types pick it).
-    """
-    rules = IgnoreRules(SCAN_SKIP if ignore is None else ignore, include=include or ())
-    return ReplyProtocol.kind_for_paths(scan_files(folder, rules))
-
-
-def main_tex(folder: Path | None, ignore=None, include=None) -> str | None:
-    """
-    Inputs: folder (Path | None) - the input root; ignore, include (list[str] | None)
-    - the Ignore / Include lists (as in guess_kind).
-    Output: str | None - the LaTeX agent's target, relative to the folder (posix): the
-    first visible .tex file holding \\documentclass, else the first visible .tex file
-    (shallowest first); None when there is none (the agent then creates one).
-    """
-    if folder is None:
-        return None
-    rules = IgnoreRules(SCAN_SKIP if ignore is None else ignore, include=include or ())
-    texs = sorted((rel for rel in rules.iter_files(folder) if rel.suffix.lower() == ".tex"),
-                  key=lambda r: (len(r.parts), r.as_posix()))[:200]
-    for rel in texs:
-        try:
-            if "\\documentclass" in (folder / rel).read_text(encoding="utf-8", errors="ignore"):
-                return rel.as_posix()
-        except OSError:
-            continue
-    return texs[0].as_posix() if texs else None
 
 
 def input_kinds(root_s: str | None) -> set[str]:
@@ -1376,7 +1746,7 @@ PRESETS_FILE = Path(__file__).resolve().parent / "presets.json"
 # Every New-run form field a preset stores, in the order of build_ui()'s preset_inputs.
 PRESET_FIELDS = ("llm", "task", "root", "output", "title", "prompt", "login", "headless",
                  "delete_chat", "rounds", "retries", "mode", "sync", "ignore", "include",
-                 "docker")
+                 "docker", "docker_vmode", "docker_versions")
 
 # Chip fields (lists of patterns) among PRESET_FIELDS -> the picker's suggestions.
 CHIP_FIELDS = {"ignore": IGNORE_SUGGESTIONS, "include": INCLUDE_SUGGESTIONS}
@@ -1389,15 +1759,60 @@ DEFAULT_PRESET_GROUP = "misc"
 TEST_PRESET_GROUP = "test"
 TEST_PRESET_PREFIX = "test_"
 
-# Centred overlay window for "Load preset" (the box-shadow dims the page behind it).
+# The autosave group holds exactly one preset, AUTOSAVE_NAME: the New run form as it was
+# when the app shut down, or just before another preset was loaded (autosave_form).
+AUTOSAVE_GROUP = "autosave"
+AUTOSAVE_NAME = "autosave"
+
+# Centred overlay windows: "Load preset" and, in front of it, its "Move" window (the
+# box-shadow dims the page behind each). A ✕ at the upper right closes each one. Every
+# preset is a record card: click it to load it; its red ✕ (upper right) deletes it and its
+# "move" (lower right) opens the Move window.
 PRESET_MODAL_CSS = """
-#preset-modal {
+#preset-modal, #preset-move-modal {
     position: fixed !important; top: 50%; left: 50%; transform: translate(-50%, -50%);
-    z-index: 1000; width: min(600px, 92vw) !important; max-height: 80vh; overflow-y: auto;
-    padding: 16px; border-radius: 12px; background: var(--background-fill-primary);
+    overflow-y: auto; border-radius: 12px; background: var(--background-fill-primary);
+}
+#preset-modal {
+    z-index: 1000; width: min(600px, 92vw) !important; max-height: 80vh; padding: 16px;
     box-shadow: 0 0 0 100vmax rgba(0, 0, 0, .45), 0 12px 40px rgba(0, 0, 0, .35);
 }
+#preset-move-modal {
+    z-index: 1100; width: min(380px, 88vw) !important; max-height: 70vh; padding: 14px;
+    box-shadow: 0 0 0 100vmax rgba(0, 0, 0, .25), 0 12px 40px rgba(0, 0, 0, .45);
+}
+#preset-close, #preset-move-close {
+    position: absolute !important; top: 10px; right: 12px; z-index: 5;
+    width: 30px !important; min-width: 30px !important; height: 30px; padding: 0 !important;
+    flex: none !important; border-radius: 8px !important; font-size: 16px; line-height: 1;
+}
 #preset-modal .preset-group { margin-bottom: 6px; }
+#preset-modal .preset-card {
+    position: relative; margin-bottom: 6px; overflow: visible; padding: 0 !important;
+    border: none !important; background: transparent !important;
+}
+#preset-modal .preset-card .preset-load {
+    width: 100%; min-height: 66px; justify-content: flex-start; align-items: flex-start;
+    text-align: left; white-space: normal; font-weight: 500;
+    padding: 10px 46px 30px 12px !important; border-radius: 10px !important;
+    border: 1px solid var(--border-color-primary) !important;
+    background: var(--background-fill-secondary) !important;
+}
+#preset-modal .preset-card .preset-del {
+    position: absolute !important; top: 6px; right: 6px; z-index: 2;
+    width: 26px !important; min-width: 26px !important; height: 26px; padding: 0 !important;
+    flex: none !important; border-radius: 6px !important; line-height: 1;
+    background: #dc2626 !important; border-color: #dc2626 !important; color: #fff !important;
+}
+#preset-modal .preset-card .preset-del:hover { background: #b91c1c !important; }
+#preset-modal .preset-card .preset-move {
+    position: absolute !important; bottom: 6px; right: 6px; z-index: 2;
+    width: auto !important; min-width: 0 !important; flex: none !important;
+    padding: 2px 10px !important; font-size: 12px; border-radius: 6px !important;
+    border: 1px solid var(--border-color-primary) !important;
+    background: var(--background-fill-primary) !important;
+}
+#preset-move-groups .wrap { flex-direction: column; gap: 6px; }
 """
 
 
@@ -1491,6 +1906,8 @@ def preset_values(*values) -> dict:
     out["rounds"] = int(out["rounds"] or 1)
     out["retries"] = int(out["retries"] or 0)
     out["mode"] = out["mode"] if out["mode"] in MODES else NORMAL_MODE
+    out["docker_vmode"] = out["docker_vmode"] if out["docker_vmode"] in VMODES else VMODE_AUTO
+    out["docker_versions"] = version_pairs(out["docker_versions"])
     return out
 
 
@@ -1506,6 +1923,8 @@ def save_preset(name: str, *values, group: str | None = None,
     name = (name or "").strip()
     if not name:
         return False, t(lang, "preset_need_name")
+    if name == AUTOSAVE_NAME or (group is not None and clean_group(group) == AUTOSAVE_GROUP):
+        return False, t(lang, "preset_autosave_reserved")
     presets = load_presets()
     existed = name in presets
     group = clean_group(group) if group is not None else preset_group(name, presets.get(name))
@@ -1540,6 +1959,144 @@ def delete_presets(names, lang: str = DEFAULT_LANG) -> tuple[bool, str]:
             return False, t(lang, "preset_del_err", exc=exc)
     return True, t(lang, "preset_deleted", n=len(gone),
                    names=", ".join(f"**{n}**" for n in gone) or "-")
+
+
+def move_presets(names, group: str | None, lang: str = DEFAULT_LANG) -> tuple[bool, str]:
+    """
+    Inputs: names (list[str] | None) - presets to move; group (str | None) - the group
+    to put them in (cleaned by clean_group: empty = DEFAULT_PRESET_GROUP; a new name
+    makes a new group); lang (str) - language of the message.
+    Output: (ok, message) - ok is False when nothing was picked or presets.json cannot be
+    written (then nothing moves). Sets the "group" of every named preset that still
+    exists and rewrites presets.json once (write_presets, atomic); the presets keep
+    their values and "saved_at". Names already gone are ignored.
+    """
+    names = [n for n in (names or []) if n]
+    if not names:
+        return False, t(lang, "preset_mv_pick_first")
+    group = clean_group(group)
+    if group == AUTOSAVE_GROUP:
+        return False, t(lang, "preset_autosave_reserved")
+    presets = load_presets()
+    moved = [n for n in names if n in presets]
+    for name in moved:
+        presets[name] = {**presets[name], "group": group}
+    if moved:
+        try:
+            write_presets(presets)
+        except OSError as exc:
+            return False, t(lang, "preset_mv_err", exc=exc)
+    return True, t(lang, "preset_moved", n=len(moved), group=group,
+                   names=", ".join(f"**{n}**" for n in moved) or "-")
+
+
+# The New run form as last seen by the server (remember_form, on every field change):
+# the page cannot be asked for its values while the app shuts down.
+FORM_SNAPSHOT: dict = {}
+FORM_SNAPSHOT_LOCK = threading.Lock()
+AUTOSAVE_LOCK = threading.Lock()      # one writer of presets.json for the autosave
+_EXIT_AUTOSAVED = False               # autosave_on_exit already ran
+
+
+def remember_form(*values) -> None:
+    """
+    Inputs: values - the form values in PRESET_FIELDS order.
+    Output: None. Stores them (preset_values) as FORM_SNAPSHOT, what autosave_on_exit
+    writes. Bad values are ignored, so a half-typed field never raises.
+    """
+    try:
+        snap = preset_values(*values)
+    except Exception:
+        return
+    with FORM_SNAPSHOT_LOCK:
+        FORM_SNAPSHOT.clear()
+        FORM_SNAPSHOT.update(snap)
+
+
+def write_autosave(values: dict) -> bool:
+    """
+    Inputs: values (dict) - preset_values() output.
+    Output: bool - True when presets.json was written. Replaces whatever the autosave group
+    held (and any preset named AUTOSAVE_NAME) with one preset AUTOSAVE_NAME holding
+    values, so the group never has more than one record. Errors are printed, never raised.
+    """
+    with AUTOSAVE_LOCK:
+        presets = {n: p for n, p in load_presets().items()
+                   if n != AUTOSAVE_NAME and preset_group(n, p) != AUTOSAVE_GROUP}
+        presets[AUTOSAVE_NAME] = {**values, "group": AUTOSAVE_GROUP,
+                                  "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            write_presets(presets)
+        except OSError as exc:
+            print(f"[GUI] Could not write the autosave preset: {exc}")
+            return False
+    return True
+
+
+def autosave_form(*values) -> bool:
+    """
+    Inputs: values - the form values in PRESET_FIELDS order.
+    Output: bool - write_autosave's result. Also refreshes FORM_SNAPSHOT.
+    """
+    remember_form(*values)
+    with FORM_SNAPSHOT_LOCK:
+        snap = dict(FORM_SNAPSHOT)
+    return bool(snap) and write_autosave(snap)
+
+
+def autosave_before_load(name: str, *values) -> None:
+    """
+    Inputs: name (str) - the preset just picked in the Load window; values - the form
+    values (preset_inputs) still on the page.
+    Output: None. Saves the form into the autosave group before the picked preset
+    replaces it. Skipped when the pick is the autosave itself (saving first would
+    overwrite the very record being loaded) or no longer exists.
+    """
+    if name and name != AUTOSAVE_NAME and name in load_presets():
+        autosave_form(*values)
+
+
+def autosave_on_exit() -> None:
+    """
+    Inputs: none.
+    Output: None. Writes FORM_SNAPSHOT as the autosave preset, once per process (Quit,
+    signal handler and atexit may all call it). Nothing when the page never sent its form.
+    """
+    global _EXIT_AUTOSAVED
+    if _EXIT_AUTOSAVED:
+        return
+    _EXIT_AUTOSAVED = True
+    with FORM_SNAPSHOT_LOCK:
+        snap = dict(FORM_SNAPSHOT)
+    if snap and write_autosave(snap):
+        print("[GUI] Saved the form as preset 'autosave'.", flush=True)
+
+
+def install_exit_autosave() -> None:
+    """
+    Inputs: none (call from the main thread, before launch).
+    Output: None. Runs autosave_on_exit at a normal exit / Ctrl+C (atexit) and on SIGTERM
+    (run.sh stop), SIGHUP (terminal closed) and SIGBREAK (Windows console closed), then
+    ends the process as that signal would have. A kill -9 or Windows TerminateProcess
+    cannot be caught: nothing is saved then.
+    """
+    atexit.register(autosave_on_exit)
+
+    def handler(signum, frame):
+        """
+        Inputs: signum (int), frame - from the signal module.
+        Output: never returns: autosaves, then exits with 128 + signum.
+        """
+        autosave_on_exit()
+        os._exit(128 + signum)
+
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
 
 
 def preset_names(presets: dict[str, dict]) -> list[str]:
@@ -1670,11 +2227,17 @@ def preset_updates(preset: dict, lang: str = DEFAULT_LANG) -> tuple[list, object
             if value is not None and not needs_login(p["llm"]):
                 box["value"] = bool(value)
             updates.append(box)
+        elif key == "prompt":                 # shown only: always the current protocol
+            updates.append(gr.update(value=default_prompt(lang)))
         elif (value is None or (key == "llm" and value not in LLMS)
                 or (key == "mode" and value not in MODES)):
             updates.append(gr.update())
         elif key in CHIP_FIELDS:
             updates.append(chips_update(value, CHIP_FIELDS[key]))
+        elif key == "docker_versions":        # the docker_rows state takes the rows as they are
+            updates.append(version_rows(value))
+        elif key == "docker_vmode":
+            updates.append(gr.update(value=value if value in VMODES else VMODE_AUTO))
         else:
             updates.append(gr.update(value=value))
     mode = p.get("mode") if p.get("mode") in MODES else NORMAL_MODE
@@ -1798,15 +2361,20 @@ def short_error(exc: BaseException, keep: int = 80) -> str:
     return _LONG_ARG.sub(cut, str(exc))
 
 
-class QueueWriter:
-    """File-like object that forwards everything printed to a queue (and to the real stream)."""
+class RunRouter:
+    """
+    Stands in for sys.stdout / sys.stderr for the whole app: text printed while working
+    for a run (CURRENT_RUN set: the run's thread, its asyncio tasks and asyncio.to_thread
+    calls) goes to that run's live log and run log; everything is also written to the real
+    stream (the console), as before. So several runs can print at the same time without
+    their logs mixing. Other attributes (encoding, fileno, ...) are the real stream's.
+    """
 
-    def __init__(self, events: queue.Queue, original):
+    def __init__(self, original):
         """
-        Inputs: events (queue.Queue) - receives the text; original - stream to tee to (or None).
+        Inputs: original - the real stream (sys.stdout or sys.stderr when installed).
         Output: None.
         """
-        self.events = events
         self.original = original
 
     def write(self, text: str) -> int:
@@ -1815,7 +2383,9 @@ class QueueWriter:
         Output: int - number of characters accepted.
         """
         if text:
-            self.events.put(text)
+            run = CURRENT_RUN.get()
+            if run is not None:
+                run_append(run, text)
             if self.original is not None:
                 try:
                     self.original.write(text)
@@ -1840,6 +2410,88 @@ class QueueWriter:
         Output: bool - always False.
         """
         return False
+
+    def __getattr__(self, name):
+        """Inputs: name (str). Output: the real stream's attribute of that name."""
+        return getattr(self.original, name)
+
+
+def install_run_router() -> None:
+    """
+    Inputs: none.
+    Output: None. Puts a RunRouter in front of sys.stdout and sys.stderr, once (it stays:
+    text printed outside a run only goes to the console, as before).
+    """
+    if not isinstance(sys.stdout, RunRouter):
+        sys.stdout = RunRouter(sys.stdout)
+    if not isinstance(sys.stderr, RunRouter):
+        sys.stderr = RunRouter(sys.stderr)
+
+
+def run_append(run: dict, text: str) -> None:
+    """
+    Inputs: run (dict) - a RUNS entry; text (str) - output it printed.
+    Output: None. Adds the text to its live log (the newest RUN_LOG_KEEP characters are
+    kept) and to its run log file.
+    """
+    with run["lock"]:
+        run["log"] = (run["log"] + text)[-RUN_LOG_KEEP:]
+        run["rev"] += 1
+        run["run_log"].append(text)
+
+
+def set_run_bot(bot) -> None:
+    """
+    Inputs: bot - the session the current run just made (None when it is stopped).
+    Output: None. Stores it in the current run (CURRENT_RUN), so Stop and the history page
+    can find it. Does nothing outside a run.
+    """
+    run = CURRENT_RUN.get()
+    if run is not None:
+        run["bot"] = bot
+
+
+def active_runs() -> list[dict]:
+    """Inputs: none. Output: list[dict] - the runs still going (not done), oldest first."""
+    with RUNS_LOCK:
+        return [r for r in RUNS.values() if not r["done"]]
+
+
+def active_run_ids() -> set[str]:
+    """Inputs: none. Output: set[str] - ids (= run-log ids) of the runs still going."""
+    return {r["id"] for r in active_runs()}
+
+
+def active_session_dirs() -> set[Path]:
+    """
+    Inputs: none.
+    Output: set[Path] - the log folders (resolved) of the sessions of the runs still going.
+    """
+    dirs = set()
+    for r in active_runs():
+        bot = r.get("bot")
+        try:
+            if bot is not None:
+                dirs.add(Path(bot.session_dir).resolve())
+        except Exception:
+            pass
+    return dirs
+
+
+def run_title(task: str | None, project: str | None, lang: str = DEFAULT_LANG) -> str:
+    """
+    Inputs: task (str | None) - the run's task; project (str | None) - its Claude project
+    (a sync-only run has no task); lang (str).
+    Output: str - the live log's title: the task on one line, cut to its first
+    RUN_TITLE_CHARS characters + " and more" when longer; "🔄 sync to <project>" for a
+    sync-only run.
+    """
+    text = " ".join((task or "").split())
+    if not text:
+        return t(lang, "log_sync_task", project=project) if project else "-"
+    if len(text) > RUN_TITLE_CHARS:
+        return text[:RUN_TITLE_CHARS] + t(lang, "run_and_more")
+    return text
 
 
 def make_bot(cfg: dict):
@@ -1887,6 +2539,8 @@ def make_bot(cfg: dict):
         raise ValueError(f"Unknown LLM: {llm!r} (expected one of {list(LLMS)})")
     bot.max_retries = cfg["retries"]
     bot.run_in_docker = bool(cfg.get("docker"))
+    # Runtime version: Manual - {kind: version}, used instead of docker/<lang>-version.txt.
+    bot.docker_versions = dict(cfg.get("docker_versions") or {})
     name = cfg.get("project") or cfg["title"]
     if name:
         bot.chat_title = f"[{bot.__class__.__name__} autobot]: {name}"
@@ -2005,7 +2659,7 @@ async def stop_bot(bot) -> None:
     """
     Inputs: bot - a session. Output: None. Calls bot.stop(), but gives up after
     BOT_STOP_TIMEOUT seconds (closing a browser that died can hang); errors are printed,
-    never raised. Clears JOB["bot"] when it is this bot.
+    never raised. Clears the current run's bot when it is this bot.
     """
     try:
         await asyncio.wait_for(bot.stop(), BOT_STOP_TIMEOUT)
@@ -2013,8 +2667,9 @@ async def stop_bot(bot) -> None:
         print(f"[GUI] The browser did not close within {BOT_STOP_TIMEOUT}s; leaving it.")
     except Exception as exc:
         print(f"[GUI] Error while stopping the bot: {exc}")
-    if JOB.get("bot") is bot:
-        JOB["bot"] = None
+    run = CURRENT_RUN.get()
+    if run is not None and run.get("bot") is bot:
+        run["bot"] = None
 
 
 async def run_job(cfg: dict) -> str:
@@ -2022,10 +2677,9 @@ async def run_job(cfg: dict) -> str:
     Inputs: cfg (dict) - validated form values.
     Output: (ok, message) - ok (bool) whether the run succeeded, message (str) a one-line
     result. prepare_output() first (the root is copied into a separate output folder),
-    then runs the unified pipeline in the output folder: bot.run with the agent picked
-    from the root's visible file types
-    (cfg["kind"]; None = the LLM is asked), cfg["target"] (LaTeX: the main .tex file,
-    else None), the Ignore list (exclude=...) and the Include list (include=...: the
+    then runs the unified pipeline in the output folder: bot.run (no agent is chosen:
+    every file is edited and checked by the agent of its type), the Ignore list
+    (exclude=...) and the Include list (include=...: the
     only files the LLM sees; empty = all). Every file change is kept in the run's file
     history. Always stops the bot (also when cancelled). In Claude project mode the
     files to sync are taken relative to the output folder. The run is guarded: a browser
@@ -2037,13 +2691,13 @@ async def run_job(cfg: dict) -> str:
     ignore = cfg.get("ignore")
     dst = prepare_output(cfg)
     bot = make_bot(cfg)
-    JOB["bot"] = bot
+    set_run_bot(bot)
     try:
         if cfg.get("project"):
             bot.project_sync_root = dst
         ok = await guarded(bot, bot.run(
-            task=cfg["task"], target_filename=cfg["target"], folder_name=dst,
-            agent=cfg["kind"], exclude=ignore, include=cfg.get("include") or None,
+            task=cfg["task"], target_filename=cfg.get("target"), folder_name=dst,
+            exclude=ignore, include=cfg.get("include") or None,
             max_rounds=cfg["rounds"], del_chat_after_finish=cfg["delete_chat"],
         ))
         return bool(ok), t(lang, "done_success" if ok else "done_unresolved")
@@ -2070,7 +2724,7 @@ async def sync_job(cfg: dict) -> str:
     """
     dst = prepare_output(cfg)
     bot = make_bot(cfg)
-    JOB["bot"] = bot
+    set_run_bot(bot)
     bot.chat_title = None                    # history titles it "Project sync: ..."
     exclude, skip_paths = sync_ignores(cfg.get("ignore"), bot.SYNC_SKIP_NAMES)
     # With no patterns, open_project_chat only finds/creates the project; the logged
@@ -2105,7 +2759,8 @@ async def sync_job(cfg: dict) -> str:
 
 def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delete_chat,
               rounds, retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
-              ignore_s=None, include_s=None, docker=False):
+              ignore_s=None, include_s=None, docker=False, docker_vmode=VMODE_AUTO,
+              docker_rows=None):
     """
     Inputs: the form values (str / bool / number); root_s (str) - the Input root folder
     field (the project; Include / Ignore are matched inside it); output_s (str) - the
@@ -2115,20 +2770,21 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
     the error messages (stored as cfg["lang"]); ignore_s (list[str] | str | None) - the
     Ignore chips (None = not given: the agents' own defaults); include_s (list[str] | str
     | None) - the Include chips (empty / None = everything); docker (bool) - the "Run in
-    Docker" box.
+    Docker" box; docker_vmode (str) - its Runtime version switch (VMODE_AUTO /
+    VMODE_MANUAL); docker_rows - the version rows (the docker_rows state).
     Output: (cfg, error) - cfg is a dict for run_job() and error is None, or cfg is None
     and error explains what is wrong. The root is required; a root that does not exist
     yet is created, empty, once every other check passed (a file there is an error);
     the output folder may be the root (in place) or lie outside it, never inside
-    it (the copy would copy itself). cfg["kind"] is the agent picked from the file types
-    the LLM will see in the root (guess_kind with Ignore / Include; None = the LLM is
-    asked) and cfg["target"] the main .tex file for LaTeX (main_tex, relative - the same
-    path in the output folder), else None. A task is always required, except in Claude
+    it (the copy would copy itself). No agent is picked here: during the run every
+    file is edited and checked by the agent of its type. A task is always required, except in Claude
     project mode: there the title field is the project name and is required
     (cfg["project"]), and an empty task means sync only (cfg["sync_only"]), which then
     needs a pattern to sync. cfg["ignore"] is the Ignore list ([] = ignore nothing; None
     when ignore_s is None), cfg["include"] the Include list ([] = everything),
-    cfg["docker"] the Docker box.
+    cfg["docker"] the Docker box, cfg["docker_versions"] the {kind: version} of the
+    Manual rows ({} for Auto, without Docker or with no row filled; a version that is not
+    one, or a language set twice, is an error).
     """
     task, prompt = (task or "").strip(), (prompt or "").strip()
 
@@ -2156,7 +2812,7 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
     if dst != root and root in dst.parents:
         return None, t(lang, "err_output_inside")
     # A root that does not exist yet is created (only now, after every other check
-    # passed) and used as an empty project: the LLM is then asked which files to create.
+    # passed) and used as an empty project: the LLM then creates the files it needs.
     if not root.exists():
         try:
             root.mkdir(parents=True)
@@ -2166,12 +2822,15 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
 
     ignore = None if ignore_s is None else chip_values(ignore_s)
     include = chip_values(include_s)
-    kind = guess_kind(root, ignore, include)
-    target = main_tex(root, ignore, include) if kind == "latex" else None
+    versions = {}
+    if docker and docker_vmode == VMODE_MANUAL:
+        versions, error = versions_from_rows(docker_rows, lang)
+        if error:
+            return None, error
 
     return {
         "llm": llm, "task": task, "root": root, "output": dst,
-        "kind": kind, "target": target, "prompt": prompt,
+        "prompt": prompt,
         "title": (title or "").strip(),
         "login": bool(login) or needs_login(llm), "headless": bool(headless),
         "delete_chat": bool(delete_chat),
@@ -2182,184 +2841,327 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
         "ignore": ignore,
         "include": include,
         "docker": bool(docker),
+        "docker_versions": versions,
         "lang": lang,
     }, None
 
 
-def run_ui(llm, task, root_s, output_s, title, prompt, login, headless, delete_chat,
-           rounds, retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
-           ignore_s=None, ignore_auto=None, include_s=None, docker=False):
+def run_clash(cfg: dict, lang: str = DEFAULT_LANG) -> str | None:
     """
-    Inputs: the form values (as in build_cfg; lang also sets the language of the status
-    line); ignore_auto (list[str] | None) - the Ignore picker's last automatic value:
+    Inputs: cfg (dict) - a validated run (build_cfg); lang (str).
+    Output: str | None - why it cannot start next to the runs already going: another run
+    works in the same output folder (both would edit the same files), or uses the same
+    chat of the same LLM (same title or project name: the same resume token, so both
+    would write into one chat). None when it may start.
+    """
+    name = cfg.get("project") or cfg.get("title")
+    for run in active_runs():
+        other = run["cfg"]
+        if Path(other["output"]) == Path(cfg["output"]):
+            return t(lang, "run_busy_output", path=cfg["output"], title=run["title"])
+        if name and other["llm"] == cfg["llm"] and (other.get("project")
+                                                     or other.get("title")) == name:
+            return t(lang, "run_busy_title", title=run["title"], llm=cfg["llm"], name=name)
+    return None
+
+
+def start_run(llm, task, root_s, output_s, title, prompt, login, headless, delete_chat,
+              rounds, retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
+              ignore_s=None, ignore_auto=None, include_s=None, docker=False,
+              docker_vmode=VMODE_AUTO, docker_rows=None):
+    """
+    Inputs: the form values (as in build_cfg; lang also sets the language of the run's
+    texts); ignore_auto (list[str] | None) - the Ignore picker's last automatic value:
     when the picker still holds it (not edited), the defaults are worked out again from
     the root folder now, so a run started right after typing the root gets its
     languages' list; include_s (list[str] | None) - the Include chips; docker (bool) -
-    the "Run in Docker" box.
-    Output: generator of (log text, status text) - streams the captured console output
-    while the pipeline runs in a background thread, then yields the final result. The
-    whole output and the result are also saved as a run log (RunLog, log/gui_runs/),
-    listed by 📜 Show log.
+    the "Run in Docker" box; docker_vmode (str), docker_rows - its Runtime version
+    switch and version rows (build_cfg).
+    Output: (status text, run ids) - the run is started in a background thread (its own
+    event loop, bot and browser tab) and listed as a live log (run_ids()); other runs may
+    already be going. Refused, with the reason, when the form is not valid or the run
+    clashes with one that is going (run_clash). The whole output and the result are also
+    saved as a run log (RunLog, log/gui_runs/), listed by 📜 Show log.
     """
     if (ignore_s is not None and ignore_auto is not None
             and chip_values(ignore_s) == chip_values(ignore_auto)):
         ignore_s = default_ignore(input_kinds(root_s))
     cfg, error = build_cfg(llm, task, root_s, output_s, title, prompt, login, headless,
                            delete_chat, rounds, retries, mode, sync_s, lang, ignore_s,
-                           include_s, docker)
+                           include_s, docker, docker_vmode, docker_rows)
     if error:
-        yield "", f"⚠️ {error}"
-        return
+        return f"⚠️ {error}", run_ids()
+    clash = run_clash(cfg, lang)
+    if clash:
+        return f"⚠️ {clash}", run_ids()
 
-    if job_running():
-        yield "", t(lang, "already_running")
-        return
-
-    where = f"{llm} ({cfg['kind'] or t(lang, 'agent_auto')})"
+    where = llm
     if cfg["project"]:
         where += t(lang, "where_project", project=cfg["project"], n=len(cfg["sync"]))
     if cfg["docker"]:
         where += t(lang, "where_docker")
-    running = (t(lang, "syncing", n=len(cfg["sync"]), project=cfg["project"])
-               if cfg["sync_only"] else t(lang, "running", where=where))
+    if cfg["docker_versions"]:
+        where += t(lang, "where_versions", versions=", ".join(
+            f"{DOCKER_LABELS.get(k, k)} {v}" for k, v in cfg["docker_versions"].items()))
 
-    events: queue.Queue = queue.Queue()
-    # icon: ✅ success, ⚠️ finished but not resolved, ⏹️ stopped, ❌ error.
-    result = {"msg": "Done.", "icon": "✅"}
+    install_run_router()
+    run_log = RunLog(cfg)
+    run = {"id": run_log.id, "cfg": cfg, "lang": lang, "llm": llm,
+           "title": run_title(cfg["task"], cfg.get("project"), lang), "where": where,
+           "thread": None, "loop": None, "task": None, "bot": None,
+           "stop_requested": None, "abandoned": False, "done": False, "status": "",
+           "started": time.time(), "log": "", "rev": 0, "open": True,
+           "run_log": run_log, "lock": threading.RLock()}
+    run["thread"] = threading.Thread(target=run_worker, args=(run,), daemon=True,
+                                     name=f"run-{run['id']}")
+    with RUNS_LOCK:
+        RUNS[run["id"]] = run
+    run["thread"].start()
+    return t(lang, "run_started", title=run["title"], where=where), run_ids()
 
-    def worker() -> None:
-        """Inputs: none. Output: None. Thread body: runs run_job() on its own event loop."""
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        task_ = loop.create_task(run_job(cfg))
-        JOB["loop"], JOB["task"] = loop, task_
+
+def run_worker(run: dict) -> None:
+    """
+    Inputs: run (dict) - a RUNS entry.
+    Output: None. Thread body: marks the thread as working for the run (CURRENT_RUN, so
+    its output goes to the run's own log), runs run_job() on its own event loop and
+    records how it ended (finish_run): ✅ success, ⚠️ finished but not resolved,
+    ⏹️ stopped, ❌ error.
+    """
+    CURRENT_RUN.set(run)
+    lang = run["lang"]
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    task_ = loop.create_task(run_job(run["cfg"]))
+    run["loop"], run["task"] = loop, task_
+    # Start from failure: if anything below raises before a branch sets the result
+    # (e.g. printing on a full disk), the run must not be reported as a success.
+    icon, msg = "❌", t(lang, "failed", exc="the run ended without a result")
+    try:
+        ok, msg = loop.run_until_complete(task_)
+        icon = "✅" if ok else "⚠️"
+    except asyncio.CancelledError:
+        icon, msg = "⏹️", t(lang, "stopped")
+    except BrowserGone as exc:
+        icon, msg = "⏹️", t(lang, "browser_gone", reason=exc)
+    except Exception as exc:
+        icon, msg = "❌", t(lang, "failed", exc=short_error(exc))
+        # The traceback with a shortened message: Playwright's call log would
+        # otherwise repeat the whole prompt (every pasted file) twice.
+        kind = type(exc).__qualname__
+        if type(exc).__module__ != "builtins":
+            kind = f"{type(exc).__module__}.{kind}"
         try:
-            ok, result["msg"] = loop.run_until_complete(task_)
-            result["icon"] = "✅" if ok else "⚠️"
-        except asyncio.CancelledError:
-            result["msg"], result["icon"] = t(lang, "stopped"), "⏹️"
-        except BrowserGone as exc:
-            result["msg"], result["icon"] = t(lang, "browser_gone", reason=exc), "⏹️"
-        except Exception as exc:
-            # The traceback with a shortened message: Playwright's call log would
-            # otherwise repeat the whole prompt (every pasted file) twice.
-            kind = type(exc).__qualname__
-            if type(exc).__module__ != "builtins":
-                kind = f"{type(exc).__module__}.{kind}"
             print("Traceback (most recent call last):\n"
                   + "".join(traceback.format_tb(exc.__traceback__))
                   + f"{kind}: {short_error(exc)}", file=sys.stderr)
-            result["msg"], result["icon"] = t(lang, "failed", exc=short_error(exc)), "❌"
-        finally:
-            try:
-                loop.run_until_complete(loop.shutdown_asyncgens())
-            except Exception:
-                pass
-            loop.close()
-            if JOB["thread"] is threading.current_thread():   # not after a forced stop
-                JOB["loop"] = JOB["task"] = None
-
-    run_log = RunLog(cfg)
-    old_out, old_err = sys.stdout, sys.stderr
-    sys.stdout = QueueWriter(events, old_out)
-    sys.stderr = QueueWriter(events, old_err)
-    thread = threading.Thread(target=worker, daemon=True)
-    JOB.update(thread=thread, loop=None, task=None, bot=None,
-               stop_requested=None, abandoned=None, run_log=run_log.id)
-    log = ""
-    try:
-        thread.start()
-        yield "", running
-        while (thread.is_alive() or not events.empty()) and JOB["abandoned"] is not thread:
-            chunk = ""
-            try:
-                while True:
-                    chunk += events.get_nowait()
-            except queue.Empty:
-                pass
-            if chunk:
-                run_log.append(chunk)
-                log = (log + chunk)[-200_000:]
-                yield log, running
-            time.sleep(0.4)
+        except Exception:                 # e.g. disk full: logging must not change the result
+            pass
     finally:
-        sys.stdout, sys.stderr = old_out, old_err
-        if JOB["abandoned"] is thread:            # forced stop: free the GUI for a new run
-            JOB.update(thread=None, loop=None, task=None, bot=None)
-            result["msg"], result["icon"] = t(lang, "stopped_forced"), "⏹️"
-            run_log.finish("stopped", f"{result['icon']} {result['msg']}")
-        elif thread.is_alive():                   # the page went away mid-run
-            run_log.finish("detached", f"⏹️ {t(lang, 'log_detached')}")
-        else:
-            run_log.finish(ICON_STATUS.get(result["icon"], "failed"),
-                           f"{result['icon']} {result['msg']}")
-    yield log, f"{result['icon']} {result['msg']}"
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        loop.close()
+        run["loop"] = run["task"] = None
+        finish_run(run, icon, msg)
+
+
+def finish_run(run: dict, icon: str, msg: str) -> None:
+    """
+    Inputs: run (dict); icon (str) - "✅", "⚠️", "⏹️" or "❌"; msg (str) - the result.
+    Output: None. Marks the run done with that result (shown in its panel's title row),
+    adds it to the live log and closes its run log. Only the first call counts (a forced
+    stop finishes a run before its thread ends).
+    """
+    line = f"{icon} {msg}"
+    with run["lock"]:
+        if run["done"]:
+            return
+        run["done"], run["status"] = True, line
+        run["log"] = (run["log"] + f"\n[GUI] {line}\n")[-RUN_LOG_KEEP:]
+        run["rev"] += 1
+    try:
+        run["run_log"].finish(ICON_STATUS.get(icon, "failed"), line)
+    except Exception:                     # the panel already shows the result
+        pass
 
 
 def job_running() -> bool:
     """
-    Inputs: none. Output: bool - True while a run's worker thread is alive and has not
-    been given up on by a forced stop (an abandoned thread no longer blocks new runs).
+    Inputs: none. Output: bool - True while at least one run is going (a run given up on
+    by a forced stop no longer counts).
     """
-    thread = JOB["thread"]
-    return thread is not None and thread.is_alive() and JOB["abandoned"] is not thread
+    return bool(active_runs())
 
 
-def force_stop(thread: threading.Thread | None = None) -> None:
+def force_stop_run(run: dict) -> None:
     """
-    Inputs: thread (Thread | None) - act only while this is still the running job's
-    thread (the delayed check after Stop); None = whatever runs now (Stop pressed twice).
+    Inputs: run (dict) - a RUNS entry.
     Output: None. For a run that ignores Stop - stuck in a blocking call, or waiting on a
-    browser that no longer answers: cancels its task again, terminates the Chrome the bot
-    started (so its pending browser calls fail) and marks the thread abandoned, so
-    run_ui stops waiting, shows "Stopped (forced)" and a new run can start. The old
-    thread ends by itself once its blocking call returns.
+    browser that no longer answers: cancels its task again, terminates the Chrome its bot
+    started when no other run works in that Chrome (bot.chrome_in_use_by_others: a shared
+    Chrome is left alone, so the other runs go on), and finishes the run as "Stopped
+    (forced)", so its panel shows the end and its output folder is free again. The old
+    thread ends by itself once its blocking call returns. Nothing for a finished run.
     """
-    current = JOB["thread"]
-    if (current is None or not current.is_alive() or JOB["abandoned"] is current
-            or (thread is not None and current is not thread)):
+    if run["done"]:
         return
-    print("\n[GUI] The run did not stop in time - closing its browser and abandoning it.")
-    loop, task, bot = JOB["loop"], JOB["task"], JOB["bot"]
+    run_append(run, "\n[GUI] The run did not stop in time - closing its browser and "
+                    "abandoning it.\n")
+    loop, task, bot = run.get("loop"), run.get("task"), run.get("bot")
     if loop is not None and task is not None:
         try:
             loop.call_soon_threadsafe(task.cancel)
         except RuntimeError:
             pass
+    shared = False
+    try:
+        shared = bool(bot is not None and bot.chrome_in_use_by_others())
+    except Exception:
+        pass
     proc = getattr(bot, "chrome_process", None)
-    if proc is not None and proc.poll() is None:
+    if proc is not None and not shared and proc.poll() is None:
         try:
             proc.terminate()
         except Exception:
             pass
-    JOB["abandoned"] = current
+    run["abandoned"] = True
+    finish_run(run, "⏹️", t(run["lang"], "stopped_forced"))
 
 
-def stop_ui(lang: str = DEFAULT_LANG) -> str:
+def stop_run(run_id: str, lang: str = DEFAULT_LANG) -> str:
     """
-    Inputs: lang (str) - language of the status text.
-    Output: str - status text. First press: cancels the running pipeline (the bot is shut
-    down by run_job()) and, if the run is still going STOP_FORCE_AFTER seconds later,
-    force-stops it (force_stop). Pressing Stop again while it is stopping forces it at
-    once. Works the same when the run's browser window was closed or crashed.
+    Inputs: run_id (str) - a RUNS id; lang (str) - language of the status text.
+    Output: str - status text. First press: cancels that run (its bot is shut down by
+    run_job()) and, if it is still going STOP_FORCE_AFTER seconds later, force-stops it
+    (force_stop_run). Pressing Stop again while it is stopping forces it at once. The
+    other runs are not touched.
     """
-    thread = JOB["thread"]
-    if not job_running():
+    run = RUNS.get(run_id)
+    if run is None or run["done"]:
         return t(lang, "nothing_running")
-    if JOB["stop_requested"] is not None:     # second press: do not wait any longer
-        force_stop()
+    if run["stop_requested"] is not None:     # second press: do not wait any longer
+        force_stop_run(run)
         return t(lang, "stop_forcing")
-    JOB["stop_requested"] = time.monotonic()
-    loop, task = JOB["loop"], JOB["task"]
+    run["stop_requested"] = time.monotonic()
+    loop, task = run.get("loop"), run.get("task")
     if loop is not None and task is not None:
         try:
             loop.call_soon_threadsafe(task.cancel)
         except RuntimeError:                  # the loop just closed: the run is ending
             pass
-    timer = threading.Timer(STOP_FORCE_AFTER, force_stop, args=(thread,))
+    timer = threading.Timer(STOP_FORCE_AFTER, force_stop_run, args=(run,))
     timer.daemon = True
     timer.start()
     return t(lang, "stopping")
+
+
+def stop_ui(lang: str = DEFAULT_LANG) -> str:
+    """
+    Inputs: lang (str) - language of the status text.
+    Output: str - status text. The form's Stop: stops every run going (stop_run for each;
+    pressed again, it forces them). Each live log also has its own Stop.
+    """
+    runs = active_runs()
+    if not runs:
+        return t(lang, "nothing_running")
+    for run in runs:
+        stop_run(run["id"], lang)
+    return t(lang, "stopping_all", n=len(runs))
+
+
+def run_ids() -> list[str]:
+    """Inputs: none. Output: list[str] - ids of the runs listed as live logs, newest first."""
+    with RUNS_LOCK:
+        return sorted(RUNS, key=lambda rid: RUNS[rid]["started"], reverse=True)
+
+
+def sync_run_ids(current):
+    """
+    Inputs: current (list[str] | None) - the ids this page lists now.
+    Output: the new id list when runs were started or removed elsewhere (another tab, or
+    before the page was reloaded), so the live logs are re-drawn; otherwise nothing
+    changes (gr.skip, or the same list on a Gradio without it).
+    """
+    ids = run_ids()
+    if ids == list(current or []):
+        skip = getattr(gr, "skip", None)
+        return skip() if skip else current
+    return ids
+
+
+def dismiss_run(run_id: str) -> list[str]:
+    """
+    Inputs: run_id (str).
+    Output: list[str] - the new id list. Removes a FINISHED run from the live logs (its
+    run log stays on 📜 Show log); a run still going is kept.
+    """
+    with RUNS_LOCK:
+        run = RUNS.get(run_id)
+        if run is not None and run["done"]:
+            del RUNS[run_id]
+    return run_ids()
+
+
+def run_log_text(run: dict) -> str:
+    """Inputs: run (dict). Output: str - its live log as shown (newest RUN_LOG_KEEP chars)."""
+    with run["lock"]:
+        return run["log"]
+
+
+def run_head_text(run: dict, lang: str = DEFAULT_LANG) -> str:
+    """
+    Inputs: run (dict); lang (str).
+    Output: str - the markdown of its panel's title row: the title (run_title), where it
+    runs (LLM, project, Docker), its state (⏳ running… or the result line) and how long
+    it has been running / it ran.
+    """
+    with run["lock"]:
+        done, status = run["done"], run["status"]
+    state = status if done else t(lang, "log_running")
+    seconds = (run["run_log"].meta.get("seconds") if done else None)
+    if seconds is None:
+        seconds = time.time() - run["started"]
+    return f"**{run['title']}** · {run['where']} · {state} · {fmt_duration(seconds)}"
+
+
+def run_tick(run_id: str, lang: str, seen: dict):
+    """
+    Inputs: run_id (str); lang (str); seen (dict) - {"rev"}: what this panel shows now.
+    Output: (log box, title row, Stop, ✕, timer) updates for one panel: the log only when
+    it changed and the panel is open, the title every time (the time counts up), Stop
+    hidden and ✕ shown once the run ended, and the timer switched off then.
+    """
+    run = RUNS.get(run_id)
+    if run is None:
+        return gr.update(), gr.update(), gr.update(), gr.update(), gr.Timer(active=False)
+    box = gr.update()
+    if run["open"] and run["rev"] != seen.get("rev"):
+        with run["lock"]:
+            seen["rev"], text = run["rev"], run["log"]
+        box = gr.update(value=text)
+    done = run["done"]
+    return (box, run_head_text(run, lang), gr.update(visible=not done),
+            gr.update(visible=done), gr.Timer(active=not done))
+
+
+def toggle_run(run_id: str, seen: dict):
+    """
+    Inputs: run_id (str); seen (dict) - the panel's {"rev"}.
+    Output: (arrow, log section, log box) updates: folds or unfolds the run's log. The
+    choice is kept with the run, so a re-drawn panel stays as it was; an unfolded log
+    gets the newest text at once.
+    """
+    run = RUNS.get(run_id)
+    if run is None:
+        return gr.update(), gr.update(), gr.update()
+    run["open"] = not run["open"]
+    if not run["open"]:
+        return gr.update(value="▸"), gr.update(visible=False), gr.update()
+    with run["lock"]:
+        seen["rev"], text = run["rev"], run["log"]
+    return gr.update(value="▾"), gr.update(visible=True), gr.update(value=text)
 
 
 # ===========================================================================
@@ -2421,14 +3223,18 @@ def quit_app() -> None:
     page still gets its answer. run.sh then removes its pid / port files.
     """
     print("[GUI] Quit requested.", flush=True)
-    thread = JOB["thread"]
-    if job_running():
-        print("[GUI] Quit: stopping the run in progress...")
+    runs = active_runs()
+    if runs:
+        print(f"[GUI] Quit: stopping {len(runs)} run(s) in progress...")
         stop_ui()
-        thread.join(QUIT_WAIT)
-        if thread.is_alive():
-            force_stop()
-            thread.join(3)
+        deadline = time.monotonic() + QUIT_WAIT
+        for run in runs:
+            run["thread"].join(max(0.0, deadline - time.monotonic()))
+        for run in runs:
+            if run["thread"].is_alive():
+                force_stop_run(run)
+                run["thread"].join(3)
+    autosave_on_exit()
     closed = close_bot_browsers()
     print(f"[GUI] Quit: closed {closed} bot Chrome window(s); shutting down.")
     timer = threading.Timer(QUIT_EXIT_DELAY, os._exit, args=(0,))
@@ -2446,85 +3252,156 @@ def quit_ui() -> dict:
     return gr.update(visible=False)
 
 
-def _same_chat(saved_url: str, current_url: str) -> bool:
+async def _delete_in_tab(bot, urls: list[str]) -> dict[str, tuple[str, str]]:
     """
-    Inputs: saved_url (str) - chat URL from meta.json; current_url (str) - where the
-    browser ended up after opening it.
-    Output: bool - True if both have the same path (the chat still exists); False when
-    the site redirected elsewhere (e.g. to its home page because the chat is gone).
+    Inputs: bot - a session whose page is its own tab; urls (list[str]) - the chat URLs
+    of ONE saved session, deleted one after the other in that tab.
+    Output: dict[str, tuple[str, str]] - url -> (CHAT_DELETED, "") or (CHAT_ERROR,
+    detail). Each URL is opened with the session's own check (bot._goto_and_check:
+    waits CHECK_REDIRECT_TIMEOUT_MS, then compares the path); a URL that redirects
+    elsewhere is "chat not found". A failing URL is recorded and the next one is tried.
+    Never raises.
     """
-    return urlparse(saved_url).path.rstrip("/") == urlparse(current_url).path.rstrip("/")
+    results: dict[str, tuple[str, str]] = {}
+    for url in urls:
+        try:
+            if not await bot._goto_and_check(url):
+                results[url] = (CHAT_ERROR, f"chat not found: the saved URL now "
+                                            f"opens {bot.page.url}")
+                continue
+            await bot.delete_current_chat_from_recents()
+            results[url] = (CHAT_DELETED, "")
+        except Exception as exc:
+            results[url] = (CHAT_ERROR, str(exc) or exc.__class__.__name__)
+    return results
 
 
-async def delete_remote_chats(llm: str, urls: list[str], login: bool,
+async def _tab_bot(parent, cfg: dict):
+    """
+    Inputs: parent - a started session (its browser is open); cfg (dict) - make_bot
+    values for the same LLM.
+    Output: a new session of that LLM that works in a NEW TAB of parent's browser: it
+    shares parent's browser and context (it starts no browser of its own) and gets
+    focus emulation, so its clicks work while the tab is in the background. Close it
+    with _close_tab_bot, never with stop() (that would close the shared browser).
+    """
+    bot = make_bot(cfg)
+    try:                                     # its reserved log folder is never used
+        Path(bot.session_dir).rmdir()
+    except OSError:
+        pass
+    bot.browser, bot.context = parent.browser, parent.context
+    bot.page = await parent.context.new_page()
+    await bot._focus_page(parent.context, bot.page)
+    return bot
+
+
+async def _close_tab_bot(bot) -> None:
+    """Inputs: bot - a session made by _tab_bot. Output: None. Closes its tab only."""
+    bot.running = False
+    try:
+        if bot.page is not None and not bot.page.is_closed():
+            await bot.page.close()
+    except Exception:
+        pass
+    bot.page = bot.browser = bot.context = None
+
+
+async def delete_remote_chats(llm: str, groups: list[list[str]], login: bool,
                               headless: bool) -> dict[str, tuple[str, str]]:
     """
-    Inputs: llm (str) - "ChatGPT", "Claude", "Gemini" or "DeepSeek"; urls (list[str]) -
-    chat URLs saved in meta.json (duplicates are visited once); login, headless (bool) -
-    same meaning as in the run form (the login is forced on for a LOGIN_REQUIRED LLM).
+    Inputs: llm (str) - "ChatGPT", "Claude", "Gemini" or "DeepSeek"; groups
+    (list[list[str]]) - the chat URLs to delete, one list per saved session (a URL that
+    is in an earlier list is skipped); login, headless (bool) - same meaning as in the
+    run form (the login is forced on for a LOGIN_REQUIRED LLM).
     Output: dict[str, tuple[str, str]] - url -> (state, detail), state one of
       CHAT_DELETED - the chat was deleted (detail "")
       CHAT_ERROR   - it was not deleted; detail is the error text (a saved URL that
                      redirects elsewhere is reported as "chat not found ...")
-    Starts ONE bot (one browser window), visits each URL in turn, deletes the open chat
-    from Recents and closes the browser at the end. A failing URL is recorded and the
-    rest of the batch continues; if the browser cannot be started, every URL gets
-    CHAT_ERROR with that reason.
+    Starts ONE browser and gives every session its own tab (the first session uses the
+    bot's own tab, the others _tab_bot), so all the sessions are deleted AT THE SAME
+    TIME; inside one tab its chats go one after the other (_delete_in_tab). At most
+    DELETE_TABS_MAX tabs work at once, the rest wait for a free slot. Each tab is closed
+    when its session is done, the browser at the end. If the browser cannot be started,
+    every URL gets CHAT_ERROR with that reason.
     """
+    seen: set[str] = set()
+    work: list[list[str]] = []
+    for urls in groups:
+        mine = [u for u in dict.fromkeys(urls) if u and u not in seen]
+        seen.update(mine)
+        if mine:
+            work.append(mine)
     results: dict[str, tuple[str, str]] = {}
-    unique = list(dict.fromkeys(urls))
-    if not unique:
+    if not work:
         return results
 
-    bot = None
+    cfg = {"llm": llm, "prompt": "", "login": login, "headless": headless,
+           "retries": 0, "title": ""}
     try:
-        bot = make_bot({"llm": llm, "prompt": "", "login": login, "headless": headless,
-                        "retries": 0, "title": ""})
-        await bot._initialize_provider()
+        bot = make_bot(cfg)
     except Exception as exc:
-        for url in unique:
-            results[url] = (CHAT_ERROR, f"could not start the browser: {exc}")
-        unique = []
-
+        return {u: (CHAT_ERROR, f"could not start the browser: {exc}")
+                for urls in work for u in urls}
     try:
-        for url in unique:
-            try:
-                await bot.page.goto(url, wait_until="domcontentloaded")
-                await bot.page.wait_for_timeout(2000)
-                if not _same_chat(url, bot.page.url):
-                    results[url] = (CHAT_ERROR, f"chat not found: the saved URL now "
-                                                f"opens {bot.page.url}")
-                    continue
-                await bot.delete_current_chat_from_recents()
-                results[url] = (CHAT_DELETED, "")
-            except Exception as exc:
-                results[url] = (CHAT_ERROR, str(exc) or exc.__class__.__name__)
+        try:
+            await bot._initialize_provider()
+        except Exception as exc:
+            return {u: (CHAT_ERROR, f"could not start the browser: {exc}")
+                    for urls in work for u in urls}
+
+        if len(work) > 1:
+            print(f"[GUI] Deleting the chats of {len(work)} sessions, one tab each "
+                  f"(at most {DELETE_TABS_MAX} at a time).")
+        slots = asyncio.Semaphore(DELETE_TABS_MAX)
+        own_tab_used = False
+
+        async def one(urls: list[str]) -> dict[str, tuple[str, str]]:
+            """
+            Inputs: urls (list[str]) - one session's chats.
+            Output: dict - _delete_in_tab's result, in the bot's own tab (the first
+            session to get a slot) or in a new tab (_tab_bot), closed afterwards.
+            """
+            nonlocal own_tab_used
+            async with slots:
+                if not own_tab_used:
+                    own_tab_used = True
+                    return await _delete_in_tab(bot, urls)
+                try:
+                    tab = await _tab_bot(bot, cfg)
+                except Exception as exc:
+                    return {u: (CHAT_ERROR, f"could not open a tab: {exc}") for u in urls}
+                try:
+                    return await _delete_in_tab(tab, urls)
+                finally:
+                    await _close_tab_bot(tab)
+
+        for part in await asyncio.gather(*(one(urls) for urls in work)):
+            results.update(part)
     finally:
-        if bot is not None:
-            try:
-                await bot.stop()
-            except Exception as exc:
-                print(f"[GUI] Error while stopping the bot: {exc}")
+        try:
+            await bot.stop()
+        except Exception as exc:
+            print(f"[GUI] Error while stopping the bot: {exc}")
     return results
 
 
-def remove_session_logs(session: dict, marker: str) -> None:
+def remove_session_logs(session: dict, session_cls) -> None:
     """
-    Inputs: session (dict) - an entry of load_sessions(); marker (str) - the LLM's
-    CHAT_URL_MARKERS entry ("/c/", "/chat/", "/app/" or "/chat/s/").
-    Output: None. Deletes log/<session>/ and, if its urlid matches this chat, the
-    log/<chat title>/ resume token, so the deleted chat is never resumed by mistake.
-    Nothing outside LOG_ROOT is touched.
+    Inputs: session (dict) - an entry of load_sessions(); session_cls (type) - the LLM's
+    session class (session_class), which reads the chat id from a URL.
+    Output: None. Deletes log/<session>/ and, if its chat id (session_cls.chat_id_from_url)
+    matches the log/<chat title>/ resume token's "urlid", that token too, so the deleted
+    chat is never resumed by mistake. Nothing outside LOG_ROOT is touched.
     """
     root = LOG_ROOT.resolve()
     session_dir = Path(session["dir"]).resolve()
     if root in session_dir.parents:
         shutil.rmtree(session_dir, ignore_errors=True)
 
-    url = session.get("url") or ""
-    if marker not in url:
+    urlid = session_cls.chat_id_from_url(session.get("url"))
+    if not urlid:
         return
-    urlid = url.split(marker, 1)[1].split("/", 1)[0].split("?", 1)[0]
     try:
         token_dir = (LOG_ROOT / str(session["title"])).resolve()
         meta = token_dir / "meta.json"
@@ -2541,8 +3418,12 @@ def delete_sessions(sessions, login, headless, force) -> str:
     same LLM); login, headless (bool) - browser settings from the run form; force (bool) -
     remove a log even if its remote chat could not be deleted.
     Output: str - status message, one line per session. All remote chats are deleted in ONE
-    browser window (delete_remote_chats), then each session's local log is removed unless its
-    remote delete failed (also when the chat could not be found) and force is off.
+    browser window, one tab per session, the sessions at the same time
+    (delete_remote_chats) - for each session EVERY chat its run used
+    (session["urls"]: a chat that was full was replaced by a new one), not only the last
+    one - then each session's local log is removed unless one of its remote deletes failed
+    (also when a chat could not be found) and force is off. Which URLs are chats of this
+    LLM is decided by its session class (is_chat_url).
     Project-sync entries have no chat: only their log folder is removed, no browser is
     opened for them and the project's remote files are never touched.
     """
@@ -2552,36 +3433,47 @@ def delete_sessions(sessions, login, headless, force) -> str:
         return "⚠️ A run is in progress - wait for it to finish (or press Stop) before deleting."
 
     llm = sessions[0]["llm"]
-    marker = CHAT_URL_MARKERS[llm]
-    urls = [s["url"] for s in sessions
-            if s.get("kind") != "sync" and marker in (s.get("url") or "")]
+    session_cls = session_class(llm)
+
+    def chats(s: dict) -> list[str]:
+        """Inputs: s (dict) - a session. Output: list[str] - its chat URLs of this LLM."""
+        if s.get("kind") == "sync":
+            return []
+        return [u for u in dict.fromkeys([*(s.get("urls") or []), s.get("url") or ""])
+                if session_cls.is_chat_url(u)]
+
+    groups = [chats(s) for s in sessions]       # one browser tab per session
+    urls = list(dict.fromkeys(u for g in groups for u in g))
 
     results: dict[str, tuple[str, str]] = {}
     if urls:
         try:
-            results = asyncio.run(delete_remote_chats(llm, urls, login, headless))
+            results = asyncio.run(delete_remote_chats(llm, groups, login, headless))
         except Exception as exc:  # e.g. the event loop itself failed
             results = {u: (CHAT_ERROR, str(exc)) for u in urls}
 
     lines = []
     for s in sessions:
-        url = s.get("url") or ""
-        state, detail = results.get(url, (CHAT_ERROR, "not attempted"))
+        mine = chats(s)
+        failed = [(u, results.get(u, (CHAT_ERROR, "not attempted"))[1]) for u in mine
+                  if results.get(u, (CHAT_ERROR, ""))[0] != CHAT_DELETED]
+        detail = "; ".join(f"{u}: {d}" if len(mine) > 1 else d for u, d in failed)
+        what = f"{len(mine)} {llm} chats" if len(mine) > 1 else f"{llm} chat"
         if s.get("kind") == "sync":
             note = "project-sync log removed (the project's files were not touched)"
-        elif marker not in url:
+        elif not mine:
             note = "no chat URL was saved for this session, so only the log was removed"
-        elif state == CHAT_DELETED:
-            note = f"the {llm} chat was deleted"
+        elif not failed:
+            note = f"the {what} {'were' if len(mine) > 1 else 'was'} deleted"
         elif not force:
-            lines.append(f"❌ **{s['title']}**: could not delete the {llm} chat "
-                         f"({detail}). The log was kept - tick the checkbox below "
-                         "to remove it anyway.")
+            which = (f"{len(failed)} of its {what}" if len(mine) > 1 else f"the {what}")
+            lines.append(f"❌ **{s['title']}**: could not delete {which} ({detail}). "
+                         "The log was kept - tick the checkbox below to remove it anyway.")
             continue
         else:
-            note = (f"the {llm} chat could NOT be deleted ({detail}); "
-                    "the log was removed anyway")
-        remove_session_logs(s, marker)
+            which = (f"{len(failed)} of its {what}" if len(mine) > 1 else f"the {what}")
+            note = f"{which} could NOT be deleted ({detail}); the log was removed anyway"
+        remove_session_logs(s, session_cls)
         lines.append(f"🗑️ Deleted **{s['title']}**: {note}.")
     return "\n\n".join(lines)
 
@@ -2655,7 +3547,7 @@ def session_chat(session: dict, messages_format: bool) -> list:
     """
     Inputs: session (dict) - a load_sessions() entry; messages_format (bool).
     Output: list - chat messages to show: for a project sync, one assistant bubble with
-    its summary first; then the session's history.json rounds (if any).
+    its summary first; then the session's history.jsonl rounds (if any).
     """
     chat = []
     if session.get("kind") == "sync":
@@ -2679,6 +3571,7 @@ def build_ui() -> gr.Blocks:
     chatbot, messages_format = make_chatbot()
     lang0 = load_lang()
     ignore0 = default_ignore()
+    font_size0, font_style0 = load_font()
 
     def T(key: str, **kw) -> str:
         """Inputs: key (str), kw - placeholders. Output: str - key's text in the start language."""
@@ -2697,7 +3590,10 @@ def build_ui() -> gr.Blocks:
     with gr.Blocks(title="LLM Agent Console") as demo:
         # Styles injected as a hidden HTML block: works on every Gradio version (Gradio 6
         # moved Blocks(css=...) to launch()).
-        gr.HTML(f"<style>{APP_CSS}{PRESET_MODAL_CSS}{LANG_CSS}</style>", elem_id="console-css")
+        gr.HTML(f"<style>{APP_CSS}{PRESET_MODAL_CSS}{LANG_CSS}{SETTINGS_CSS}{DOCKER_CSS}</style>",
+                elem_id="console-css")
+        # The font picked in ⚙️ Settings, for the whole page (re-written when it changes).
+        font_css = gr.HTML(app_font_css(font_size0, font_style0), elem_id="font-css")
 
         sessions_state = gr.State([])
         llm_state = gr.State("ChatGPT")
@@ -2711,15 +3607,33 @@ def build_ui() -> gr.Blocks:
         preset_switch = gr.State(False)  # loading a preset just flipped the card to project mode
         last_preset = gr.State("")       # name of the preset loaded (or saved) last
         preset_view = gr.State(None)     # the Load window's groups (preset_view_data)
+        preset_pending = gr.State([])    # the preset whose ✕ was clicked (awaits Confirm)
+        preset_move_name = gr.State("")  # the preset the Move window moves
         logs_state = gr.State([])        # run logs listed on the 📜 Show log page
         log_open_state = gr.State(None)  # id of the run log opened in its viewer
+        runs_ids = gr.State([])          # ids of the runs listed as live logs (newest first)
+        docker_rows = gr.State(version_rows([]))   # Runtime version rows [kind, version, done]
+        docker_rows_view = gr.State(0)   # +1 = re-draw the version rows (not on every key)
 
         # ---------------- top bar: language picker on the right ----------------
         with gr.Row(equal_height=True, elem_id="top-bar"):
             with gr.Column(scale=1):
                 pass
+            settings_btn = gr.Button(T("settings"), size="sm", scale=0, min_width=120,
+                                     elem_id="settings-btn")
+        settings_open = gr.State(False)
+        # Opened by ⚙️ Settings: language and font of the whole page, all remembered.
+        with gr.Column(visible=False, elem_id="settings-panel",
+                       variant="panel") as settings_panel:
+            settings_head_md = gr.Markdown(T("settings_head"))
             lang_in = gr.Dropdown(LANG_CHOICES, value=lang0, label=T("lang_label"),
-                                  scale=0, min_width=150, interactive=True, elem_id="lang-pick")
+                                  interactive=True)
+            font_size_in = gr.Slider(minimum=FONT_SIZES[0], maximum=FONT_SIZES[2], step=1,
+                                     value=font_size0, label=T("font_size"))
+            font_style_in = gr.Dropdown(font_style_choices(lang0), value=font_style0,
+                                        label=T("font_style"), interactive=True)
+            font_note_md = gr.Markdown(T("font_note", dir=FONTS_DIR))
+            settings_close = gr.Button(T("close"), size="sm")
 
         with gr.Row(equal_height=False):
             # ---------------- left bar ----------------
@@ -2824,24 +3738,139 @@ def build_ui() -> gr.Blocks:
                         with gr.Row():
                             prompt_btn = gr.Button("▾", size="sm", scale=0, min_width=44)
                             with gr.Column(visible=True) as prompt_box:
+                                # Shown only: the protocol sent when a chat starts.
                                 prompt_in = gr.Textbox(label=T("prompt"), lines=PROMPT_LINES,
-                                                       max_lines=20, value=default_prompt(lang0))
-                                reset_btn = gr.Button(T("reset_prompt"), size="sm")
-                    with gr.Row():
-                        # "Login to LLM": the form starts on ChatGPT, which may run without
-                        # it; on_llm_login locks it on for the LOGIN_REQUIRED LLMs.
-                        login_in = gr.Checkbox(value=True, label=T("login"))
-                        headless_in = gr.Checkbox(value=False, label=T("headless"))
-                        delete_in = gr.Checkbox(value=False, label=T("delete_chat"))
-                        docker_in = gr.Checkbox(value=False, label=T("docker"))
-                        rounds_in = gr.Number(value=3, precision=0, minimum=1, label=T("rounds"))
-                        retries_in = gr.Number(value=6, precision=0, minimum=0, label=T("retries"))
+                                                       max_lines=20, value=default_prompt(lang0),
+                                                       interactive=False)
+                    # Options: Max rounds, Retries and the browser boxes on the left; the
+                    # whole right part is Docker: "Run in Docker", under it (when ticked) the
+                    # Runtime version switch and, for Manual, one row per language.
+                    with gr.Row(equal_height=False, elem_id="options-row"):
+                        with gr.Column(scale=3, min_width=360):
+                            with gr.Row(equal_height=True):
+                                rounds_in = gr.Number(value=3, precision=0, minimum=1,
+                                                      label=T("rounds"), min_width=90)
+                                retries_in = gr.Number(value=6, precision=0, minimum=0,
+                                                       label=T("retries"), min_width=90)
+                                # "Login to LLM": the form starts on ChatGPT, which may run
+                                # without it; on_llm_login locks it on for LOGIN_REQUIRED LLMs.
+                                login_in = gr.Checkbox(value=True, label=T("login"))
+                                headless_in = gr.Checkbox(value=False, label=T("headless"))
+                                delete_in = gr.Checkbox(value=False, label=T("delete_chat"))
+                        with gr.Column(scale=2, min_width=300, elem_id="docker-box"):
+                            docker_in = gr.Checkbox(value=False, label=T("docker"))
+                            docker_vmode_in = gr.Radio(vmode_choices(lang0), value=VMODE_AUTO,
+                                                       label=T("docker_vmode"), visible=False,
+                                                       elem_id="docker-vmode")
+                            with gr.Column(visible=False, elem_id="docker-versions") as docker_ver_box:
+                                # One row per language: language, version and ✓ (adds the
+                                # row, opens a new one) or ✕ (removes a done row). Re-drawn
+                                # only on ✓ / ✕, a loaded preset and a language change, so
+                                # typing never loses the focus.
+                                @gr.render(inputs=[docker_rows, lang_in],
+                                           triggers=[docker_rows_view.change, lang_in.change,
+                                                     demo.load])
+                                def render_versions(rows, lang):
+                                    """
+                                    Inputs: rows - the docker_rows state; lang (str).
+                                    Output: None. Builds the version rows (version_rows):
+                                    the first one with labels, a done row locked with a ✕.
+                                    """
+                                    for i, (kind, ver, done) in enumerate(version_rows(rows)):
+                                        with gr.Row(elem_classes=["docker-ver-row"]):
+                                            pick = gr.Dropdown(
+                                                version_lang_choices(), value=kind,
+                                                label=t(lang, "ver_lang"), show_label=i == 0,
+                                                interactive=not done, scale=3, min_width=120)
+                                            text = gr.Textbox(
+                                                value=ver, label=t(lang, "ver_value"),
+                                                show_label=i == 0, max_lines=1,
+                                                placeholder=t(lang, "ver_ph"),
+                                                interactive=not done, scale=2, min_width=80)
+                                            btn = gr.Button("✕" if done else "✓", size="sm",
+                                                            variant="secondary" if done
+                                                            else "primary", scale=0,
+                                                            min_width=40,
+                                                            elem_classes=["docker-ver-btn"])
+                                        if done:
+                                            btn.click(lambda r, v, i=i: remove_version_row(r, v, i),
+                                                      inputs=[docker_rows, docker_rows_view],
+                                                      outputs=[docker_rows, docker_rows_view],
+                                                      concurrency_id="docker_rows",
+                                                      show_progress="hidden")
+                                            continue
+                                        pick.input(lambda r, x, i=i: set_version_row(r, i, 0, x),
+                                                   inputs=[docker_rows, pick], outputs=docker_rows,
+                                                   concurrency_id="docker_rows",
+                                                   show_progress="hidden")
+                                        text.input(lambda r, x, i=i: set_version_row(r, i, 1, x),
+                                                   inputs=[docker_rows, text], outputs=docker_rows,
+                                                   concurrency_id="docker_rows",
+                                                   show_progress="hidden")
+                                        for go in (btn.click, text.submit):
+                                            go(lambda r, v, k, x, lg, i=i:
+                                               confirm_version_row(r, v, i, k, x, lg),
+                                               inputs=[docker_rows, docker_rows_view, pick, text,
+                                                       lang_in],
+                                               outputs=[docker_rows, docker_rows_view],
+                                               concurrency_id="docker_rows",
+                                               show_progress="hidden")
                     with gr.Row():
                         run_btn = gr.Button(T("run"), variant="primary")
                         stop_btn = gr.Button(T("stop"), variant="stop")
                     status = gr.Markdown(T("idle"))
-                    log_out = gr.Textbox(label=T("log"), lines=14, max_lines=14,
-                                         interactive=False, autoscroll=True)
+
+                    # One collapsible live log per run, stacked newest first: ▾ / ▸ and
+                    # the run's title on one row, Stop (or ✕ once it ended) at its end.
+                    # Re-drawn when a run starts or is removed (runs_ids) and when the
+                    # language changes; each panel refreshes itself every RUN_POLL_SEC.
+                    @gr.render(inputs=[runs_ids, lang_in],
+                               triggers=[runs_ids.change, lang_in.change, demo.load])
+                    def render_runs(ids, lang):
+                        """
+                        Inputs: ids (list[str]) - runs to show (run_ids()); lang (str).
+                        Output: None. Builds one panel per run that still exists: a head
+                        row (arrow, title with LLM / state / time, Stop or ✕) and its log,
+                        shown or folded as the run's "open" flag says; a timer per
+                        running panel re-reads the log (only when it changed and the panel
+                        is open) and stops once the run has ended.
+                        """
+                        for run_id in ids or []:
+                            run = RUNS.get(run_id)
+                            if run is None:
+                                continue
+                            seen = {"rev": run["rev"]}     # what this panel shows now
+                            with gr.Column(variant="panel", elem_classes=["run-panel"]):
+                                with gr.Row(equal_height=True, elem_classes=["run-head"]):
+                                    arrow = gr.Button("▾" if run["open"] else "▸", size="sm",
+                                                      scale=0, min_width=44)
+                                    head = gr.Markdown(run_head_text(run, lang),
+                                                       elem_classes=["run-title"])
+                                    stop_one = gr.Button(t(lang, "stop"), variant="stop",
+                                                         size="sm", scale=0, min_width=80,
+                                                         visible=not run["done"])
+                                    dismiss = gr.Button("✕", size="sm", scale=0, min_width=44,
+                                                        visible=run["done"])
+                                with gr.Column(visible=run["open"]) as body:
+                                    box = gr.Textbox(value=run_log_text(run), show_label=False,
+                                                     lines=14, max_lines=14,
+                                                     interactive=False, autoscroll=True)
+                            timer = gr.Timer(RUN_POLL_SEC, active=not run["done"])
+                            timer.tick(lambda rid=run_id, lg=lang, sn=seen: run_tick(rid, lg, sn),
+                                       outputs=[box, head, stop_one, dismiss, timer],
+                                       show_progress="hidden")
+                            arrow.click(lambda rid=run_id, sn=seen: toggle_run(rid, sn),
+                                        outputs=[arrow, body, box], show_progress="hidden")
+                            stop_one.click(lambda rid=run_id, lg=lang: stop_run(rid, lg),
+                                           outputs=status)
+                            dismiss.click(lambda rid=run_id: dismiss_run(rid),
+                                          outputs=runs_ids)
+
+                    # Picks up runs started (or removed) from another tab, or before
+                    # the page was reloaded.
+                    runs_timer = gr.Timer(RUN_POLL_SEC * 2)
+                    runs_timer.tick(sync_run_ids, inputs=runs_ids, outputs=runs_ids,
+                                    show_progress="hidden")
 
                 # ---- page 2: titles of one LLM ----
                 with gr.Group(visible=False) as hist_page:
@@ -2896,58 +3925,100 @@ def build_ui() -> gr.Blocks:
 
                 # ---- page 5: tutorial (📖 Tutorial; gui/tutorial.py) ----
                 with gr.Column(visible=False) as tutorial_page:
-                    tutorial_view = gr.HTML(tutorial_html(lang0))
+                    tutorial_view = gr.HTML(tutorial_html(lang0, font_size0, font_style0))
 
         # ---- "Load preset" window: floats over the page (PRESET_MODAL_CSS) ----
         with gr.Column(visible=False, elem_id="preset-modal", variant="panel") as preset_modal:
+            # ✕ at the window's upper right closes it (placed by PRESET_MODAL_CSS).
+            preset_close = gr.Button("✕", size="sm", min_width=0, elem_id="preset-close")
             load_head_md = gr.Markdown(T("load_preset_head"))
             preset_note = gr.Markdown("")
-            preset_list_md = gr.Markdown(T("preset_list"))
-
-            # One collapsible folder per group, each with its presets as a Radio. Rebuilt
-            # whenever preset_view changes (every opening of the window, every delete) or
-            # the language does. The handlers it wires (config_for_preset, apply_preset)
-            # are defined further down in build_ui; they exist by the time this runs.
-            @gr.render(inputs=[preset_view, lang_in],
-                       triggers=[preset_view.change, lang_in.change])
-            def render_preset_groups(view, lang):
-                """
-                Inputs: view (dict | None) - preset_view_data(); lang (str).
-                Output: None. Builds one gr.Accordion per group (open: view["open"]) holding
-                a Radio of its presets; picking one loads it like before: config_for_preset
-                (switch to the Claude project card when needed), then apply_preset.
-                """
-                if not view or not view.get("groups"):
-                    return
-                for group, items in view["groups"]:
-                    with gr.Accordion(t(lang, "preset_group_head", group=group, n=len(items)),
-                                      open=group == view.get("open"),
-                                      elem_classes=["preset-group"]):
-                        pick = gr.Radio(choices=[(label, name) for label, name in items],
-                                        value=None, show_label=False, container=False)
-                    pick.input(
-                        config_for_preset, inputs=[pick, llm_in, mode_in, lang_in],
-                        outputs=[preset_modal, llm_in, mode_in, sync_in, title_in, form_head,
-                                 hint, preset_switch],
-                    ).then(
-                        apply_preset,
-                        inputs=[pick, lang_in, ignore_auto, last_preset, preset_switch],
-                        outputs=[preset_modal, preset_note] + preset_inputs
-                        + [hint, preset_status, ignore_auto, last_preset],
-                    )
-
-            with gr.Row():
-                preset_del_pick = gr.Dropdown(choices=[], value=[], multiselect=True,
-                                              label=T("preset_del_label"), scale=4)
-                preset_del_btn = gr.Button(T("preset_del_btn"), variant="stop", size="sm",
-                                           scale=0, min_width=110)
-            # Shown by 🗑 Delete: which presets go, Confirm / Cancel (no browser dialog).
+            # Shown by a record's ✕: which preset goes, Confirm / Cancel (no browser dialog).
             with gr.Row(visible=False) as preset_del_row:
                 preset_del_ask_md = gr.Markdown("")
                 preset_del_yes = gr.Button(T("confirm_delete"), variant="stop", size="sm",
                                            scale=0, min_width=130)
                 preset_del_no = gr.Button(T("cancel"), size="sm", scale=0, min_width=90)
-            preset_close = gr.Button(T("close"), size="sm")
+            preset_list_md = gr.Markdown(T("preset_list"))
+
+            # One collapsible folder per group, each preset in it a record card. Rebuilt
+            # whenever preset_view changes (every opening of the window, every delete or
+            # move) or the language does. The handlers it wires (config_for_preset,
+            # apply_preset, ask_delete_one, open_move) are defined further down in
+            # build_ui; they exist by the time this runs.
+            @gr.render(inputs=[preset_view, lang_in],
+                       triggers=[preset_view.change, lang_in.change])
+            def render_preset_groups(view, lang):
+                """
+                Inputs: view (dict | None) - preset_view_data(); lang (str).
+                Output: None. Builds one gr.Accordion per group (open: view["open"]); every
+                preset in it is a record card. Clicking the card loads the preset:
+                autosave_before_load, config_for_preset (switch to the Claude project card
+                when needed), then apply_preset. The red ✕ at the card's upper right asks
+                to delete it (ask_delete_one, Confirm / Cancel above the list); "move" at
+                its lower right opens the Move window (open_move). The autosave record has
+                no "move": the app keeps it in its own group.
+                """
+                if not view or not view.get("groups"):
+                    return
+
+                for group, items in view["groups"]:
+                    with gr.Accordion(t(lang, "preset_group_head", group=group, n=len(items)),
+                                      open=group == view.get("open"),
+                                      elem_classes=["preset-group"]):
+                        for label, name in items:
+                            with gr.Group(elem_classes=["preset-card"]):
+                                load = gr.Button(label, size="sm", elem_classes=["preset-load"])
+                                remove = gr.Button("✕", size="sm", min_width=0,
+                                                   elem_classes=["preset-del"])
+                                move = (gr.Button(t(lang, "preset_move_btn"), size="sm",
+                                                  min_width=0, elem_classes=["preset-move"])
+                                        if group != AUTOSAVE_GROUP else None)
+                            picked = gr.State(name)
+                            load.click(
+                                autosave_before_load, inputs=[picked] + preset_inputs,
+                                outputs=None, show_progress="hidden",
+                            ).then(
+                                config_for_preset, inputs=[picked, llm_in, mode_in, lang_in],
+                                outputs=[preset_modal, llm_in, mode_in, sync_in, title_in,
+                                         form_head, hint, preset_switch],
+                            ).then(
+                                apply_preset,
+                                inputs=[picked, lang_in, ignore_auto, last_preset,
+                                        preset_switch],
+                                outputs=[preset_modal, preset_note] + preset_inputs
+                                + [hint, preset_status, ignore_auto, last_preset],
+                            ).then(
+                                lambda d, m, v: (*docker_visibility(d, m), (v or 0) + 1),
+                                inputs=[docker_in, docker_vmode_in, docker_rows_view],
+                                outputs=[docker_vmode_in, docker_ver_box, docker_rows_view],
+                                show_progress="hidden",
+                            )
+                            remove.click(ask_delete_one, inputs=[picked, lang_in],
+                                         outputs=[preset_pending, preset_del_row,
+                                                  preset_del_ask_md, preset_note],
+                                         show_progress="hidden")
+                            if move is not None:
+                                move.click(open_move, inputs=[picked, lang_in],
+                                           outputs=[preset_move_name, preset_move_modal,
+                                                    preset_move_md, preset_move_pick,
+                                                    preset_move_new_in],
+                                           show_progress="hidden")
+
+        # ---- "Move" window: opened by a record's "move", in front of the Load window ----
+        with gr.Column(visible=False, elem_id="preset-move-modal",
+                       variant="panel") as preset_move_modal:
+            preset_move_close = gr.Button("✕", size="sm", min_width=0,
+                                          elem_id="preset-move-close")
+            preset_move_md = gr.Markdown("")
+            # Every group except autosave; picking one moves the preset there at once.
+            preset_move_pick = gr.Radio(choices=[], value=None, show_label=False,
+                                        container=False, elem_id="preset-move-groups")
+            with gr.Row():
+                preset_move_new_in = gr.Textbox(label=T("preset_move_new"), lines=1,
+                                                max_lines=1, scale=3)
+                preset_move_new_btn = gr.Button(T("preset_move_new_btn"), size="sm",
+                                                scale=0, min_width=80)
 
         page_outputs = [form_page, hist_page, chat_page, logs_page, tutorial_page]
 
@@ -2992,13 +4063,14 @@ def build_ui() -> gr.Blocks:
 
         # ---------------- language ----------------
         def apply_lang(lang, llm, mode, task, prompt, hist_llm, sessions, selected,
-                       logs, open_log_id):
+                       logs, open_log_id, font_size=None, font_style=None):
             """
             Inputs: lang (str) - newly picked language; llm, mode, task (str) - form values
             (they decide the mode-dependent texts); prompt (str) - the Agent prompt field;
             hist_llm (str), sessions (list[dict]), selected (list[str]) - the history
             page's state; logs (list[dict]), open_log_id (str | None) - the run-log page's
-            state.
+            state; font_size, font_style - the font picked in ⚙️ Settings (kept as it is;
+            the Tutorial page is re-rendered in the new language with it).
             Output: dict component -> update re-labelling every page in that language
             (values the user typed are kept; the Agent prompt switches to the preset in
             the new language only while it still holds an unedited preset). Saves the
@@ -3015,7 +4087,15 @@ def build_ui() -> gr.Blocks:
                 records_acc: gr.update(label=L("records_label")),
                 logs_btn: gr.update(value=L("show_log")),
                 tutorial_btn: gr.update(value=L("tutorial")),
-                tutorial_view: tutorial_html(lang),
+                tutorial_view: tutorial_html(lang, font_size, font_style),
+                settings_btn: gr.update(value=L("settings")),
+                settings_head_md: L("settings_head"),
+                font_size_in: gr.update(label=L("font_size")),
+                font_style_in: gr.update(label=L("font_style"),
+                                         choices=font_style_choices(lang),
+                                         value=clean_font(font_size, font_style)[1]),
+                font_note_md: L("font_note", dir=FONTS_DIR),
+                settings_close: gr.update(value=L("close")),
                 form_head: L("head_project" if mode == PROJECT_MODE else "head_normal"),
                 save_preset_btn: gr.update(value=L("save_preset")),
                 load_preset_btn: gr.update(value=L("load_preset")),
@@ -3033,20 +4113,17 @@ def build_ui() -> gr.Blocks:
                 title_in: title_update(lang, mode),
                 sync_in: gr.update(label=L("sync"), placeholder=L("sync_ph")),
                 hint: form_hint(mode, lang),
-                prompt_in: (gr.update(label=L("prompt"), value=default_prompt(lang))
-                            if is_default_prompt(prompt)
-                            else gr.update(label=L("prompt"))),
-                reset_btn: gr.update(value=L("reset_prompt")),
+                prompt_in: gr.update(label=L("prompt"), value=default_prompt(lang)),
                 login_in: login_update(llm, lang),
                 headless_in: gr.update(label=L("headless")),
                 delete_in: gr.update(label=L("delete_chat")),
                 docker_in: gr.update(label=L("docker")),
+                docker_vmode_in: gr.update(label=L("docker_vmode"), choices=vmode_choices(lang)),
                 rounds_in: gr.update(label=L("rounds")),
                 retries_in: gr.update(label=L("retries")),
                 run_btn: run_btn_update(lang, llm, mode, task),
                 stop_btn: gr.update(value=L("stop")),
                 quit_btn: gr.update(value=L("quit")),
-                log_out: gr.update(label=L("log")),
                 hist_title: L("hist_heading", llm=hist_llm),
                 hist_sub: hist_sub_text(lang, hist_llm, sessions),
                 sel_all_btn: gr.update(value=select_all_label(sessions, selected, lang)),
@@ -3068,9 +4145,8 @@ def build_ui() -> gr.Blocks:
                 log_view: gr.update(label=L("log")),
                 load_head_md: L("load_preset_head"),
                 preset_list_md: L("preset_list"),
-                preset_close: gr.update(value=L("close")),
-                preset_del_pick: gr.update(label=L("preset_del_label")),
-                preset_del_btn: gr.update(value=L("preset_del_btn")),
+                preset_move_new_in: gr.update(label=L("preset_move_new")),
+                preset_move_new_btn: gr.update(value=L("preset_move_new_btn")),
                 preset_del_yes: gr.update(value=L("confirm_delete")),
                 preset_del_no: gr.update(value=L("cancel")),
                 quit_ask_md: L("quit_ask"),
@@ -3079,24 +4155,25 @@ def build_ui() -> gr.Blocks:
             }
 
         lang_outputs = [lang_in, app_title_md, new_btn, records_acc, logs_btn, tutorial_btn,
-                        tutorial_view, form_head, save_preset_btn,
+                        tutorial_view, settings_btn, settings_head_md, font_size_in,
+                        font_style_in, font_note_md, settings_close, form_head, save_preset_btn,
                         load_preset_btn, preset_name_in, preset_group_in, preset_save_ok,
                         preset_save_cancel,
                         llm_in, mode_in, task_in, root_in, output_in, include_in, ignore_in,
                         title_in,
-                        sync_in, hint, prompt_in, reset_btn, login_in, headless_in, delete_in,
-                        docker_in,
-                        rounds_in, retries_in, run_btn, stop_btn, log_out, hist_title,
+                        sync_in, hint, prompt_in, login_in, headless_in, delete_in,
+                        docker_in, docker_vmode_in,
+                        rounds_in, retries_in, run_btn, stop_btn, hist_title,
                         hist_sub, sel_all_btn, del_btn, confirm_btn, cancel_btn, force_in,
                         hist_refresh, back_btn, chat_refresh, chatbot, logs_title, logs_sub,
                         logs_refresh, log_del_btn, log_del_yes, log_del_no, log_view_head,
                         log_view, load_head_md,
-                        preset_list_md, preset_close, quit_btn, preset_del_pick, preset_del_btn,
+                        preset_list_md, quit_btn, preset_move_new_in, preset_move_new_btn,
                         preset_del_yes, preset_del_no, quit_ask_md, quit_yes_btn, quit_no_btn]
         lang_in.change(apply_lang,
                        inputs=[lang_in, llm_in, mode_in, task_in, prompt_in,
                                llm_state, sessions_state, selected_state,
-                               logs_state, log_open_state],
+                               logs_state, log_open_state, font_size_in, font_style_in],
                        outputs=lang_outputs)
 
         # ---------------- navigation ----------------
@@ -3184,7 +4261,7 @@ def build_ui() -> gr.Blocks:
         def refresh_chat(session):
             """
             Inputs: session (dict | None) - the open conversation.
-            Output: chat messages re-read from history.json (a run may still be adding rounds).
+            Output: chat messages re-read from history.jsonl (a run may still be adding rounds).
             """
             if not session:
                 return gr.update()
@@ -3256,6 +4333,37 @@ def build_ui() -> gr.Blocks:
 
         new_btn.click(go_form, outputs=page_outputs)
         tutorial_btn.click(go_tutorial, outputs=page_outputs)
+
+        # ---------------- ⚙️ Settings: language (above) and font ----------------
+        def toggle_settings(is_open: bool, style: str, lang: str):
+            """
+            Inputs: is_open (bool) - whether the Settings panel is shown; style (str) - the
+            picked font style; lang (str).
+            Output: (new open flag, panel visibility, Font style list). Opening the panel
+            re-reads gui/fonts/, so font files added meanwhile are offered.
+            """
+            now_open = not is_open
+            styles = (gr.update(choices=font_style_choices(lang),
+                                value=clean_font(None, style)[1]) if now_open else gr.update())
+            return now_open, gr.update(visible=now_open), styles
+
+        def set_font(size, style, lang: str):
+            """
+            Inputs: size (int | float) - the Font size slider; style (str) - the Font style
+            list; lang (str).
+            Output: (page font <style>, Tutorial page) - both re-rendered with that font.
+            The choice is saved in gui/settings.json (save_font).
+            """
+            save_font(size, style)
+            return app_font_css(size, style), tutorial_html(lang, size, style)
+
+        settings_btn.click(toggle_settings, inputs=[settings_open, font_style_in, lang_in],
+                           outputs=[settings_open, settings_panel, font_style_in])
+        settings_close.click(lambda: (False, gr.update(visible=False)),
+                             outputs=[settings_open, settings_panel])
+        for control in (font_size_in, font_style_in):
+            control.change(set_font, inputs=[font_size_in, font_style_in, lang_in],
+                           outputs=[font_css, tutorial_view], show_progress="hidden")
         for name, btn in llm_btns.items():
             btn.click(lambda lang, n=name: go_history(n, lang), inputs=lang_in,
                       outputs=hist_outputs)
@@ -3390,8 +4498,6 @@ def build_ui() -> gr.Blocks:
         log_del_no.click(lambda: (gr.update(visible=False), gr.update(visible=False), ""),
                          outputs=[log_del_yes, log_del_no, log_del_md])
 
-        reset_btn.click(reset_prompt, inputs=lang_in, outputs=prompt_in)
-
         # ---- root / output pickers, and the Ignore defaults that follow the root ----
         ignore_refresh = dict(fn=refresh_ignore,
                               inputs=[root_in, ignore_in, ignore_auto],
@@ -3436,7 +4542,19 @@ def build_ui() -> gr.Blocks:
         # ---------------- presets ----------------
         preset_inputs = [llm_in, task_in, root_in, output_in, title_in, prompt_in, login_in,
                          headless_in, delete_in, rounds_in, retries_in, mode_in, sync_in,
-                         ignore_in, include_in, docker_in]
+                         ignore_in, include_in, docker_in, docker_vmode_in, docker_rows]
+
+        # "Run in Docker" shows the Runtime version switch; Manual shows the version rows.
+        for control in (docker_in, docker_vmode_in):
+            control.change(docker_visibility, inputs=[docker_in, docker_vmode_in],
+                           outputs=[docker_vmode_in, docker_ver_box], show_progress="hidden")
+
+        # The server's copy of the form (FORM_SNAPSHOT), written as the autosave preset
+        # when the app shuts down: filled when the page loads, refreshed on every change.
+        for field in preset_inputs:
+            field.change(remember_form, inputs=preset_inputs, outputs=None,
+                         show_progress="hidden", queue=False)
+        demo.load(remember_form, inputs=preset_inputs, outputs=None, queue=False)
 
         def open_save_preset(last: str, title: str):
             """
@@ -3449,6 +4567,8 @@ def build_ui() -> gr.Blocks:
             """
             presets = load_presets()
             last = (last or "").strip()
+            if last == AUTOSAVE_NAME:          # reserved: save a loaded autosave under a new name
+                last = ""
             name = last or (title or "").strip()
             group = (preset_group(last, presets[last]) if last in presets
                      else DEFAULT_PRESET_GROUP)
@@ -3471,41 +4591,43 @@ def build_ui() -> gr.Blocks:
             """Inputs: none. Output: name bar hidden, cleared preset status."""
             return gr.update(visible=False), ""
 
+        def move_groups(presets: dict[str, dict]) -> list[str]:
+            """
+            Inputs: presets (dict[str, dict]) - from load_presets().
+            Output: list[str] - the groups the Move window offers: group_choices() without
+            AUTOSAVE_GROUP (the app keeps that group for its own record).
+            """
+            return [g for g in group_choices(presets) if g != AUTOSAVE_GROUP]
+
         def open_load_preset(lang: str, last: str):
             """
             Inputs: lang (str); last (str) - the preset loaded or saved last.
             Output: the preset window shown, its note (when nothing is saved yet), the
-            group folders to render (preset_view_data: the last preset's group open, nothing
-            selected) and the Delete picker offering every preset as "<group> / <name>"
-            (nothing picked).
+            group folders to render (preset_view_data: the last preset's group open), the
+            delete question closed, no preset pending deletion and the Move window hidden.
             """
             presets = load_presets()
             note = "" if presets else t(lang, "no_presets")
             return (gr.update(visible=True), note, preset_view_data(presets, last),
-                    gr.update(choices=preset_del_choices(presets), value=[]))
+                    gr.update(visible=False), [], gr.update(visible=False))
 
-        def ask_delete_presets(names: list, lang: str):
+        def ask_delete_one(name: str, lang: str):
             """
-            Inputs: names (list[str]) - the presets picked in the Delete picker; lang (str).
-            Output: (confirm row, its question, window note). With nothing picked the row
-            stays hidden and the note says to pick first; otherwise the row shows which
-            presets would be deleted, with Confirm / Cancel. Nothing is deleted yet.
+            Inputs: name (str) - the preset whose red ✕ was clicked; lang (str).
+            Output: (pending names, confirm row, its question, window note) - "Delete
+            **name**?" with Confirm / Cancel shown above the list. Nothing is deleted yet.
             """
-            names = [n for n in (names or []) if n]
-            if not names:
-                return gr.update(visible=False), "", t(lang, "preset_del_pick_first")
-            ask = t(lang, "preset_del_ask", n=len(names),
-                    names=", ".join(f"**{n}**" for n in names))
-            return gr.update(visible=True), ask, ""
+            return ([name], gr.update(visible=True),
+                    t(lang, "preset_del_ask", n=1, names=f"**{name}**"), "")
 
         def do_delete_presets(names: list, lang: str, last: str):
             """
-            Inputs: names (list[str]) - the presets picked for deletion (Confirm was
-            clicked); lang (str); last (str) - the current last-preset name.
-            Output: (window note, group folders, Delete picker, confirm row, last-preset
-            name). Deletes them (delete_presets), refreshes both lists from presets.json,
-            hides the confirm row; the note says what happened (or that nothing is left).
-            The last-preset name is forgotten when that preset was deleted.
+            Inputs: names (list[str]) - the presets pending deletion (Confirm was clicked);
+            lang (str); last (str) - the current last-preset name.
+            Output: (window note, group folders, confirm row, pending names, last-preset
+            name). Deletes them (delete_presets), re-reads presets.json, hides the confirm
+            row and clears the pending list; the note says what happened (or that nothing
+            is left). The last-preset name is forgotten when that preset was deleted.
             """
             done, message = delete_presets(names, lang)
             presets = load_presets()
@@ -3513,9 +4635,41 @@ def build_ui() -> gr.Blocks:
                 message += "\n\n" + t(lang, "no_presets")
             if last and last not in presets:
                 last = ""
-            return (message, preset_view_data(presets, last),
-                    gr.update(choices=preset_del_choices(presets), value=[] if done else names),
-                    gr.update(visible=False), last)
+            return (message, preset_view_data(presets, last), gr.update(visible=False),
+                    [], last)
+
+        def open_move(name: str, lang: str):
+            """
+            Inputs: name (str) - the preset whose "move" was clicked; lang (str).
+            Output: (preset to move, Move window shown, its heading, the group list - every
+            group except autosave (move_groups), the current one marked, nothing picked -
+            and the new-group field emptied).
+            """
+            presets = load_presets()
+            current = preset_group(name, presets.get(name))
+            choices = [(g + (t(lang, "preset_move_current") if g == current else ""), g)
+                       for g in move_groups(presets)]
+            return (name, gr.update(visible=True),
+                    t(lang, "preset_move_head", name=name, group=current),
+                    gr.update(choices=choices, value=None), gr.update(value=""))
+
+        def do_move_one(name: str, group: str, lang: str):
+            """
+            Inputs: name (str) - the preset to move; group (str) - the group picked in the
+            Move window, or typed as a new one; lang (str).
+            Output: (window note, group folders, Move window, group list, new-group field).
+            Moves it (move_presets). On success the Move window closes and the folders
+            re-render with that group open; when it cannot move (the autosave group, a
+            write error) the window stays open and the note says why. An empty group does
+            nothing.
+            """
+            if not (group or "").strip():
+                return gr.update(), gr.update(), gr.update(), gr.update(value=None), gr.update()
+            done, message = move_presets([name] if name else [], group, lang)
+            presets = load_presets()
+            view = preset_view_data(presets, name if done else None)
+            return (message, view, gr.update(visible=not done), gr.update(value=None),
+                    gr.update(value="" if done else group))
 
         def config_for_preset(name: str, llm: str, mode: str, lang: str):
             """
@@ -3583,15 +4737,28 @@ def build_ui() -> gr.Blocks:
         # 1. config_for_preset switches the form to the Claude project card when the
         # preset needs it, 2. apply_preset injects the preset's values.
         load_preset_btn.click(open_load_preset, inputs=[lang_in, last_preset],
-                              outputs=[preset_modal, preset_note, preset_view, preset_del_pick])
-        preset_close.click(close_load_preset, outputs=preset_modal)
-        # 🗑 Delete: confirm in the browser, then delete and refresh the window's lists.
-        preset_del_btn.click(ask_delete_presets, inputs=[preset_del_pick, lang_in],
-                             outputs=[preset_del_row, preset_del_ask_md, preset_note])
-        preset_del_yes.click(do_delete_presets, inputs=[preset_del_pick, lang_in, last_preset],
-                             outputs=[preset_note, preset_view, preset_del_pick, preset_del_row,
+                              outputs=[preset_modal, preset_note, preset_view, preset_del_row,
+                                       preset_pending, preset_move_modal])
+        # ✕ (upper right) closes the window, and its Move window with it.
+        preset_close.click(lambda: (gr.update(visible=False), gr.update(visible=False)),
+                           outputs=[preset_modal, preset_move_modal])
+        # A record's red ✕ asks first (ask_delete_one, wired in render_preset_groups);
+        # Confirm deletes it and re-renders the folders.
+        preset_del_yes.click(do_delete_presets, inputs=[preset_pending, lang_in, last_preset],
+                             outputs=[preset_note, preset_view, preset_del_row, preset_pending,
                                       last_preset])
-        preset_del_no.click(lambda: gr.update(visible=False), outputs=preset_del_row)
+        preset_del_no.click(lambda: (gr.update(visible=False), []),
+                            outputs=[preset_del_row, preset_pending])
+        # The Move window: a group picked in its list, or a new one typed, moves the preset.
+        move_outputs = [preset_note, preset_view, preset_move_modal, preset_move_pick,
+                        preset_move_new_in]
+        preset_move_pick.input(do_move_one,
+                               inputs=[preset_move_name, preset_move_pick, lang_in],
+                               outputs=move_outputs)
+        for trigger in (preset_move_new_btn.click, preset_move_new_in.submit):
+            trigger(do_move_one, inputs=[preset_move_name, preset_move_new_in, lang_in],
+                    outputs=move_outputs)
+        preset_move_close.click(lambda: gr.update(visible=False), outputs=preset_move_modal)
 
         # ---- Claude Normal / Project switch (+ horizontal flip of the run card) ----
         llm_in.change(on_llm_change, inputs=[llm_in, mode_in], outputs=mode_in)
@@ -3625,12 +4792,15 @@ def build_ui() -> gr.Blocks:
         paths_btn.click(toggle, inputs=paths_open, outputs=[paths_open, paths_box, paths_btn])
         prompt_btn.click(toggle, inputs=prompt_open, outputs=[prompt_open, prompt_box, prompt_btn])
 
+        # Run starts the run in the background at once (the button is free for the next
+        # one); its live log appears under the form. Stop stops every run going.
         run_btn.click(
-            run_ui,
+            start_run,
             inputs=[llm_in, task_in, root_in, output_in, title_in, prompt_in, login_in,
                     headless_in, delete_in, rounds_in, retries_in, mode_in, sync_in, lang_in,
-                    ignore_in, ignore_auto, include_in, docker_in],
-            outputs=[log_out, status],
+                    ignore_in, ignore_auto, include_in, docker_in, docker_vmode_in,
+                    docker_rows],
+            outputs=[status, runs_ids],
         )
         stop_btn.click(stop_ui, inputs=lang_in, outputs=status)
         # ⏻ Quit: show the question; "Yes, quit" shuts the server down, then the page
@@ -3646,7 +4816,10 @@ if __name__ == "__main__":
     # Work from the project root (one level above gui/): the sessions write their logs
     # to the relative folder "log/", which must be the same one LOG_ROOT lists.
     os.chdir(PROJECT_ROOT)
+    FONTS_DIR.mkdir(exist_ok=True)      # gui/fonts/: font files for ⚙️ Settings
+    install_exit_autosave()             # the form -> preset "autosave" when the app closes
     build_ui().queue().launch(
         inbrowser=True,
         favicon_path=str(LOGO_PATH) if LOGO_PATH.is_file() else None,
+        allowed_paths=[str(FONTS_DIR)],  # so the page can load the font files
     )

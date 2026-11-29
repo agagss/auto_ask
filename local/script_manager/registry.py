@@ -10,6 +10,8 @@ from .js_script_helper import JsScriptHelper
 from .python_script_helper import PythonScriptHelper
 from .rust_script_helper import RustScriptHelper
 from .text_script_helper import TextScriptHelper
+from .gdscript_script_helper import GDScriptScriptHelper
+from .lean_script_helper import LeanScriptHelper
 
 
 class ScriptRegistry:
@@ -64,6 +66,8 @@ class ScriptRegistry:
             RustScriptHelper(),
             CSharpScriptHelper(),
             TextScriptHelper(),
+            GDScriptScriptHelper(),
+            LeanScriptHelper()
         ):
             self.register(helper)
 
@@ -267,3 +271,4 @@ class ScriptRegistry:
 
         except OSError:
             return list(symbols)
+

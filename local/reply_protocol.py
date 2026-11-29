@@ -6,11 +6,11 @@ import shutil
 import warnings
 from pathlib import Path
 
-from llm.protocols.protocol_mixin import FORMAT_FIX_PROMPT, FuzzyHeaderPattern
+from llm.protocols.protocol_mixin import FORMAT_FIX_PROMPT, WAIT_SIGNAL, FuzzyHeaderPattern
 from local.ignore_rules import IgnoreRules
 from local.file_ops_protocol import FileOpError, check_protected, parse_file_op_window
 from local.image_protocol import ImageMatrixError, matrix_to_image_bytes, parse_image_window
-from local.task_checklist import split_checklist
+
 
 
 class ReplyProtocol:
@@ -48,8 +48,10 @@ class ReplyProtocol:
     # Control lines. They must start a line; control_match() also requires
     # them to open the reply's first code window (or, in a reply that writes no
     # file, any window).
+    # A request window: "### I need: <item>" lines (the old "### extra file needed:
+    # <file>" line is still read the same way).
     EXTRA_SCRIPT_RE = re.compile(
-        r"^[ \t]*###[ \t]*extra file needed:[ \t]*(?P<spec>.*)",
+        r"^[ \t]*###[ \t]*(?:extra file needed|i[ \t]+need)[ \t]*:[ \t]*(?P<spec>.*)",
         re.IGNORECASE | re.DOTALL | re.MULTILINE,
     )
     EXTERNAL_ACTION_RE = re.compile(
@@ -59,6 +61,12 @@ class ReplyProtocol:
     FINISHED_RE = re.compile(
         r"^[ \t]*###[ \t]*task finished:[ \t]*(?P<spec>.*)",
         re.IGNORECASE | re.DOTALL | re.MULTILINE,
+    )
+    # The reply to a message that says more follows (protocol_mixin.WAIT_SIGNAL).
+    WAIT_SIGNAL_RE = re.compile(
+        r"^[ \t]*###[ \t]*this[ \t]+is[ \t]+waiting[ \t]+for[ \t]+(?:the[ \t]+)?later[ \t]+"
+        r"file[ \t]+parts?[ \t]+signal",
+        re.IGNORECASE,
     )
     # Table queries, run by local/table_helper.py and answered with the result.
     # SQL (default, DuckDB): "### This is a table query: <file(s)>" (also "sql
@@ -75,9 +83,26 @@ class ReplyProtocol:
         r"[ \t]*(?P<spec>.*)",
         re.IGNORECASE | re.DOTALL | re.MULTILINE,
     )
-    # One request line of an extra-file window (one file per line).
+    # One request line of a request window (one item per line).
     EXTRA_LINE_RE = re.compile(
-        r"^[ \t]*###[ \t]*extra file needed:[ \t]*(?P<spec>.*)$", re.IGNORECASE)
+        r"^[ \t]*###[ \t]*(?:extra file needed|i[ \t]+need)[ \t]*:[ \t]*(?P<spec>.*)$",
+        re.IGNORECASE)
+    # The item a "### I need:" line names (NEED_PROMPT): folder hierarchy, file
+    # hierarchy: <file>, file content: <file>[: parts], session task, current task list,
+    # full traceback.
+    NEED_ITEM_RE = re.compile(
+        r"^[ \t]*(?P<kind>folder[ \t]+hierarchy|file[ \t]+hierarchy|file[ \t]+content"
+        r"|session[ \t]+task|(?:current[ \t]+)?task[ \t]+list|full[ \t]+traceback)\b"
+        r"[ \t]*:?[ \t]*(?P<rest>.*)$",
+        re.IGNORECASE | re.DOTALL)
+    # Request keys for the items that are not files (they cannot clash with a path).
+    NEED_FOLDER = "@folder hierarchy"
+    NEED_TASK = "@session task"
+    NEED_TASK_LIST = "@current task list"
+    NEED_TRACEBACK = "@full traceback"
+    NEED_SPECIAL = {"folder hierarchy": NEED_FOLDER, "session task": NEED_TASK,
+                    "task list": NEED_TASK_LIST, "current task list": NEED_TASK_LIST,
+                    "full traceback": NEED_TRACEBACK}
     EXTRA_TOKEN_RE = re.compile(r"\[[^\[\]]*\]|[\w./\\-]+\.\w+")
     # The first word of a request line (the file it asks for, quotes allowed).
     EXTRA_HEAD_RE = re.compile(r"[ \t]*[`'\"]?(?P<path>[^\s`'\":,;\[\]]+)[`'\"]?")
@@ -193,6 +218,19 @@ class ReplyProtocol:
         Output: str - text with every ```lang fence line removed.
         """
         return cls.FENCE_LINE_RE.sub("", text)
+
+    @staticmethod
+    def split_checklist(text: str) -> tuple[str, str | None]:
+        """
+        Inputs: text (str) - raw LLM reply.
+        Output: (rest, raw) - the reply without its task-checklist window(s), and
+        the raw text of the last checklist (None without one). The checklist
+        code lives in llm/session/llm_session.py; it is imported here at call
+        time, because that module imports this one (a top-level import would be
+        circular).
+        """
+        from llm.session.llm_session import split_checklist
+        return split_checklist(text)
 
     @classmethod
     def split_readme(cls, body: str) -> tuple[str, str]:
@@ -319,54 +357,6 @@ class ReplyProtocol:
         """
         name = str(path).strip().strip("'\"`")
         return cls.EXT_TO_AGENT.get(Path(name).suffix.lower())
-
-    @classmethod
-    def detect_agent_kind(cls, text: str) -> str | None:
-        """
-        Inputs: text (str) - raw LLM reply containing "### This is a ... code:"
-        or "### Test case:" headers.
-        Output: str|None - the agent kind whose extension appears in most header
-        paths (ties: first seen); None if no header path has a known extension.
-        A page (.html/.css) next to JavaScript files means a web project, so
-        "web" wins over "javascript" then. Document kinds (DOC_AGENT_KINDS:
-        .md, .txt) count only when the reply names no code file.
-        """
-        paths = []
-        for m in cls.ANY_HEADER_RE.finditer(cls.strip_code_fences(text)):
-            spec = re.sub(r"\s*###\s*$", "", m.group("spec"))
-            paths.append(spec.split("'''")[0].split("%%")[0].strip())
-        return cls.kind_for_paths(paths)
-
-    @classmethod
-    def kind_for_paths(cls, paths) -> str | None:
-        """
-        Inputs: paths (Iterable[str|Path]) - file names or paths.
-        Output: str|None - the agent kind whose extension most of them have
-        (ties: first seen); None if none has a known extension. Pages
-        (.html/.css) next to JavaScript files mean "web"; document kinds
-        (DOC_AGENT_KINDS) count only when no code file is among them. Used for
-        the files of an LLM reply (detect_agent_kind) and for a run's input
-        files (the GUI picks the agent with it).
-        """
-        votes: dict[str, int] = {}
-        for path in paths:
-            kind = cls.agent_kind_for_path(path)
-            if kind:
-                votes[kind] = votes.get(kind, 0) + 1
-        if "web" in votes and "javascript" in votes:
-            votes["web"] += votes.pop("javascript")
-        if any(kind not in cls.DOC_AGENT_KINDS for kind in votes):
-            for kind in cls.DOC_AGENT_KINDS:
-                votes.pop(kind, None)
-        return max(votes, key=votes.get) if votes else None
-
-    @classmethod
-    def normalize_agent_kind(cls, name: str | None) -> str | None:
-        """Inputs: name (str|None). Output: str|None - canonical kind ("C#" -> "csharp")."""
-        if not name:
-            return None
-        key = name.strip().lower()
-        return cls.AGENT_ALIASES.get(key, key)
 
     @staticmethod
     def split_target(target_filename, folder_name=None) -> tuple[Path, str | None]:
@@ -597,7 +587,8 @@ class ReplyProtocol:
         or it is a folder.
         """
         if path.is_dir():
-            raise FileOpError("it is a folder; only files can be deleted")
+            raise FileOpError("it is a folder; delete it with "
+                              "### This is a folder deletion:<folder>")
         if not path.exists():
             raise FileOpError("the file does not exist, so there is nothing to delete")
         self._history_note("before_change", path)
@@ -605,6 +596,47 @@ class ReplyProtocol:
         self._history_note("after_change", path)
         print(f"[Agent] Deleted {path}")
         return path
+
+    def _delete_folder(self, rel: str, root: Path) -> list[Path]:
+        """
+        Inputs: rel (str) - the folder as the LLM wrote it; root (Path) -
+        resolved target_folder.
+        Output: list[Path] - every file that was inside the folder (now
+        deleted), or [path] for an empty folder. The folder must exist and
+        must not be the project folder; every file in it must pass
+        _file_op_target (not protected, not ignored / outside the Include
+        list), else NOTHING is deleted. Each file's content is recorded in
+        the session's file history first, so it can be restored. Raises
+        FileOpError (or ValueError for a path outside the folder).
+        """
+        path = self._file_op_target(rel, root)
+        base = Path(root).resolve()
+        if path.resolve() == base:
+            raise FileOpError("it is the project folder itself")
+        if path.is_file():
+            raise FileOpError("it is a file; delete it with "
+                              "### This is a file deletion:<file>")
+        if not path.is_dir():
+            raise FileOpError("the folder does not exist, so there is nothing to delete")
+        files = sorted(p for p in path.rglob("*") if p.is_file() or p.is_symlink())
+        hidden = []
+        for f in files:
+            try:
+                self._file_op_target(f.resolve().relative_to(base).as_posix(), root)
+            except ValueError:
+                hidden.append(f.relative_to(path).as_posix())
+        if hidden:
+            shown = ", ".join(hidden[:5]) + (" ..." if len(hidden) > 5 else "")
+            raise FileOpError(
+                f"it holds {len(hidden)} file(s) that are protected or not shared "
+                f"with you ({shown}); delete the files you can see one by one instead")
+        for f in files:
+            self._history_note("before_change", f)
+        shutil.rmtree(path)
+        for f in files:
+            self._history_note("after_change", f)
+        print(f"[Agent] Deleted folder {path} ({len(files)} file(s))")
+        return files or [path]
 
     def _move_file(self, src: Path, dst: Path, dst_rel: str) -> list[Path]:
         """
@@ -641,7 +673,7 @@ class ReplyProtocol:
     def apply_file_ops(self, items: list[dict], root: Path) -> list[Path]:
         """
         Inputs: items (list[dict]) - output of parse_code_reply(); only kinds
-        "delete", "move" and "file_op_error" are used; root (Path) - resolved
+        "delete", "delete_folder", "move" and "file_op_error" are used; root (Path) - resolved
         target_folder.
         Output: list[Path] - every deleted path and every new path of a moved
         file, in reply order (a deleted path no longer exists; it is listed
@@ -661,7 +693,7 @@ class ReplyProtocol:
             if kind == "file_op_error":
                 self._apply_error(it["line"], f"{it['reason']}; nothing was done for it.")
                 continue
-            if kind == "delete":
+            if kind in ("delete", "delete_folder"):
                 label = it["path"]
             elif kind == "move":
                 label = f"{it['src']} -> {it['dst']}"
@@ -670,11 +702,13 @@ class ReplyProtocol:
             try:
                 if kind == "delete":
                     done.append(self._delete_file(self._file_op_target(it["path"], root)))
+                elif kind == "delete_folder":
+                    done += self._delete_folder(it["path"], root)
                 else:
                     done += self._move_file(self._file_op_target(it["src"], root),
                                             self._file_op_target(it["dst"], root), it["dst"])
             except (ValueError, OSError) as e:          # FileOpError is a ValueError
-                verb = "deleted" if kind == "delete" else "moved"
+                verb = "moved" if kind == "move" else "deleted"
                 self._apply_error(label, f"NOT {verb}: {e}")
         return done
 
@@ -708,7 +742,8 @@ class ReplyProtocol:
         """
         Inputs: path (Path); old_lines, new_lines (list[str]).
         Output: str - path of the diff log. Writes new_lines to path, logs a
-        unified diff to self.log_dir and updates modification metadata. The
+        unified diff to self.log_dir (<name>_<N>, N counted from the diff
+        files already there). The
         content before and after is recorded in the session's file history
         (log/<time>/file_history/), so any version can be restored.
         """
@@ -726,7 +761,6 @@ class ReplyProtocol:
         self._history_note("before_change", path)
         path.write_text("".join(new_lines), encoding="utf-8")
         self._history_note("after_change", path)
-        self._update_modification_metadata(str(path), idx)
         print(f"[Parser] Updated '{path}' (diff: '{log_filename}', index {idx}).")
         return log_filename
 
@@ -743,27 +777,6 @@ class ReplyProtocol:
             if name.startswith(prefix) and name[len(prefix):].isdigit()
         ]
         return max(indices) + 1 if indices else 1
-
-    def _update_modification_metadata(self, filename: str, modification_index: int) -> None:
-        """
-        Inputs: filename (str); modification_index (int).
-        Output: None. Updates log_dir/modifications_metadata.json.
-        """
-        meta_path = os.path.join(self.log_dir, "modifications_metadata.json")
-        metadata = {}
-        if os.path.exists(meta_path):
-            try:
-                with open(meta_path, "r", encoding="utf-8") as f:
-                    metadata = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                metadata = {}
-
-        metadata[filename] = {
-            "current_modification": modification_index,
-            "chat_title": self.chat_title,
-        }
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(metadata, f, indent=4)
 
     # ------------------------------------------------------------------
     # Extra-file / external-action / finish protocol
@@ -783,7 +796,7 @@ class ReplyProtocol:
         before any code/test header. Anything inside a file's content is
         therefore never a control reply.
         """
-        text = split_checklist(text)[0]
+        text = cls.split_checklist(text)[0]
         windows = cls.extract_windows(text)
         if windows:
             first = regex.match(cls.LEADING_BLANK_LINES_RE.sub("", windows[0]))
@@ -861,16 +874,37 @@ class ReplyProtocol:
     @classmethod
     def _add_extra_spec(cls, spec: str, request: dict[str, list[list[str]]]) -> None:
         """
-        Inputs: spec (str) - one request line after "### extra file needed:",
-        e.g. "utils/helpers.py: [class, Parser][function, parse], [function, helper]";
-        request (dict) - updated in place.
-        Output: None. Adds the file(s) named in spec to request: {file: [path, ...]}
-        where a path is a list of titles outermost first ("[class, Parser]",
-        "[function, parse]") or ["all"]; no brackets = [] ("structure first").
-        The line's first word is the file whatever its extension (see
-        _request_head). A legacy line naming several files ("a.py, b.py") adds
-        each later word that has a "/" or ends in one of REQUEST_FILE_EXTS.
+        Inputs: spec (str) - one request line after "### I need:" (or the old
+        "### extra file needed:"), e.g. "file content: utils/helpers.py: [class,
+        Parser][function, parse], [function, helper]"; request (dict) - updated in place.
+        Output: None. Adds what spec asks for to request: {file: [path, ...]} where a
+        path is a list of titles outermost first ("[class, Parser]", "[function,
+        parse]"), ["all"] or ["hierarchy"]. "### I need:" items (NEED_ITEM_RE):
+        "file hierarchy: f" -> [["hierarchy"]]; "file content: f" -> [["all"]];
+        "file content: f: [..]" -> those parts; "folder hierarchy", "session task",
+        "current task list" -> the keys NEED_FOLDER / NEED_TASK / NEED_TASK_LIST with
+        []. A line naming only a file (the old form): no brackets = [] (its
+        hierarchy when it is long, else the whole file). The file is the line's first
+        word whatever its extension (see _request_head). A legacy line naming several
+        files ("a.py, b.py") adds each later word that has a "/" or ends in one of
+        REQUEST_FILE_EXTS.
         """
+        item = cls.NEED_ITEM_RE.match(spec)
+        if item:
+            kind = " ".join(item.group("kind").lower().split())
+            if kind in cls.NEED_SPECIAL:
+                request.setdefault(cls.NEED_SPECIAL[kind], [])
+                return
+            asked: dict[str, list[list[str]]] = {}
+            cls._add_extra_spec(item.group("rest").strip(), asked)
+            for name, paths in asked.items():
+                if kind == "file hierarchy":
+                    paths = [["hierarchy"]]
+                elif not paths:
+                    paths = [["all"]]
+                request.setdefault(name, []).extend(paths)
+            return
+
         current = None
         last_end = 0
         head = cls._request_head(spec)
@@ -907,13 +941,18 @@ class ReplyProtocol:
     def parse_extra_file_request(cls, response_text: str) -> dict[str, list[list[str]]]:
         """
         Inputs: response_text (str) - reply whose first window starts with
-        "### extra file needed: ...", one file per line:
-            ### extra file needed: utils/helpers.py: [class, Parser][function, parse]
-            ### extra file needed: main.py: [all]
-            ### extra file needed: docs/notes.md
+        "### I need: ..." (or the old "### extra file needed: ..."), one item per line:
+            ### I need: folder hierarchy
+            ### I need: file hierarchy: utils/helpers.py
+            ### I need: file content: utils/helpers.py: [class, Parser][function, parse]
+            ### I need: file content: main.py
+            ### I need: session task
+            ### I need: current task list
         Output: dict[str, list[list[str]]] - {file: [path, ...]}; a path is a
         list of titles outermost first, e.g. ["[class, Parser]", "[function, parse]"],
-        or ["all"]. An empty list means "structure first". {} if not a request
+        ["all"] or ["hierarchy"]; an empty list (old form, no brackets) means
+        "hierarchy when long". The non-file items are the keys NEED_FOLDER,
+        NEED_TASK and NEED_TASK_LIST (see _add_extra_spec). {} if not a request
         (see control_match: the words inside a file the LLM writes are ignored).
         Each line is parsed on its own, so one file's titles never leak into
         the next; any file type can be asked for (the first word of a line is
@@ -1198,7 +1237,7 @@ class ReplyProtocol:
         every header that is malformed; the other windows are still parsed.
         """
         self.skipped_windows: list[tuple[str, str]] = []
-        text = split_checklist(text)[0]
+        text = self.split_checklist(text)[0]
         windows = self.extract_windows(text)
         framed = bool(windows)
         items = []
@@ -1255,7 +1294,7 @@ class ReplyProtocol:
         prompt returned, to send back instead of applying the reply.
         Control windows among code windows are ignored either way.
         """
-        text = split_checklist(text)[0]
+        text = self.split_checklist(text)[0]
         windows = self.extract_windows(text)
         if not windows:
             return ""
@@ -1305,13 +1344,119 @@ class ReplyProtocol:
             print(f"[Agent] Cannot build the hierarchy of {path.name}: {e}")
             return None
 
-    def apply_code_edit(self, lines: list[str], op: str, node: dict, body: str) -> list[str]:
+    INDENT_RE = re.compile(r"[ \t]*")
+
+    @classmethod
+    def _lead(cls, line: str) -> str:
+        """Inputs: line (str). Output: str - its leading spaces/tabs."""
+        return cls.INDENT_RE.match(line).group(0)
+
+    # Languages where nesting IS indentation: the indent of a part follows from
+    # its %%% hierarchy depth. Elsewhere (C++ namespaces, Go methods, C# file-scoped
+    # namespaces...) depth and indent differ, so the node's own line is used.
+    INDENT_BY_HIERARCHY_EXTS = (".py", ".pyw", ".pyi", ".gd")
+
+    @classmethod
+    def indent_unit(cls, lines: list[str]) -> str:
+        """
+        Inputs: lines (list[str]) - the file.
+        Output: str - one indent level of the file: "\t" if block lines are
+        indented with tabs, else the most common step (in spaces) from a line
+        ending in ":" or "{" to the next non-blank line; "    " if none is found.
+        """
+        steps: dict[str, int] = {}
+        code = [l for l in lines if l.strip()]
+        for cur, nxt in zip(code, code[1:]):
+            if not cur.rstrip().endswith((":", "{")):
+                continue
+            a, b = cls._lead(cur), cls._lead(nxt)
+            if len(b) > len(a) and b.startswith(a):
+                step = b[len(a):]
+                steps[step] = steps.get(step, 0) + 1
+        if not steps:
+            return "    "
+        step = max(steps, key=steps.get)
+        return "\t" if "\t" in step else step
+
+    @classmethod
+    def target_indent(cls, lines: list[str], node: dict,
+                      hier: list[str] | None = None, path: Path | None = None) -> str:
+        """
+        Inputs: lines (list[str]) - the file; node (dict) from locate_node();
+        hier (list[str]|None) - the header's %%% path, e.g. ["[class, A]",
+        "[function, run]"]; path (Path|None) - the file (its extension decides).
+        Output: str - the indent the new code must have. For INDENT_BY_HIERARCHY_EXTS
+        it is decided by the hierarchy: (number of [kind, name] levels - 1) x the
+        file's indent_unit, so [[class, A], [function, run]] gets one level and a
+        top-level part none; a modified and an added part at the same path get the
+        same indent. Pseudo nodes ([[imports]], [[main]]) and the end of file get "".
+        Other file types (or no hierarchy given): the indent of the node's first
+        non-blank line.
+        """
+        if node.get("level", 0) == -1 or node.get("special") or node["end"] < 1:
+            return ""
+        if (hier and path is not None
+                and path.suffix.lower() in cls.INDENT_BY_HIERARCHY_EXTS):
+            depth = sum(1 for h in hier if h.startswith("["))
+            return cls.indent_unit(lines) * max(depth - 1, 0)
+        for line in lines[max(node["start"], 1) - 1:node["end"]]:
+            if line.strip():
+                return cls._lead(line)
+        return ""
+
+    @classmethod
+    def reindent_body(cls, body: str, target: str) -> str:
+        """
+        Inputs: body (str) - code from the LLM; target (str) - indent wanted for it.
+        Output: str - body shifted so its first non-blank line has `target` indent,
+        relative indentation kept. Lines indented less than that first line (e.g. the
+        content of a multi-line string) are left untouched; blank lines become empty.
+        If the file indents with tabs and the body only with spaces, the body's
+        relative indent is converted to tabs (unit = smallest relative step).
+        """
+        lines = body.splitlines(keepends=True)
+        code = [l for l in lines if l.strip()]
+        if not code:
+            return body
+        base = cls._lead(code[0])
+        if base == target:
+            return body
+
+        use_tabs = "\t" in target and not any("\t" in cls._lead(l) for l in code)
+        unit = 4
+        if use_tabs:
+            steps = [len(cls._lead(l)) - len(base) for l in code
+                     if cls._lead(l).startswith(base)]
+            unit = min([s for s in steps if s > 0], default=4)
+
+        out = []
+        for line in lines:
+            if not line.strip():
+                out.append(line.lstrip(" \t"))
+                continue
+            lead = cls._lead(line)
+            if not lead.startswith(base):          # less indented: leave as is
+                out.append(line)
+                continue
+            extra = lead[len(base):]
+            if use_tabs:
+                n, r = divmod(len(extra), unit)
+                extra = "\t" * n + " " * r
+            out.append(target + extra + line[len(lead):])
+        return "".join(out)
+
+    def apply_code_edit(self, lines: list[str], op: str, node: dict, body: str,
+                        reindent: bool = True, hier: list[str] | None = None,
+                        path: Path | None = None) -> list[str]:
         """
         Inputs: lines (list[str]); op ("modified"|"added"|"deleted");
-        node (dict) from locate_node(); body (str) - the new code.
+        node (dict) from locate_node(); body (str) - the new code;
+        reindent (bool) - shift body to the indent target_indent() decides;
+        hier (list[str]|None), path (Path|None) - the part's %%% path and file, so
+        the indent can follow the hierarchy (see target_indent).
         Output: list[str] - new lines. modified replaces the node's lines,
-        deleted removes them, added inserts after the node's last line
-        (separated by a blank line, except after imports).
+        deleted removes them, added inserts after the node's last line at the
+        same level (separated by a blank line, except after imports).
         """
         new = list(lines)
         start, end = node["start"], node["end"]
@@ -1320,6 +1465,8 @@ class ReplyProtocol:
             del new[start - 1:end]
             return new
 
+        if reindent:
+            body = self.reindent_body(body, self.target_indent(lines, node, hier, path))
         block = self.as_lines(body)
 
         if op == "modified":
@@ -1525,8 +1672,15 @@ class ReplyProtocol:
                         f"{label}: there is no code there to "
                         f"{self.OP_VERBS.get(s['op'], s['op'])}, so this part was NOT applied."))
                     continue
-                candidate = self.apply_code_edit(lines, s["op"], node, s["body"])
+                candidate = self.apply_code_edit(lines, s["op"], node, s["body"],
+                                                 hier=hier, path=path)
                 problem = self._new_syntax_error(path, lines, candidate)
+                if problem and s["op"] != "deleted":
+                    # the re-indented part breaks the file: try the body exactly as sent
+                    raw = self.apply_code_edit(lines, s["op"], node, s["body"],
+                                               reindent=False)
+                    if raw != candidate and self._new_syntax_error(path, lines, raw) is None:
+                        candidate, problem = raw, None
                 if problem:
                     self._apply_error(rel, (
                         f"{label}: this part would break the file's syntax, so it was "
@@ -1558,3 +1712,63 @@ class ReplyProtocol:
         """
         m = cls.control_match(cls.FINISHED_RE, response_text)
         return m.group("spec").strip() if m else None
+
+    @classmethod
+    def is_wait_signal(cls, response_text: str) -> bool:
+        """
+        Inputs: response_text (str) - raw LLM reply.
+        Output: bool - True when the reply's first window (or, with no window, its
+        first line) is the wait signal "### This is waiting for later file part
+        signal" (WAIT_SIGNAL_RE); the task checklist window is ignored.
+        """
+        rest = cls.split_checklist(response_text or "")[0]
+        windows = cls.extract_windows(rest)
+        first = windows[0] if windows else rest
+        return bool(cls.WAIT_SIGNAL_RE.match(cls.LEADING_BLANK_LINES_RE.sub("", first)))
+
+    VALID_NEED_ITEMS = ("folder hierarchy, file hierarchy: <file>, file content: <file>, "
+                        "file content: <file>: [kind, name], session task, current task "
+                        "list, full traceback")
+
+    def unresolved_reason(self, response_text: str) -> str | None:
+        """
+        Inputs: response_text (str) - raw LLM reply (file requests already answered).
+        Output: str|None - why the reply cannot be resolved, for the short protocol
+        reminder (protocol_mixin.reminder_prompt); None when it can be used. Cannot be
+        resolved: a ### I need request that names no valid item, the wait signal when
+        no part is pending, code windows of which none has a recognized header
+        (format_problem), or text with no window, header or control line at all. A
+        valid control reply, a reply with a usable window, or a checklist alone (the
+        no-changes nudge handles that) is resolvable.
+        """
+        text = response_text or ""
+        extra = self.control_match(self.EXTRA_SCRIPT_RE, text)
+        if extra and not self.parse_extra_file_request(text):
+            lines = self.extra_request_lines(extra.group(0)) or [""]
+            asked = "; ".join(f"'### I need: {line}'" for line in lines)
+            return (f"{asked} names nothing I can send (valid items: "
+                    f"{self.VALID_NEED_ITEMS}). Everything you asked for earlier is "
+                    "already in this chat; if you have what you need, send the code "
+                    "windows now.")
+        if any(self.control_match(rx, text) for rx in
+               (self.EXTRA_SCRIPT_RE, self.EXTERNAL_ACTION_RE, self.TABLE_SQL_RE,
+                self.TABLE_QUERY_RE, self.FINISHED_RE)):
+            return None
+        if self.is_wait_signal(text):
+            return (f"it was the wait signal ({WAIT_SIGNAL}), but nothing more is coming: "
+                    "my last message was complete, so answer it now.")
+        problem = self.format_problem(text)
+        if problem:
+            m = re.search(r"NOT applied: (.*?) had no header line", problem, re.DOTALL)
+            which = m.group(1) if m else "every code window"
+            return (f"{which} had no header line the parser recognizes; copy the "
+                    "header words exactly from the list below.")
+        rest, raw = self.split_checklist(text)
+        header_re = getattr(self, "HEADER_RE", self.ANY_HEADER_RE)
+        if (raw is None and not self.extract_windows(rest)
+                and not self.ANY_HEADER_RE.search(rest) and not header_re.search(rest)):
+            if not rest.strip():
+                return "it was empty."
+            return ("it had no code window: write everything inside ``` windows, "
+                    "nothing outside them.")
+        return None
