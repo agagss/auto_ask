@@ -1,6 +1,7 @@
 import re
 from pathlib import Path
 
+from .traceback_helper import Frame, TraceReport, TracebackHelper
 from .treesitter_script_helper import TreeSitterScriptHelper
 
 
@@ -149,54 +150,70 @@ class GoScriptHelper(TreeSitterScriptHelper):
                 "special": "imports"}
 
 
-class GoTracebackHandler:
+class GoTracebackHandler(TracebackHelper):
     """
-    Turns the stderr of a crashed Go program (a panic or a runtime fatal
-    error) into a short report:
+    Crash report for a Go program (a panic or a runtime fatal error), read
+    from its stderr:
+
+        panic: runtime error: integer divide by zero
+
+        goroutine 1 [running]:
+        app/mathx.Div(...)
+                /p/mathx/div.go:5
+        main.main()
+                /p/main.go:9 +0x1d
+
+    becomes
 
         RuntimeError: panic: runtime error: integer divide by zero
 
         Traceback (most recent call first):
           mathx/div.go:5 in app/mathx.Div(...)
           main.go:9 in main.main()
-          (2 Go runtime frames hidden)
 
-    Only the first goroutine (the one that crashed) is read. Frames outside
-    project_root (the Go runtime, the standard library, module cache) are
-    hidden unless no project frame exists.
+    Only the first goroutine (the one that crashed) is read. Files under
+    project_root are project frames; the Go runtime, the standard library
+    and the module cache are library frames. capture() runs a .go file with
+    `go run`, anything else as a binary. See TracebackHelper for the report
+    layout.
     """
 
     REASON_RE = re.compile(r"^(?:panic: |fatal error: )")
     GOROUTINE_RE = re.compile(r"^goroutine \d+ \[")
     FILE_RE = re.compile(r"^\t(?P<file>.+?\.go):(?P<line>\d+)(?:\s+\+0x[0-9a-fA-F]+)?\s*$")
+    # runtime frames never named as "the call" the crash happened in
+    NOISE_RE = re.compile(
+        r"^(?:panic\(|runtime\.(?:gopanic|goPanic\w*|panic\w*|sigpanic|throw|fatal\w*)\b)"
+    )
 
-    def __init__(self, project_root, max_frames: int = 12):
+    def __init__(self, executable=None, project_root=None,
+                 stop_at_imported=False, exclude_paths=None, go="go"):
         """
-        Inputs: project_root (str|Path) - files under it are project frames;
-        max_frames (int) - most frames listed.
+        Inputs: executable (str|Path|None) - the .go file or binary capture()
+        runs; project_root, stop_at_imported, exclude_paths - as
+        TracebackHelper; go (str) - the go tool, for a .go file.
         Output: None.
         """
-        self.project_root = Path(project_root).resolve()
-        self.max_frames = max_frames
+        super().__init__(executable, project_root, stop_at_imported, exclude_paths)
+        self.go = go
 
-    def _project_rel(self, file: str) -> str | None:
+    def command(self, *args) -> list[str]:
         """
-        Inputs: file (str) - absolute path from a stack frame.
-        Output: str|None - posix path relative to project_root, or None when
-        the file is outside it.
+        Inputs: args - program arguments.
+        Output: list[str] - `go run <file> ...` for a .go file, else the binary.
         """
-        try:
-            return Path(file).resolve().relative_to(self.project_root).as_posix()
-        except (ValueError, OSError):
-            return None
+        if self.executable.endswith(".go"):
+            return [self.go, "run", self.executable, *map(str, args)]
+        return [self.executable, *map(str, args)]
 
-    def format(self, stderr: str) -> str | None:
+    def parse(self, output: str) -> TraceReport | None:
         """
-        Inputs: stderr (str) - what the program wrote to stderr.
-        Output: str|None - the report, or None when stderr holds no
-        "panic:" / "fatal error:" line (the caller then shows stderr as is).
+        Inputs: output (str) - stderr of the program (or of go test).
+        Output: TraceReport|None - the "panic:" / "fatal error:" lines as the
+        reason and the first goroutine's frames, innermost first; None when
+        there is no such line.
         """
-        lines = stderr.splitlines()
+        lines = (output or "").splitlines()
         start = next((i for i, l in enumerate(lines) if self.REASON_RE.match(l)), None)
         if start is None:
             return None
@@ -204,33 +221,23 @@ class GoTracebackHandler:
         reason = []
         i = start
         while i < len(lines) and lines[i].strip() and not self.GOROUTINE_RE.match(lines[i]):
-            reason.append(lines[i].strip())
+            reason.append(self.relativize(lines[i].strip()))
             i += 1
 
         while i < len(lines) and not self.GOROUTINE_RE.match(lines[i]):
             i += 1
         i += 1                                     # skip "goroutine 1 [running]:"
 
-        frames = []                                # (func, file, line, rel)
+        frames = []
         while i + 1 < len(lines) and lines[i].strip():
             m = self.FILE_RE.match(lines[i + 1])
             if m:
-                file = m.group("file")
-                frames.append((lines[i].strip(), file, m.group("line"),
-                               self._project_rel(file)))
+                file, line = m.group("file"), m.group("line")
+                frames.append(Frame(lines[i].strip(), self.resolve_path(file),
+                                    int(line), f"{file}:{line}"))
                 i += 2
             else:
                 i += 1
 
-        shown = [f for f in frames if f[3] is not None] or frames
-        hidden = len(frames) - len(shown)
-        out = ["RuntimeError: " + "\n".join(reason)]
-        if frames:
-            out += ["", "Traceback (most recent call first):"]
-            for func, file, line, rel in shown[:self.max_frames]:
-                out.append(f"  {rel or file}:{line} in {func}")
-            if len(shown) > self.max_frames:
-                out.append(f"  ... {len(shown) - self.max_frames} more frames")
-            if hidden:
-                out.append(f"  ({hidden} Go runtime/library frames hidden)")
-        return "\n".join(out)
+        reason[0] = "RuntimeError: " + reason[0]
+        return TraceReport(reason, frames)

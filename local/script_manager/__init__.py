@@ -5,7 +5,7 @@ from .csharp_script_helper import CSharpScriptHelper, CSharpTracebackHandler
 from .go_script_helper import GoScriptHelper, GoTracebackHandler
 from .java_script_helper import JavaScriptHelper, JavaTracebackHandler
 from .js_script_helper import JsScriptHelper, JSTracebackHandler
-from .python_script_helper import PythonScriptHelper, PythonTracebackHandler
+from .python_script_helper import PythonScriptHelper, PythonTracebackHelper
 from .rust_script_helper import RustScriptHelper, RustTracebackHandler
 from .text_script_helper import TextScriptHelper
 from .registry import ScriptRegistry
@@ -36,7 +36,7 @@ __all__ = [
     "JsScriptHelper",
     "LeanScriptHelper",
     "PythonScriptHelper",
-    "PythonTracebackHandler",
+    "PythonTracebackHelper",
     "RustScriptHelper",
     "RustTracebackHandler",
     "ScriptHelper",

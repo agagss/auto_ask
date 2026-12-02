@@ -40,6 +40,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from local.data_preview import MAX_ROW_DISPLAY
+
 # Files whose structure is sent instead of their data when asked for without [all].
 TABLE_EXTS = (".csv", ".tsv", ".xlsx", ".xlsm", ".parquet",
               ".duckdb", ".sqlite", ".sqlite3", ".db")
@@ -176,6 +178,26 @@ def describe(con, title, source, lines):
     lines.append("  first rows:\n    " + head.replace("\n", "\n    "))
 
 
+def show_rows(con, title, source, lines):
+    """Inputs: con; title (str); source (str) - SQL table source; lines (list).
+    Output: bool - the table has more than max_display rows; appends its size and
+    its first max_display rows (CSV) to lines."""
+    n = job["max_display"]
+    try:
+        count = con.execute(f"SELECT count(*) FROM {source}").fetchone()[0]
+        cur = con.execute(f"SELECT * FROM {source} LIMIT {n}")
+        cols = [d[0] for d in cur.description]
+        body = to_csv(cols, cur.fetchall()).rstrip("\n")
+    except Exception as e:
+        lines.append(f"|_ {title}  (could not be read: {str(e).splitlines()[0]})")
+        return False
+    more = count > n
+    lines.append(f"|_ {title}  ({count:,} rows x {len(cols)} columns)"
+                 + (f" - first {n} rows shown" if more else "") + ":")
+    lines.append(body)
+    return more
+
+
 try:
     import duckdb
     con = duckdb.connect(":memory:")
@@ -193,25 +215,37 @@ try:
             except Exception as e:
                 raise RuntimeError(f"Could not load {rel} into the database: {e}")
 
-    if job["mode"] == "schema":
-        lines = []
+    def tables_of(rel):
+        """Inputs: rel (str). Output: list[(title, SQL source)] - the tables of a data
+        file, or of an attached database (its tables and views)."""
+        if rel not in attached:
+            return readers(rel)
+        cat = attached[rel]
+        tabs = con.execute(
+            "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? "
+            "UNION ALL SELECT schema_name, view_name FROM duckdb_views() "
+            "WHERE database_name = ? AND NOT internal ORDER BY 1, 2", [cat, cat]).fetchall()
+        out = []
+        for schema_name, table in tabs[:job["max_sheets"]]:
+            full = f'{cat}."{schema_name}"."{table}"' if schema_name != "main" \
+                else f'{cat}."{table}"'
+            out.append((f"[table, {full}]", full))
+        return out
+
+    if job["mode"] in ("schema", "rows"):
+        lines, more = [], False
         for rel in names:
-            if rel in attached:
-                cat = attached[rel]
-                tabs = con.execute(
-                    "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? "
-                    "UNION ALL SELECT schema_name, view_name FROM duckdb_views() "
-                    "WHERE database_name = ? AND NOT internal ORDER BY 1, 2", [cat, cat]).fetchall()
-                if not tabs:
-                    lines.append(f"|_ [database, {cat}]  (no tables)")
-                for schema_name, table in tabs[:job["max_sheets"]]:
-                    full = f'{cat}."{schema_name}"."{table}"' if schema_name != "main" \
-                        else f'{cat}."{table}"'
-                    describe(con, f"[table, {full}]", full, lines)
-            else:
-                for title, source in readers(rel):
+            tabs = tables_of(rel)
+            if rel in attached and not tabs:
+                lines.append(f"|_ [database, {attached[rel]}]  (no tables)")
+            for title, source in tabs:
+                if job["mode"] == "schema":
                     describe(con, title, source, lines)
-        res.update(ok=True, kind="schema", text="\n".join(lines)[:max_chars])
+                else:
+                    more = show_rows(con, title, source, lines) or more
+        text = "\n".join(lines)
+        res.update(ok=True, kind=job["mode"], text=text[:max_chars], more=more,
+                   cut=len(text) > max_chars)
     else:
         cur = con.execute(job["sql"])
         columns = [d[0] for d in (cur.description or [])]
@@ -317,7 +351,8 @@ def _duckdb_job(root: str | Path, mode: str, sql: str = "", files=(),
     """
     job = {"root": str(Path(root).resolve()), "mode": mode, "sql": sql,
            "files": list(files), "max_rows": MAX_ROWS, "max_chars": MAX_CHARS,
-           "max_sheets": MAX_SHEETS, "head_rows": HEAD_ROWS}
+           "max_sheets": MAX_SHEETS, "head_rows": HEAD_ROWS,
+           "max_display": MAX_ROW_DISPLAY}
     return _run(_DUCKDB_RUNNER, ["{tmp}/job.json", "{tmp}/result.json"], root, timeout,
                 files={"job.json": json.dumps(job)})
 
@@ -347,6 +382,17 @@ def schema(rel_path: str, root: str | Path) -> dict:
     (DuckDB).
     """
     return _duckdb_job(root, "schema", files=[rel_path])
+
+
+def rows(rel_path: str, root: str | Path) -> dict:
+    """
+    Inputs: rel_path (str) - the table / database file, relative to root; root.
+    Output: dict - {"ok", "text", "more", "cut", "error"}: per sheet / table its size
+    and its rows as CSV - all of them when it has at most MAX_ROW_DISPLAY, else the
+    first MAX_ROW_DISPLAY (more = True for some table). For "file content" of a binary
+    table (.xlsx, .parquet, databases).
+    """
+    return _duckdb_job(root, "rows", files=[rel_path])
 
 
 def result_text(res: dict) -> str:

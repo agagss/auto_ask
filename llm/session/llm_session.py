@@ -461,6 +461,9 @@ class ChatSession(ReplyProtocol, ABC):
 
         self.running = True
         self.initialized = False
+        # The external action the run is waiting for, while it waits (None otherwise):
+        # {"problem", "action", "since"}. The GUI shows it in the run's live-log panel.
+        self.pending_external: dict | None = None
 
         self.playwright = None
         self.browser = None
@@ -488,7 +491,7 @@ class ChatSession(ReplyProtocol, ABC):
         # Reserved (created) at once, so two sessions started in the same second never
         # share a folder: the second gets log/<time>_2/ (_reserve_session_dir).
         self.session_dir = self._reserve_session_dir(self.log_root, self.chat_start_time)
-        self.log_dir = str(self.session_dir)   # diffs written via log_dir land here too
+        self.log_dir = str(self.session_dir)   # the agents' log_dir (same folder)
         # Exchanges logged so far (lines in history.jsonl). Only the count is kept:
         # each exchange is appended to the file once and not held in memory.
         self._history_rounds = 0
@@ -506,6 +509,9 @@ class ChatSession(ReplyProtocol, ABC):
         # Every version of the files the LLM asks for or changes, and which versions were
         # sent to the chat (log/<time>/file_history/index.json).
         self.file_history = FileHistory(self.session_dir)
+        # initialize() continued an earlier chat (its URL or the title's saved chat), so
+        # the first message is a resume notice (agents/pipeline_agent.py _first_prompt).
+        self.resumed = False
         self._session_named = False            # run() gave the log folder its task name
         self._last_chat_url: str | None = None # chat URL at the last exchange
         # Replies the chat holds (see "Reply rounds"); read from the resume token the
@@ -521,7 +527,11 @@ class ChatSession(ReplyProtocol, ABC):
         # What "### I need: session task / current task list / folder hierarchy" is
         # answered with (_need_blocks); set by the agent that runs the task.
         self.session_task: str | None = None
-        self.task_list_provider = None          # () -> str | None (checklist JSON)
+        # The task text this chat was last given (remember_task_text): meta.json
+        # "last_task_text", and the resume token too, so a resumed chat can tell that
+        # its task changed (previous_task_text).
+        self.last_task_text: str | None = None
+        self.task_list_provider = None         # () -> str | None (checklist JSON)
         self.folder_hierarchy_provider = None   # () -> str (the folder tree)
         # Whole tracebacks of the last check that were sent shortened ({"label", "text"});
         # the answer to "### I need: full traceback". Reset by the pipeline before a check.
@@ -679,6 +689,8 @@ class ChatSession(ReplyProtocol, ABC):
         were sent, are in log/<time>/file_history/index.json (local/file_history.py).
         Once a pipeline started a task checklist (new_checklist): "checklist" (the
         current {task: status}) and "checklist_history" (every update, as a diff).
+        "last_task_text": the task text the chat was last given (remember_task_text),
+        once there is one.
         The URL is the one seen at the last exchange, so deleting the chat
         afterwards does not overwrite it.
         """
@@ -700,6 +712,8 @@ class ChatSession(ReplyProtocol, ABC):
             meta["checklist_history"] = list(self.task_checklist.history)
         if self.delete_status is not None:
             meta["chat_delete"] = self.delete_status
+        if self.last_task_text:
+            meta["last_task_text"] = self.last_task_text
         return meta
 
     def _write_session_meta(self) -> None:
@@ -970,8 +984,11 @@ class ChatSession(ReplyProtocol, ABC):
     async def _generating(self) -> bool:
         """
         Inputs: none. Output: bool - a STOP_BUTTON_SELECTORS button is visible (the
-        site is still writing a reply).
+        site is still writing a reply). Every wait loop polls this, so it also checks
+        (at most every KEEP_VISIBLE_CHECK_SEC) that the page is still drawn
+        (keep_visible): a window minimized meanwhile is parked again.
         """
+        await self.keep_visible()
         for selector in getattr(self, "STOP_BUTTON_SELECTORS", []):
             try:
                 loc = self.page.locator(selector)
@@ -1005,7 +1022,12 @@ class ChatSession(ReplyProtocol, ABC):
     # One rule for every session: when a prompt counts as sent, and when a
     # reply counts as done
     # ------------------------------------------------------------------
-    SEND_CONFIRM_SEC = 60     # wait_prompt_sent: default time for proof of a send
+    # Shared send (submit_prompt): the same attempts and waits for every session.
+    SEND_ATTEMPTS = 3           # tries before giving up (each one checked first)
+    SEND_BUTTON_WAIT_SEC = 5    # look for an enabled Send button (all selectors together)
+    SEND_CONFIRM_SEC = 30       # wait for proof that the prompt went out
+    SEND_RECHECK_SEC = 2        # before a retry: did the last attempt go out late?
+    SEND_BUTTON_SELECTORS: list[str] = []
 
     async def wait_prompt_sent(self, composer, timeout_sec: float | None = None,
                                also=None, blocked=None, what: str = "prompt") -> str:
@@ -1042,6 +1064,130 @@ class ChatSession(ReplyProtocol, ABC):
                     f"{self._tag()} {what} was not sent: it is still in the composer "
                     f"after {timeout_sec:g}s.")
             await asyncio.sleep(self.REPLY_POLL_SEC)
+
+    async def _button_ready(self, button) -> bool:
+        """
+        Inputs: button (Locator) - a visible Send button candidate.
+        Output: bool - True when it can be clicked (not aria-disabled, enabled).
+        Sessions with another "disabled" marker override this.
+        """
+        if await button.get_attribute("aria-disabled") == "true":
+            return False
+        return await button.is_enabled()
+
+    async def find_send_button(self, timeout_sec: float | None = None):
+        """
+        Inputs: timeout_sec (float|None) - how long to look (None = SEND_BUTTON_WAIT_SEC).
+        Output: Locator | None - the last visible, ready Send button. EVERY selector
+        of SEND_BUTTON_SELECTORS is checked on each poll (every 0.25 s), in order,
+        so the whole list shares one timeout. None when none shows up in time.
+        """
+        timeout = self.SEND_BUTTON_WAIT_SEC if timeout_sec is None else timeout_sec
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            self.ensure_running()
+            for selector in self.SEND_BUTTON_SELECTORS:
+                try:
+                    button = self.page.locator(f"{selector} >> visible=true").last
+                    if await button.count() and await self._button_ready(button):
+                        return button
+                except Exception:
+                    continue
+            if loop.time() >= deadline:
+                return None
+            await asyncio.sleep(0.25)
+
+    async def _click_send_button(self, button) -> str | None:
+        """
+        Inputs: button (Locator) - a ready Send button.
+        Output: str | None - "click" or "js click" when clicked, None when both fail.
+        """
+        try:
+            await button.click(timeout=5000)
+            return "click"
+        except Exception:
+            try:
+                await button.evaluate("b => b.click()")
+                return "js click"
+            except Exception:
+                return None
+
+    async def _nudge_composer(self, composer) -> None:
+        """
+        Inputs: composer (Locator). Output: None. Hook to make the site register the
+        pasted text (e.g. a key press) when no Send button appears; default: nothing.
+        """
+        return None
+
+    async def _confirm_sent(self, composer, timeout_sec: float, also, blocked,
+                            what: str) -> str | None:
+        """
+        Inputs: as wait_prompt_sent.
+        Output: str | None - the proof seen (wait_prompt_sent), or None when the plain
+        timeout passed. Any other error (a limit banner, a stopped session, a
+        RuntimeError subclass such as ContextWindowFull) is raised as is.
+        """
+        try:
+            return await self.wait_prompt_sent(composer, timeout_sec, also=also,
+                                               blocked=blocked, what=what)
+        except RuntimeError as exc:
+            if type(exc) is not RuntimeError:
+                raise
+            self.ensure_running()          # raises if the session stopped
+            if blocked is not None:
+                await blocked()            # raises if a banner explains the failure
+            return None
+
+    async def submit_prompt(self, composer, also=None, blocked=None,
+                            what: str = "prompt") -> str:
+        """
+        Inputs: composer (Locator) - the prompt box, already holding the prompt;
+        also, blocked - extra proofs / blocker check, passed to wait_prompt_sent;
+        what (str) - name used in the log and error.
+        Output: str - the proof the prompt went out. Up to SEND_ATTEMPTS attempts,
+        each: find a Send button (SEND_BUTTON_WAIT_SEC, all selectors together;
+        nudge the composer and look once more if none), click it, else press Enter;
+        then wait SEND_CONFIRM_SEC for proof. Before a retry, re-checks for
+        SEND_RECHECK_SEC whether the last attempt went out late, so a prompt is never
+        sent twice. Raises RuntimeError after the last failed attempt.
+        """
+        tag = self._tag()
+        for attempt in range(1, self.SEND_ATTEMPTS + 1):
+            if attempt > 1:
+                how = await self._confirm_sent(composer, self.SEND_RECHECK_SEC,
+                                               also, blocked, what)
+                if how:
+                    print(f"[{tag}] Prompt went out late ({how}).")
+                    return how
+                await self._nudge_composer(composer)
+
+            button = await self.find_send_button()
+            if button is None:
+                await self._nudge_composer(composer)
+                button = await self.find_send_button(timeout_sec=1)
+
+            via = await self._click_send_button(button) if button is not None else None
+            if via is None:
+                try:
+                    await composer.focus()
+                except Exception:
+                    pass
+                await composer.press("Enter")
+                via = "Enter"
+
+            how = await self._confirm_sent(composer, self.SEND_CONFIRM_SEC,
+                                           also, blocked, what)
+            if how:
+                print(f"[{tag}] Prompt sent ({via}; {how}).")
+                return how
+            print(f"[{tag}] Send attempt {attempt}/{self.SEND_ATTEMPTS} ({via}) "
+                  "did not go out.")
+
+        raise RuntimeError(
+            f"{tag} did not send the {what} after {self.SEND_ATTEMPTS} attempts "
+            f"(Send button wait {self.SEND_BUTTON_WAIT_SEC}s, confirm wait "
+            f"{self.SEND_CONFIRM_SEC}s each). Current URL: {self.page.url}")
 
     async def wait_reply_done(self, copy_button, timeout_ms: int, appear_ms: int = 0,
                               what: str = "reply") -> None:
@@ -1477,12 +1623,19 @@ class ChatSession(ReplyProtocol, ABC):
         include: Iterable[str] | None = None,
         exclude: Iterable[str] | None = None,
         files: Iterable[str] | None = None,
+        test_files: Iterable[str] | None = None,
         **kwargs,
     ) -> bool:
         """
-        Inputs: task (str); target_filename (str|Path|None) - a file whose full source
-        goes in every prompt (relative to folder_name, or a full path); folder_name
+        Inputs: task (str); target_filename (str|Path|None) - older name of ONE test
+        file (relative to folder_name, or a full path; kept for old callers: it is added
+        to test_files and no longer pasted into the prompt); folder_name
         (str|Path|None) - project folder (also the chat-title suffix);
+        test_files (Iterable[str]|None) - the Test files: programs of the project that
+        every check runs after the LLM's own tests, each must exit with code 0 (names /
+        globs at any depth or paths with "/", relative to folder_name; local/
+        ignore_rules.py syntax; MultiAgent.run); None/empty = none listed (each language
+        then runs the program it finds by itself);
         include (Iterable[str]|None) - the Include list (local/ignore_rules.py
         syntax, gitignore style, e.g. "src/", "*.py"): the only files the LLM sees
         in the folder tree, the pasted project files and extra-file requests
@@ -1520,11 +1673,12 @@ class ChatSession(ReplyProtocol, ABC):
                 "multi", "starting",
                 folder=str(folder_name) if folder_name else None,
                 target=str(target_filename) if target_filename else None,
+                task=task,
             )
             ag = self._make_agent("multi")
             ok = await ag.run(
                 task=task, target_filename=target_filename,
-                folder_name=folder_name, **kwargs,
+                folder_name=folder_name, test_files=test_files, **kwargs,
             )
         except BaseException as e:
             if not self.run_finished:            # MultiAgent did not record it
@@ -1976,14 +2130,345 @@ class ChatSession(ReplyProtocol, ABC):
         context.on("page",
                    lambda page: asyncio.ensure_future(self._focus_page(context, page)))
 
-    # The bot's Chrome window stays out of the way: minimized as soon as the session's
-    # tab is open, and never raised again (raise_tab does nothing) - except while the
-    # run waits for you to sign in, when it is shown and minimized again afterwards.
-    # The page keeps working minimized: focus is emulated (clipboard, Copy buttons),
-    # clicks need no drawing (click_unfocused), timers are not throttled
-    # (CHROME_EXTRA_ARGS). False = the window behaves as before (opened in front, the
-    # tab brought to the front before each prompt). Set per class or per bot.
+    # The bot's Chrome window stays out of the way WITHOUT being minimized: a minimized
+    # window (or a tab that is not the active one of its window) is "hidden" - Chrome
+    # draws no frames for it, whatever CHROME_EXTRA_ARGS say, so requestAnimationFrame,
+    # IntersectionObserver and ResizeObserver stop. ChatGPT and claude.ai render the
+    # streamed reply, its Copy button and their virtualized turn list through those,
+    # so a send / reply wait hung until the window was shown again. Instead the window
+    # is left in the normal state and parked off-screen (PARK_WINDOW_BOUNDS); with
+    # --disable-backgrounding-occluded-windows a covered or off-screen window keeps
+    # drawing. keep_visible re-parks it if it gets minimized anyway. While the run waits
+    # for you to sign in it is put back where it was (show_window), and parked again
+    # afterwards. False = the window behaves as before (opened in front, the tab
+    # brought to the front before each prompt). Set per class or per bot.
     BACKGROUND_WINDOW = True
+    # Linux / X11: Chrome opens in front as usual, then its window is moved once to the
+    # BOTTOM of the window stack (behind every window open now; a normal window, not
+    # minimized, not pinned below - it comes in front again when you click it) and the
+    # window that was active before Chrome opened gets the focus back. It keeps
+    # drawing there. Only when the window manager ignores that request is the window
+    # given its "always below" state instead. Needs `wmctrl` and `xprop` (sudo apt
+    # install wmctrl x11-utils) and libX11; without them (or on Windows / macOS / a
+    # native Wayland Chrome) the window is moved to PARK_WINDOW_BOUNDS instead.
+    # False = never lowered.
+    LOWER_WINDOW = True
+    # Where the parked window goes when it cannot be lowered (CDP
+    # Browser.setWindowBounds, screen pixels). Some window managers clamp it back onto
+    # the screen. None = do not move it.
+    PARK_WINDOW_BOUNDS: dict | None = {"left": -20000, "top": 0, "width": 1280, "height": 900}
+    X11_WINDOW_WAIT_SEC = 10       # lower_window: wait this long for Chrome's window to map
+    # A window that has just opened is often raised again by the window manager (or
+    # Chrome) a moment after it was moved down: lower_window keeps moving it to the
+    # bottom for up to this long, until it has stayed there LOWER_STABLE_SEC.
+    LOWER_SETTLE_SEC = 6
+    LOWER_STABLE_SEC = 1.5
+    # Print every step of hide_window / lower_window ("[<LLM>][window] ..."), to find
+    # out why the window does not go behind the others. False = only the summary lines.
+    WINDOW_DEBUG = True
+
+    def _wdbg(self, msg: str) -> None:
+        """
+        Inputs: msg (str). Output: None - prints "[<tag>][window] msg" when
+        WINDOW_DEBUG is on.
+        """
+        if self.WINDOW_DEBUG:
+            print(f"[{self._tag()}][window] {msg}", flush=True)
+
+    @staticmethod
+    def _x11_ok() -> bool:
+        """
+        Inputs: none.
+        Output: bool - True on Linux with an X display and wmctrl installed (what
+        lower_window needs).
+        """
+        return (sys.platform.startswith("linux") and bool(os.environ.get("DISPLAY"))
+                and shutil.which("wmctrl") is not None)
+
+    @staticmethod
+    def _x11_run(*args: str) -> str:
+        """
+        Inputs: args (str) - a command and its arguments (wmctrl / xprop).
+        Output: str - its stdout ("" on any error or after 3 s). Never raises.
+        """
+        try:
+            return subprocess.run(list(args), capture_output=True, text=True,
+                                  timeout=3).stdout or ""
+        except Exception:
+            return ""
+
+    @classmethod
+    def _x11_active_window(cls) -> str | None:
+        """
+        Inputs: none.
+        Output: str | None - the X window id ("0x…") that has the focus now
+        (_NET_ACTIVE_WINDOW, read with xprop), None when it cannot be read.
+        """
+        if not cls._x11_ok() or not shutil.which("xprop"):
+            return None
+        m = re.search(r"#\s*(0x[0-9a-fA-F]+)",
+                      cls._x11_run("xprop", "-root", "_NET_ACTIVE_WINDOW"))
+        return m.group(1) if m and int(m.group(1), 16) else None
+
+    def _x11_chrome_windows(self) -> list[str]:
+        """
+        Inputs: none (uses self.profile_dir / self.chrome_process).
+        Output: list[str] - X window ids (wmctrl -l -p) owned by this session's Chrome
+        browser process (the pid in the profile's SingletonLock, else the process this
+        session started); [] when it is unknown or has no mapped window.
+        """
+        lock_pid = self.profile_owner_pid(self.profile_dir) if self.login else None
+        proc_pid = self.chrome_process.pid if self.chrome_process is not None else None
+        pid = lock_pid if lock_pid is not None else proc_pid
+        listing = self._x11_run("wmctrl", "-l", "-p")
+        wins = []
+        for line in listing.splitlines():
+            parts = line.split(None, 4)
+            if pid is not None and len(parts) >= 3 and parts[2] == str(pid):
+                wins.append(parts[0])
+        # Logged only when something changed, so the wait loops do not flood the log.
+        sig = (lock_pid, proc_pid, tuple(wins), len(listing.splitlines()))
+        if sig != getattr(self, "_wdbg_last_wins", None):
+            self._wdbg_last_wins = sig
+            self._wdbg(f"find windows: profile lock pid={lock_pid}, started process "
+                       f"pid={proc_pid} -> looking for pid {pid}; wmctrl lists "
+                       f"{len(listing.splitlines())} window(s); matching: {wins or 'none'}")
+            if not wins:
+                for line in listing.splitlines()[:30]:
+                    self._wdbg(f"  wmctrl: {line}")
+        return wins
+
+    @staticmethod
+    def _x11_restack_bottom(win: str) -> str:
+        """
+        Inputs: win (str) - an X window id ("0x…").
+        Output: str - "sent" when the request was sent, else why not: asks the window manager to put
+        the window at the bottom of the stack (EWMH _NET_RESTACK_WINDOW, detail
+        Below, no sibling), through libX11 with ctypes (no extra package). Only the
+        stacking order changes: the window is not minimized and gets no "below"
+        state. Never raises.
+        """
+        import ctypes
+        import ctypes.util
+        try:
+            name = ctypes.util.find_library("X11")
+            if not name:
+                return "libX11 not found (ctypes.util.find_library)"
+            x = ctypes.cdll.LoadLibrary(name)
+            x.XOpenDisplay.restype = ctypes.c_void_p
+            x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x.XDefaultRootWindow.restype = ctypes.c_ulong
+            x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x.XInternAtom.restype = ctypes.c_ulong
+            x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x.XFlush.argtypes = [ctypes.c_void_p]
+            x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+            class ClientMessage(ctypes.Structure):
+                """XClientMessageEvent (format 32)."""
+                _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                            ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                            ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                            ("format", ctypes.c_int), ("data", ctypes.c_long * 5)]
+
+            class XEvent(ctypes.Union):
+                """XEvent: the client message, padded to the full event size."""
+                _fields_ = [("xclient", ClientMessage), ("pad", ctypes.c_long * 24)]
+
+            x.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+                                     ctypes.c_long, ctypes.POINTER(XEvent)]
+            dpy = x.XOpenDisplay(None)
+            if not dpy:
+                return f"XOpenDisplay failed (DISPLAY={os.environ.get('DISPLAY')!r})"
+            try:
+                ev = XEvent()
+                m = ev.xclient
+                m.type, m.send_event, m.display = 33, 1, dpy      # 33 = ClientMessage
+                m.window = int(win, 16)
+                m.message_type = x.XInternAtom(dpy, b"_NET_RESTACK_WINDOW", 0)
+                m.format = 32
+                m.data[0], m.data[1], m.data[2] = 2, 0, 1   # source: pager, no sibling, Below
+                mask = (1 << 20) | (1 << 19)  # SubstructureRedirect | SubstructureNotify
+                sent = x.XSendEvent(dpy, x.XDefaultRootWindow(dpy), 0, mask,
+                                    ctypes.byref(ev))
+                x.XFlush(dpy)
+                return "sent" if sent else "XSendEvent returned 0"
+            finally:
+                x.XCloseDisplay(dpy)
+        except Exception as e:
+            return f"error: {type(e).__name__}: {e}"
+
+    def _x11_behind_all(self, wins: list[str], log: bool = False) -> bool:
+        """
+        Inputs: wins (list[str]) - this Chrome's X window ids.
+        Output: bool - True when, in the window manager's stacking order
+        (_NET_CLIENT_LIST_STACKING, bottom first), every one of them lies below every
+        other normal window (the desktop and panels / docks are not counted). False
+        when it is not so or the order cannot be read. log (bool) - print the order
+        and the window that is in the way (_wdbg).
+        """
+        raw = self._x11_run("xprop", "-root", "_NET_CLIENT_LIST_STACKING")
+        ids = [int(h, 16) for h in re.findall(r"0x[0-9a-fA-F]+", raw)]
+        mine = {int(w, 16) for w in wins}
+        if log:
+            order = ", ".join(("*" if v in mine else "") + hex(v) for v in ids)
+            self._wdbg(f"stacking order (bottom first, * = this Chrome): {order if order else repr(raw)}")
+        if not ids or not mine & set(ids):
+            if log:
+                self._wdbg("  -> cannot judge: the order is empty or holds none of "
+                           "this Chrome's windows")
+            return False
+        top_of_mine = max(i for i, v in enumerate(ids) if v in mine)
+        for v in ids[:top_of_mine]:
+            if v in mine:
+                continue
+            kind = self._x11_run("xprop", "-id", hex(v), "_NET_WM_WINDOW_TYPE")
+            if "DESKTOP" not in kind and "DOCK" not in kind:
+                if log:
+                    title = self._x11_run("xprop", "-id", hex(v), "WM_NAME").strip()
+                    self._wdbg(f"  -> NOT behind all: {hex(v)} ({title}; {kind.strip()}) "
+                               "is below this Chrome's window")
+                return False             # a normal window is still below one of ours
+        if log:
+            self._wdbg("  -> behind every other normal window")
+        return True
+
+    def _lower_window_sync(self) -> int:
+        """
+        Inputs: none.
+        Output: int - how many Chrome windows were moved behind the others. Waits up
+        to X11_WINDOW_WAIT_SEC for them to appear, moves each to the bottom of the
+        stack (_x11_restack_bottom: not minimized, not pinned), gives the focus back
+        to the window that had it before Chrome opened (self._prev_active_window),
+        then checks the order (_x11_behind_all); only if the window manager ignored
+        the request is the "always below" state set instead (wmctrl -b add,below).
+        Blocking: run in a thread.
+        """
+        import time
+        self._wdbg(f"lowering: waiting up to {self.X11_WINDOW_WAIT_SEC}s for this "
+                   "Chrome's window")
+        started = time.monotonic()
+        deadline = started + self.X11_WINDOW_WAIT_SEC
+        wins = self._x11_chrome_windows()
+        while not wins and time.monotonic() < deadline:
+            time.sleep(0.2)
+            wins = self._x11_chrome_windows()
+        if not wins:
+            print(f"[{self._tag()}] No X11 window of this Chrome found after "
+                  f"{self.X11_WINDOW_WAIT_SEC}s (wmctrl -l -p); cannot move it behind.")
+            return 0
+        self._wdbg(f"window(s) found after {time.monotonic() - started:.1f}s: {wins}")
+        back = getattr(self, "_prev_active_window", None)
+        self._wdbg(f"window to give the focus back to: {back}"
+                   + (" (one of this Chrome's own: skipped)" if back in wins else ""))
+        self._x11_behind_all(wins, log=True)
+        settle_end = time.monotonic() + self.LOWER_SETTLE_SEC
+        stable_since = None
+        tries = 0
+        while time.monotonic() < settle_end:
+            if self._x11_behind_all(wins):
+                stable_since = stable_since or time.monotonic()
+                if time.monotonic() - stable_since >= self.LOWER_STABLE_SEC:
+                    break                            # stayed at the bottom: done
+            else:
+                stable_since = None
+                tries += 1
+                for w in wins:
+                    self._wdbg(f"try {tries}: _NET_RESTACK_WINDOW(Below) for {w}: "
+                               f"{self._x11_restack_bottom(w)}")
+                if back and back not in wins:
+                    self._x11_run("wmctrl", "-i", "-a", back)
+                    self._wdbg(f"try {tries}: focus given back to {back}; active now: "
+                               f"{self._x11_active_window()}")
+                time.sleep(0.3)                      # the window manager restacks
+                self._x11_behind_all(wins, log=True)
+                continue
+            time.sleep(0.3)                          # the window manager restacks
+            wins = self._x11_chrome_windows() or wins   # a window may be added late
+        print(f"[{self._tag()}] Window(s) {', '.join(wins)}: moved to the bottom "
+              f"{tries} time(s); behind the others now: {self._x11_behind_all(wins)}.")
+        if not self._x11_behind_all(wins):
+            print(f"[{self._tag()}] The window manager did not move the window to the "
+                  "bottom; giving it the 'always below' state instead.")
+            for w in wins:
+                self._x11_run("wmctrl", "-i", "-r", w, "-b", "add,below")
+                self._wdbg(f"{w} _NET_WM_STATE now: "
+                           f"{self._x11_run('xprop', '-id', w, '_NET_WM_STATE').strip()}")
+            self._x11_behind_all(wins, log=True)
+        return len(wins)
+
+    async def lower_window(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True when the window was put below every other window
+        (_lower_window_sync); False when LOWER_WINDOW is off, headless, or it cannot
+        be done here (the reason is printed once). Never raises.
+        """
+        import ctypes.util
+        self._wdbg(f"lower_window: LOWER_WINDOW={self.LOWER_WINDOW}, headless={self.headless}, "
+                   f"platform={sys.platform}, DISPLAY={os.environ.get('DISPLAY')!r}, "
+                   f"WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY')!r}, "
+                   f"XDG_SESSION_TYPE={os.environ.get('XDG_SESSION_TYPE')!r}, "
+                   f"wmctrl={shutil.which('wmctrl')}, xprop={shutil.which('xprop')}, "
+                   f"libX11={ctypes.util.find_library('X11')}, x11_ok={self._x11_ok()}")
+        if not self.LOWER_WINDOW or self.headless:
+            return False
+        if self._x11_ok():
+            try:
+                if await asyncio.to_thread(self._lower_window_sync):
+                    return True
+            except Exception as e:
+                print(f"[{self._tag()}] Could not lower the browser window: {e}")
+        if not getattr(self, "_lower_warned", False):
+            self._lower_warned = True
+            print(f"[{self._tag()}] Cannot put the browser window behind the others "
+                  "here (needs Linux/X11 with wmctrl and xprop: sudo apt install wmctrl "
+                  "x11-utils; a native Wayland Chrome cannot be lowered); moving it "
+                  "off-screen instead.")
+        return False
+
+    async def _unlower_window(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Takes the "below" state off this Chrome's windows again (so it
+        can come in front, e.g. to sign in). Never raises.
+        """
+        if not self._x11_ok():
+            return
+        def run():
+            """Inputs: none. Output: None - wmctrl -b remove,below on each window."""
+            for w in self._x11_chrome_windows():
+                self._x11_run("wmctrl", "-i", "-r", w, "-b", "remove,below")
+        try:
+            await asyncio.to_thread(run)
+        except Exception:
+            pass
+    KEEP_VISIBLE_CHECK_SEC = 3     # keep_visible: most often the page's visibility is read
+
+    async def _window_cdp(self, method: str, bounds: dict | None = None) -> dict | None:
+        """
+        Inputs: method (str) - "get" (Browser.getWindowBounds) or "set"
+        (Browser.setWindowBounds); bounds (dict|None) - the bounds to set.
+        Output: dict | None - "get": the window's bounds; "set": {} once set; None when
+        headless, there is no page or the browser cannot do it (printed). Never raises.
+        """
+        if self.headless or self.page is None or self.context is None:
+            return None
+        try:
+            cdp = await self.context.new_cdp_session(self.page)
+            try:
+                win = await cdp.send("Browser.getWindowForTarget")
+                if method == "get":
+                    return win.get("bounds") or {}
+                await cdp.send("Browser.setWindowBounds",
+                               {"windowId": win["windowId"], "bounds": bounds or {}})
+                return {}
+            finally:
+                await cdp.detach()
+        except Exception as e:
+            print(f"[{self._tag()}] Could not {method} the browser window bounds "
+                  f"({bounds}): {e}")
+            return None
 
     async def set_window_state(self, state: str) -> bool:
         """
@@ -1992,43 +2477,134 @@ class ChatSession(ReplyProtocol, ABC):
         (CDP Browser.setWindowBounds). Nothing (False) when headless or the browser
         cannot do it. Never raises.
         """
-        if self.headless or self.page is None or self.context is None:
-            return False
+        return await self._window_cdp("set", {"windowState": state}) is not None
+
+    async def _page_visibility(self) -> str | None:
+        """
+        Inputs: none.
+        Output: str | None - the page's document.visibilityState ("visible" /
+        "hidden"), None when it cannot be read within 3 s. Never raises.
+        """
         try:
-            cdp = await self.context.new_cdp_session(self.page)
-            try:
-                win = await cdp.send("Browser.getWindowForTarget")
-                await cdp.send("Browser.setWindowBounds",
-                               {"windowId": win["windowId"], "bounds": {"windowState": state}})
-            finally:
-                await cdp.detach()
-            return True
-        except Exception as e:
-            print(f"[{self._tag()}] Could not set the browser window to {state}: {e}")
-            return False
+            return await asyncio.wait_for(
+                self.page.evaluate("() => document.visibilityState"), timeout=3)
+        except Exception:
+            return None
 
     async def hide_window(self) -> None:
         """
         Inputs: none.
-        Output: None. With BACKGROUND_WINDOW: minimizes the session's Chrome window, so
-        it sits behind every other window. Never raises.
+        Output: None. With BACKGROUND_WINDOW: keeps the session's Chrome window drawing
+        but out of the way - normal state (never minimized, see BACKGROUND_WINDOW),
+        put below every other window (lower_window), or, where that cannot be done,
+        moved to PARK_WINDOW_BOUNDS. Its bounds before the first park are kept for
+        show_window. Never raises.
         """
-        if self.BACKGROUND_WINDOW and await self.set_window_state("minimized"):
-            print(f"[{self._tag()}] Browser window minimized (BACKGROUND_WINDOW).")
+        self._wdbg(f"hide_window: BACKGROUND_WINDOW={self.BACKGROUND_WINDOW}, "
+                   f"headless={self.headless}, page is {await self._page_visibility()}")
+        if not self.BACKGROUND_WINDOW or self.headless:
+            return
+        if getattr(self, "_window_home", None) is None:
+            home = await self._window_cdp("get")
+            self._wdbg(f"window bounds before parking (CDP): {home}")
+            if home and home.get("windowState", "normal") == "normal":
+                self._window_home = {k: home[k] for k in ("left", "top", "width", "height")
+                                     if k in home}
+        if not await self.set_window_state("normal"):     # leave a minimized state first
+            self._wdbg("could not set the window to normal (CDP); stopping here")
+            return
+        self._wdbg("window set to normal (CDP)")
+        if await self.lower_window():
+            where = "behind the other windows"
+        elif self.PARK_WINDOW_BOUNDS:
+            await self._window_cdp("set", dict(self.PARK_WINDOW_BOUNDS))
+            where = "off-screen"
+        else:
+            where = "where it is"
+        print(f"[{self._tag()}] Browser window kept {where}, not minimized "
+              f"(BACKGROUND_WINDOW; page is {await self._page_visibility()}).")
+
+    async def show_window(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Puts the parked window back where it was before hide_window (or
+        at 0,0) in the normal state and brings the tab to the front, so you can use it
+        (sign in). Never raises.
+        """
+        await self.set_window_state("normal")
+        await self._unlower_window()
+        home = getattr(self, "_window_home", None) or {"left": 0, "top": 0}
+        await self._window_cdp("set", dict(home))
+        try:
+            await asyncio.wait_for(self.page.bring_to_front(), timeout=5)
+        except Exception:
+            pass
+
+    async def keep_visible(self) -> None:
+        """
+        Inputs: none.
+        Output: None. With BACKGROUND_WINDOW in a windowed browser, at most every
+        KEEP_VISIBLE_CHECK_SEC: when the page reports "hidden" (its window was
+        minimized, or its tab is not the active one of its window), parks the window
+        again (hide_window); if it is still hidden then, makes the tab the active one
+        (page.bring_to_front - this may raise the window once). Never raises.
+        """
+        if not self.BACKGROUND_WINDOW or self.headless or self.page is None:
+            return
+        loop = asyncio.get_running_loop()
+        if loop.time() - getattr(self, "_visible_checked", -1e9) < self.KEEP_VISIBLE_CHECK_SEC:
+            return
+        self._visible_checked = loop.time()
+        if await self._page_visibility() != "hidden":
+            return
+        print(f"[{self._tag()}] The page is hidden (window minimized or tab in the "
+              "background), so the site stops drawing; parking the window instead.")
+        await self.hide_window()
+        if await self._page_visibility() == "hidden":
+            print(f"[{self._tag()}] Still hidden: making this tab the active one.")
+            try:
+                await asyncio.wait_for(self.page.bring_to_front(), timeout=5)
+            except Exception:
+                pass
+            await self.hide_window()
 
     async def raise_tab(self) -> None:
         """
         Inputs: none.
         Output: None. Brings the session's tab to the front (page.bring_to_front, at most
-        5 s), which also raises its window - skipped with BACKGROUND_WINDOW in a windowed
-        browser, so the window stays behind the others. Never raises.
+        5 s), which also raises its window. With BACKGROUND_WINDOW in a windowed
+        browser it only makes sure the page is still drawn (keep_visible), so the
+        window stays out of the way. Never raises.
         """
         if self.BACKGROUND_WINDOW and not self.headless:
+            await self.keep_visible()
             return
         try:
             await asyncio.wait_for(self.page.bring_to_front(), timeout=5)
         except Exception:
             pass
+
+    async def _new_window_page(self):
+        """
+        Inputs: none (uses self.browser and self.context, CDP-connected).
+        Output: Page - a new blank tab in a NEW window of its own (CDP
+        Target.createTarget newWindow), so it is the active tab there and never hidden
+        behind another session's tab. Falls back to context.new_page() (a tab in an
+        existing window) when that fails.
+        """
+        try:
+            cdp = await self.browser.new_browser_cdp_session()
+            try:
+                async with self.context.expect_page(timeout=10000) as info:
+                    await cdp.send("Target.createTarget",
+                                   {"url": "about:blank", "newWindow": True})
+                return await info.value
+            finally:
+                await cdp.detach()
+        except Exception as e:
+            print(f"[{self._tag()}] Could not open a window of its own ({e}); "
+                  "using a new tab.")
+            return await self.context.new_page()
 
     async def open_browser(self, login: bool, host: str, tag: str,
                            extra_args=()) -> None:
@@ -2042,6 +2618,11 @@ class ChatSession(ReplyProtocol, ABC):
         self.context, self.page and (login mode) self.chrome_process, all honouring
         self.headless. Stops Playwright again and re-raises if start-up fails.
         """
+        # The window you are working in now: it gets the focus back once the new
+        # Chrome window has been put behind it (lower_window).
+        self._prev_active_window = await asyncio.to_thread(self._x11_active_window)
+        self._wdbg(f"open_browser: active window before Chrome opens: "
+                   f"{self._prev_active_window}")
         self.playwright = await async_playwright().start()
         try:
             if login:
@@ -2057,9 +2638,10 @@ class ChatSession(ReplyProtocol, ABC):
                     first = self._register_chrome()
                     # Every session works in its OWN tab: the first session of this
                     # Chrome may use a blank tab (a new Chrome's start tab); a tab already
-                    # on the site is never taken (pick_page), every other case opens a new one.
+                    # on the site is never taken (pick_page), every other case opens a new
+                    # one - in a window of its own, so it is never a hidden background tab.
                     self.page = ((self.pick_page(self.context, host) if first else None)
-                                 or await self.context.new_page())
+                                 or await self._new_window_page())
                 finally:
                     lock.release()
                 # Always (not only headless): a page that does not think it has focus
@@ -2089,6 +2671,9 @@ class ChatSession(ReplyProtocol, ABC):
         await self.open_browser(login=self.login, host=self.HOST, tag=tag)
         print(f"[{tag}] Navigating to {tag}...")
         await self.page.goto(self.START_URL or self.BASE_URL, wait_until="domcontentloaded")
+        if self.BACKGROUND_WINDOW:      # loading the site can bring the window up again
+            self._wdbg("site loaded: lowering the window once more")
+            await self.lower_window()
         if self.login or self.LOGIN_ALWAYS:
             await self._wait_for_login()
         print(f"[{tag}] Session active.")
@@ -2155,11 +2740,7 @@ class ChatSession(ReplyProtocol, ABC):
                           f"(waiting up to {limit:g}s)...")
                     announced = True
                     if self.BACKGROUND_WINDOW:       # you need to see it to sign in
-                        await self.set_window_state("normal")
-                        try:
-                            await asyncio.wait_for(self.page.bring_to_front(), timeout=5)
-                        except Exception:
-                            pass
+                        await self.show_window()
                 await self.update_overlay(
                     self.LOGIN_TIP.format(tag=tag, left=max(int(deadline - now), 0)),
                     color=self.OVERLAY_WAIT)
@@ -2593,8 +3174,10 @@ class ChatSession(ReplyProtocol, ABC):
         log/<chat_title>/meta.json (atomically, other keys kept): "urlid" (the chat
         resumed next time), "urlids" (every chat of this title, oldest first - a full
         ChatGPT chat is replaced by a new one, and all of them are deleted at the end),
-        "round_idx" and _token_extra(). The URL is also recorded in chat_urls. False
-        when the URL holds no chat id or the file cannot be written.
+        "round_idx" and _token_extra(), plus "last_task_text" / "last_task_urlid" (the
+        task this chat was last given, and the chat it belongs to) when known; a task
+        text saved for another chat is dropped. The URL is also recorded in chat_urls.
+        False when the URL holds no chat id or the file cannot be written.
         """
         self.ensure_running()
         tag = self._tag()
@@ -2611,6 +3194,12 @@ class ChatSession(ReplyProtocol, ABC):
         token["urlids"] = [u for u in urlids if u != urlid] + [urlid]   # this one last
         token["urlid"] = urlid
         token["round_idx"] = self.round_idx
+        if token.get("last_task_urlid") != urlid:      # saved for another chat
+            token.pop("last_task_text", None)
+            token.pop("last_task_urlid", None)
+        if self.last_task_text:
+            token["last_task_text"] = self.last_task_text
+            token["last_task_urlid"] = urlid
         token.update(self._token_extra())
         self.remember_chat_url(self.page.url)
         try:
@@ -3036,6 +3625,7 @@ class ChatSession(ReplyProtocol, ABC):
             if resumed:
                 resumed = await self._really_resumed("saved chat")
 
+        self.resumed = resumed
         if resumed:            # same chat as an earlier session: it already holds those files
             self._adopt_file_history()
 
@@ -3054,17 +3644,32 @@ class ChatSession(ReplyProtocol, ABC):
         path), so the files sent there count as sent here and their versions can be
         restored. Never raises.
         """
+        found = self._earlier_session_meta()
+        if found is not None:
+            try:
+                if self.file_history.adopt(found[0]):
+                    print(f"[Session] File history taken over from {found[0]}")
+            except Exception as e:
+                print(f"[Session] Could not take over the file history: {e}")
+
+    def _earlier_session_meta(self) -> tuple[Path, dict] | None:
+        """
+        Inputs: none (uses the page's current chat URL).
+        Output: (folder, meta) | None - the log folder and meta.json content of the
+        newest earlier session of the chat open now (log/*/meta.json with the same URL
+        path, this session left out); None when there is none or no page. Never raises.
+        """
         try:
             here = self._url_path(self.page.url)
         except Exception:
-            return
+            return None
         if not here:
-            return
-        best: tuple[str, Path] | None = None
+            return None
+        best: tuple[str, Path, dict] | None = None
         for meta_path in self.log_root.glob("*/meta.json"):
-            if meta_path.parent.resolve() == self.session_dir.resolve():
-                continue
             try:
+                if meta_path.parent.resolve() == self.session_dir.resolve():
+                    continue
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
@@ -3073,13 +3678,61 @@ class ChatSession(ReplyProtocol, ABC):
                 continue
             started = str(meta.get("chat_start_time") or meta_path.parent.name)
             if best is None or started > best[0]:
-                best = (started, meta_path.parent)
-        if best is not None:
-            try:
-                if self.file_history.adopt(best[1]):
-                    print(f"[Session] File history taken over from {best[1]}")
-            except Exception as e:
-                print(f"[Session] Could not take over the file history: {e}")
+                best = (started, meta_path.parent, meta)
+        return (best[1], best[2]) if best is not None else None
+
+    def previous_task_text(self) -> str | None:
+        """
+        Inputs: none (uses the page's current chat URL).
+        Output: str|None - the task text the chat open now was last given in an
+        earlier session: "last_task_text" of the newest earlier session of this chat
+        (log/*/meta.json, same URL), else that of the resume token
+        log/<chat title>/meta.json when its "last_task_urlid" is this chat; None when
+        neither has one (a new chat, or a chat started before last_task_text was kept).
+        Never raises.
+        """
+        try:
+            found = self._earlier_session_meta()
+            text = found[1].get("last_task_text") if found is not None else None
+            if not (isinstance(text, str) and text.strip()) and self.chat_title:
+                token = self._read_token()
+                urlid = self.chat_id_from_url(self.page.url) if self.page else None
+                if urlid and isinstance(token, dict) and token.get("last_task_urlid") == urlid:
+                    text = token.get("last_task_text")
+        except Exception as e:
+            print(f"[Session] Could not read the chat's last task: {e}")
+            return None
+        return text.strip() if isinstance(text, str) and text.strip() else None
+
+    def remember_task_text(self, task: str | None) -> None:
+        """
+        Inputs: task (str|None) - the task text the chat has just been given.
+        Output: None. Kept as self.last_task_text and written to log/<time>/meta.json
+        ("last_task_text") and, when this chat is the one the resume token
+        log/<chat title>/meta.json names (other keys kept), to the token as
+        "last_task_text" + "last_task_urlid", so a later resume of this chat sees a
+        changed task (previous_task_text). Never raises.
+        """
+        text = (task or "").strip() or None
+        self.last_task_text = text
+        self._write_session_meta()
+        if not text or not self.chat_title:
+            return
+        try:
+            if not self.page or self.page.is_closed():
+                return
+            urlid = self.chat_id_from_url(self.page.url)
+            token = self._read_token()
+            if not urlid or not token:
+                return
+            urlids = [u for u in (token.get("urlids") or []) if u] or [token.get("urlid")]
+            if urlid not in urlids:
+                return
+            token["last_task_text"] = text
+            token["last_task_urlid"] = urlid
+            self._atomic_write_json(self._token_path(), token)
+        except Exception as e:
+            print(f"[Session] Could not save the chat's task in the resume token: {e}")
 
     async def send_agent_skill(self, skill: str) -> str:
         """
@@ -3377,22 +4030,144 @@ class ChatSession(ReplyProtocol, ABC):
               + (f", not found: {not_found}" if not_found else ""))
         return "".join(blocks), False
 
-    def _wants_table_schema(self, path: str | Path, asked: list[list[str]]) -> bool:
+    # What "### I need: file summary: <file>" asks for (parse_extra_file_request).
+    SUMMARY_PATH = ["summary"]
+    ROWS_CUT_NOTE = (
+        "Only the first {n} of the {rows:,} rows of `{name}` are shown. For other rows "
+        "or columns send a table query (### This is a table query: {name}), e.g. "
+        "SELECT ... FROM {source} WHERE ... LIMIT {n}."
+    )
+    JSON_SAMPLED_NOTE = (
+        "`{name}` holds {items:,} values (more than {limit}), so it was shortened: every "
+        "key chain appears once with one example (an array keeps its first item and "
+        "every item that adds a key). For how often each key occurs ask for "
+        "### I need: file summary: {name}; for specific records send a table query "
+        "with read_json('{name}')."
+    )
+
+    @staticmethod
+    def is_data_file(path: str | Path) -> bool:
         """
-        Inputs: path (str|Path) - a .csv/.tsv/.xlsx/... file; asked - what was asked
-        for it (parse_extra_file_request).
-        Output: bool - True when its structure should be sent instead of its data:
-        not [all], and either [hierarchy] / a title path was asked, the file is a
-        workbook (binary), or it is a text table of at least HIERARCHY_MIN_CHARS.
+        Inputs: path (str|Path).
+        Output: bool - a table / database file (table_helper.TABLE_EXTS) or a JSON
+        data file (.json / .jsonl / .ndjson): asked for, it gets its summary or a
+        preview of its rows / values, never the raw file.
         """
-        if ["all"] in asked:
-            return False
-        if asked or Path(path).suffix.lower() not in table_helper.TEXT_TABLE_EXTS:
-            return True
+        from local import data_preview      # imported here: no new top-level import
+        return table_helper.is_table(path) or data_preview.is_json_data(path)
+
+    def _data_file_mode(self, path: str | Path, asked: list[list[str]]) -> str | None:
+        """
+        Inputs: path (str|Path) - a requested file; asked - what was asked for it
+        (parse_extra_file_request: [["summary"]], [["hierarchy"]], [["all"]] for
+        "file content", title paths, or [] for the old request without brackets).
+        Output: str | None - "summary" (file summary / file hierarchy / title paths),
+        "content" (file content) or None when it is not a data file (is_data_file).
+        The old request without brackets: the summary for a binary table or a text
+        table / JSON file of at least HIERARCHY_MIN_CHARS, else the content.
+        """
+        from local import data_preview      # imported here: no new top-level import
+        if not self.is_data_file(path):
+            return None
+        if any(p != ["all"] for p in asked):
+            return "summary"
+        if asked:
+            return "content"
+        if Path(path).suffix.lower() not in (data_preview.TEXT_TABLE_EXTS
+                                             + data_preview.DATA_JSON_EXTS):
+            return "summary"
         try:
-            return Path(path).stat().st_size >= self.HIERARCHY_MIN_CHARS
+            big = Path(path).stat().st_size >= self.HIERARCHY_MIN_CHARS
         except OSError:
-            return False
+            big = False
+        return "summary" if big else "content"
+
+    @staticmethod
+    def _rel_to_root(path: Path, root: str | Path) -> str:
+        """Inputs: path (Path); root (str|Path). Output: str - path relative to root
+        (posix), or the absolute path when it is outside."""
+        try:
+            return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+        except ValueError:
+            return str(Path(path).resolve())
+
+    def _data_block(self, name: str, path: Path, root: str | Path,
+                    mode: str) -> tuple[str, bool] | None:
+        """
+        Inputs: name (str) - the file as asked; path (Path) - where it is; root
+        (str|Path) - the project root; mode (str) - "summary" or "content"
+        (_data_file_mode).
+        Output: (block, whole) | None - the text to paste and whether it is the whole
+        file; None when it cannot be read that way (not valid JSON, duckdb missing,
+        an empty file ...): the caller then sends the file as before.
+          * JSON summary: the merged key tree (data_preview.json_summary).
+          * JSON content: the whole file when it holds at most
+            data_preview.MAX_JSON_ITEMS values, else one example per key chain
+            (data_preview.json_content) and JSON_SAMPLED_NOTE.
+          * table summary: sheets / tables, row counts, columns, types
+            (_table_schema_block).
+          * .csv / .tsv content: the file when it has at most
+            data_preview.MAX_ROW_DISPLAY records, else the header and the first
+            MAX_ROW_DISPLAY records as written, and ROWS_CUT_NOTE.
+          * binary table content (.xlsx, .parquet, databases): each table's first
+            MAX_ROW_DISPLAY rows as CSV (table_helper.rows), ROWS_CUT_NOTE when cut.
+        Blocking (file reads, DuckDB subprocess): call it in a thread.
+        """
+        from local import data_preview      # imported here: no new top-level import
+        ext = path.suffix.lower()
+        n = data_preview.MAX_ROW_DISPLAY
+        if data_preview.is_json_data(path) or ext in data_preview.TEXT_TABLE_EXTS:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return None
+            if not text.strip():
+                return None
+        if data_preview.is_json_data(path):
+            try:
+                if mode == "summary":
+                    value = data_preview.load_json(text, path)
+                    print(f"[Upload] {name}: JSON summary")
+                    return (f"\n### This is my file summary: {name} (JSON, "
+                            f"{data_preview.count_items(value):,} values)\n"
+                            + data_preview.json_summary(value)), False
+                content, items, whole = data_preview.json_content(text, path)
+            except ValueError as e:
+                print(f"[Upload] {name}: not valid JSON ({e}); sending the file.")
+                return None
+            if whole:
+                return f"\n### This is my file content: {name}\n{content}", True
+            print(f"[Upload] {name}: {items:,} JSON values; one example per key chain")
+            return (f"\n### This is my file content: {name} (shortened: one example per "
+                    f"key chain)\n{content}\n"
+                    + self.JSON_SAMPLED_NOTE.format(name=name, items=items,
+                                                    limit=data_preview.MAX_JSON_ITEMS)), False
+        if mode == "summary":
+            block = self._table_schema_block(name, path, root)
+            return (block, False) if block is not None else None
+        rel = self._rel_to_root(path, root)
+        source = f"read_csv('{rel}')"
+        if ext in data_preview.TEXT_TABLE_EXTS:
+            head, rows, cut = data_preview.csv_head(text, path, n)
+            if not cut:
+                return f"\n### This is my file content: {name}\n{text}", True
+            print(f"[Upload] {name}: first {n} of {rows:,} rows")
+            return (f"\n### This is my file content: {name} (first {n} of {rows:,} rows)\n"
+                    f"{head.rstrip()}\n"
+                    + self.ROWS_CUT_NOTE.format(n=n, rows=rows, name=name, source=source)), False
+        res = table_helper.rows(rel, root)
+        if not res.get("ok"):
+            print(f"[Upload] {name}: rows unavailable "
+                  f"({res.get('error', '').strip().splitlines()[-1:] or '?'}); sending the file.")
+            return None
+        print(f"[Upload] {name}: table rows" + (" (cut)" if res.get("more") else ""))
+        block = f"\n### This is my file content: {name} (a table)\n{res.get('text', '').rstrip()}"
+        if res.get("more"):
+            block += ("\n" + f"Only the first {n} rows of each table are shown. For other "
+                      f"rows or columns send a table query (### This is a table query: "
+                      f"{name}) - the SQL source of each table is in "
+                      f"### I need: file summary: {name}.")
+        return block, False
 
     MISSING_FILES_NOTE = (
         "These files do not exist in the project: {names}. Do not ask for them "
@@ -3572,17 +4347,27 @@ class ChatSession(ReplyProtocol, ABC):
         groups: list[list[str]] = [[]]
         for name, path in found.items():
             asked = request.get(name, [])
-            block = None
-            if table_helper.is_table(path) and self._wants_table_schema(path, asked):
-                block = await asyncio.to_thread(self._table_schema_block, name,
-                                                Path(path), search_root)
-            if block is not None:              # a table: its structure, not its data
-                outlined = True
+            mode = self._data_file_mode(path, asked)
+            data = None
+            if mode:
+                data = await asyncio.to_thread(self._data_block, name, Path(path),
+                                               search_root, mode)
+            if data is not None:               # a data file: its summary or its rows / values
+                block, whole = data
+                outlined = outlined or not whole
+                if len(block) > budget:        # too big for one message: in parts
+                    split_only[name] = block.lstrip("\n")
+                    continue
                 group_len = sum(1 + len(b) for b in groups[-1])
                 if groups[-1] and group_len + 1 + len(block) > room:
                     groups.append([])
                 groups[-1].append(block)
+                if whole:
+                    sent.append(Path(path))
                 continue
+            # "file summary" of a file that is not data: its hierarchy.
+            asked = [[file_outline.HIERARCHY] if p == self.SUMMARY_PATH else p
+                     for p in asked]
             try:
                 text = Path(path).read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
@@ -3862,7 +4647,7 @@ class ChatSession(ReplyProtocol, ABC):
             return None
         print(f"[Upload] {name}: table structure")
         note = self.TABLE_SCHEMA_NOTE.format(name=name, rows=table_helper.MAX_ROWS)
-        return (f"\n### This is my file hierarchy: {name} (a table)\n"
+        return (f"\n### This is my file summary: {name} (a table)\n"
                 f"{res.get('text', '').rstrip()}" + (f"\n{note}" if note else ""))
 
     # ------------------------------------------------------------------
@@ -4544,6 +5329,22 @@ class ChatSession(ReplyProtocol, ABC):
     # ------------------------------------------------------------------
 
     async def wait_for_external_action(self, problem: str, action: str) -> bool:
+        """
+        Inputs: problem (str), action (str) - from the LLM's reply.
+        Output: bool - True when the person confirms the action is done, False
+        when they skip it. While it waits, self.pending_external holds the request
+        (problem, action, since = time.time()), so the GUI can show a notice in the
+        run's panel next to the box in the browser page; cleared however it ends.
+        """
+        import time as _time
+        self.pending_external = {"problem": problem, "action": action,
+                                 "since": _time.time()}
+        try:
+            return await self._ask_external_action(problem, action)
+        finally:
+            self.pending_external = None
+
+    async def _ask_external_action(self, problem: str, action: str) -> bool:
         """
         Inputs: problem (str), action (str) - from the LLM's reply.
         Output: bool - True when the person confirms the action is done, False

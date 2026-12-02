@@ -10,6 +10,7 @@ from this module. All file names and headers stay English in the Chinese version
 """
 from llm.protocols.protocol_mixin import COMBINED_AGENT_PROMPT as _BASE_PROMPT
 from llm.protocols.protocol_mixin import COMBINED_AGENT_PROMPT_ZH as _BASE_PROMPT_ZH
+from llm.protocols.resume_protocol import RESUME_RULE, RESUME_RULE_ZH
 
 DOCKER_MARK = "DOCKER FOLDER"
 
@@ -45,5 +46,9 @@ docker/ 中只能有下列文件（不能有其他文件、子文件夹，也绝
 在需要这些文件的代码所在的同一个回复中写好它们，并保持同步：新增第三方导入 = 在该回复中加上它的包；不再使用的包 = 删掉
 """
 
-COMBINED_AGENT_PROMPT = _BASE_PROMPT.rstrip("\n") + "\n\n" + DOCKER_RULE
-COMBINED_AGENT_PROMPT_ZH = _BASE_PROMPT_ZH.rstrip("\n") + "\n\n" + DOCKER_RULE_ZH
+# The RESUMED CHAT rule (llm/protocols/resume_protocol.py) closes the prompt: how to
+# answer the resume notice a continued chat starts with.
+COMBINED_AGENT_PROMPT = (_BASE_PROMPT.rstrip("\n") + "\n\n" + DOCKER_RULE + "\n"
+                         + RESUME_RULE)
+COMBINED_AGENT_PROMPT_ZH = (_BASE_PROMPT_ZH.rstrip("\n") + "\n\n" + DOCKER_RULE_ZH + "\n"
+                            + RESUME_RULE_ZH)

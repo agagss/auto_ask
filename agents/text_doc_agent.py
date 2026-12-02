@@ -59,9 +59,7 @@ class TextDocAgent(PipelineAgent):
         _ask_apply sends them back. Test windows are ignored.
         """
         items = self.parse_code_reply(solution)
-        skipped = [("", f"window: {line} can't be applied ({reason}), so it was skipped; "
-                        "resend it with a header copied exactly from HEADERS.")
-                   for line, reason in getattr(self, "skipped_windows", [])]
+        skipped = self.skipped_window_errors("resend it with a header in the format below.")
         written = self.apply_items(items, root)            # sets self.apply_errors
         self.apply_errors = skipped + list(self.apply_errors)
         return written

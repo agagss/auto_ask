@@ -17,6 +17,7 @@ from agents.txt_agent import TextAgent
 from agents.web_agent import WebAgent
 from llm.protocols.docker_protocol import COMBINED_AGENT_PROMPT
 from local import docker_env, docker_multi, safe_run
+from local.ignore_rules import IgnoreRules
 
 class MultiAgent(PipelineAgent):
     """
@@ -58,18 +59,24 @@ class MultiAgent(PipelineAgent):
     )
 
     NO_ENTRY_MESSAGE = (
-        "Nothing to run was found in the target folder: no language in it "
+        "No script to run was found in the target folder: no language in it "
         "has an entry point (a main script / main function / .csproj / "
         "index.html / a Lean main or lakefile) or a ### Test case window. "
-        "Add one of them."
+        "Add an entry point that runs the code, or a ### Test case window if "
+        "you have finished modifying my code; otherwise keep sending your "
+        "modifications."
     )
     LEAN_MAIN_RE = re.compile(r"^def\s+main\b", re.MULTILINE)
     FILE_OP_KINDS = ("delete", "move", "file_op_error")
+    # Most Test files run per check (a name such as main.py may match many files).
+    MAX_TEST_FILES = 8
 
     def __init__(self, bot, base_dir: str | Path = "."):
         super().__init__(bot, base_dir)
         self._agents: dict[str, PipelineAgent] = {}
         self._kinds: list[str] = []
+        # The Test files as given (patterns / paths relative to the project folder).
+        self.test_patterns: list[str] = []
 
     @staticmethod
     def label(kind: str) -> str:
@@ -105,6 +112,49 @@ class MultiAgent(PipelineAgent):
             return kind
         return kinds[0] if kinds else None
 
+    def _test_file_paths(self, root: Path) -> list[Path]:
+        """
+        Inputs: root (Path) - the project folder.
+        Output: list[Path] - the existing files the Test files name (self.test_patterns),
+        in the order the patterns are given (one pattern's files shallowest first),
+        without duplicates, at most MAX_TEST_FILES. A name or glob ("main.py",
+        "*_demo.py") matches at any depth, a path with "/" ("src/cli.py") is relative to
+        root (local/ignore_rules.py syntax), an absolute path counts when it is inside
+        root. Files of the Ignore list never count. Read from disk at every check, so
+        files the LLM creates later are run too.
+        """
+        if not self.test_patterns or not root.is_dir():
+            return []
+        files = sorted(self.ignore_rules.iter_files(root, include=False),
+                       key=lambda rel: (len(Path(rel).parts), Path(rel).as_posix()))
+        out: list[Path] = []
+        for pattern in self.test_patterns:
+            given = Path(pattern).expanduser()
+            if given.is_absolute():
+                path = given.resolve()
+                hits = [path] if path.is_file() and root in path.parents else []
+            else:
+                rules = IgnoreRules([pattern])
+                hits = [root / rel for rel in files if rules.match_rel(rel)]
+            for path in hits:
+                if path not in out and path.is_file():
+                    out.append(path)
+        if len(out) > self.MAX_TEST_FILES:
+            print(f"[Multi] {len(out)} test files match; running the first "
+                  f"{self.MAX_TEST_FILES}.")
+        return out[:self.MAX_TEST_FILES]
+
+    def _kind_exact(self, path, kinds: list[str]) -> str | None:
+        """
+        Inputs: path (Path|str) - a file; kinds (list[str]) - the languages checked.
+        Output: str | None - the checked language the file belongs to (a .js file
+        belongs to web in a web project), None when it is none of them.
+        """
+        kind = self.agent_kind_for_path(path)
+        if kind == "javascript" and "javascript" not in kinds and "web" in kinds:
+            kind = "web"
+        return kind if kind in kinds else None
+
     def _agent(self, kind: str, root: Path) -> PipelineAgent:
         sub = self._agents.get(kind)
         if sub is None:
@@ -127,15 +177,9 @@ class MultiAgent(PipelineAgent):
         tests: "TestLedger | dict[str, list[dict]] | None" = None,
     ) -> list[Path]:
         items, refused = self._docker_refused(self.parse_code_reply(solution))
-        skipped = [
-            (
-                "",
-                f"window: {line} can't be applied ({reason}), so it was "
-                "skipped; the other windows were applied. Resend only this "
-                "part, with its header copied exactly from HEADERS.",
-            )
-            for line, reason in getattr(self, "skipped_windows", [])
-        ]
+        skipped = self.skipped_window_errors(
+            "the other windows were applied. Resend only this part, with its header "
+            "in the format below.")
 
         written: list[Path] = []
         errors: list[tuple[str, str]] = []
@@ -234,6 +278,17 @@ class MultiAgent(PipelineAgent):
                     f"packages as \"{go.module}/<folder>\". Do not write go.mod or "
                     "go.sum yourself."
                 )
+
+        if self.test_patterns:
+            found = [self._rel(path, root) for path in self._test_file_paths(root)]
+            notes.append(
+                "### Test files\nAfter your test programs, every check runs these files "
+                "of the project as programs, with no input or arguments; each must run to the end "
+                "without an error (exit code 0): "
+                + (", ".join(found) if found else "none of them exists yet")
+                + f" (the user's list: {', '.join(self.test_patterns)}). For a language "
+                "with none of them, the check runs the program it finds by itself, the same way."
+            )
 
         versions = getattr(self.bot, "docker_versions", None) or {}
         if self.docker_on and versions:
@@ -371,11 +426,12 @@ class MultiAgent(PipelineAgent):
                 (root / "lakefile.lean").exists()
                 or (root / "lakefile.toml").exists()
             )
-            target = self._lean_target(root, target)
+            listed = next((p for p in sub.test_files if p.suffix == ".lean"), None)
+            target = self._lean_target(root, listed or target)
             return lake or target is not None, target
 
         try:
-            found = sub._find_entry(root, target, tests) is not None
+            found = bool(sub._entries(root, target, tests))
         except Exception as exc:
             print(
                 f"[Multi] {self.label(kind)}: could not look for an entry point "
@@ -414,9 +470,11 @@ class MultiAgent(PipelineAgent):
             if kind is not None:
                 groups.setdefault(kind, {})[rel] = items
 
+        test_paths = self._test_file_paths(root)
         active = []
         for kind in kinds:
             sub = self._agent(kind, root)
+            sub.test_files = [p for p in test_paths if self._kind_exact(p, kinds) == kind]
             target = (
                 target_path
                 if target_path is not None
@@ -496,18 +554,30 @@ class MultiAgent(PipelineAgent):
         del_chat_after_finish: bool = False,
         resume_url: str | None = None,
         acceptance_tests: list[str | Path] | None = None,
+        test_files: list[str] | None = None,
         **_ignored,
     ) -> bool:
+        """
+        Inputs: task (str); target_filename (str|Path|None) - older name of one test
+        file: it is added to the Test files (and no longer pasted into the prompt);
+        folder_name (str|Path|None) - the project folder; test_files (list[str]|None) -
+        the Test files (_test_file_paths: patterns / paths relative to the project
+        folder), run on every check after the LLM's tests; the other arguments as
+        PipelineAgent._run_check_loop.
+        Output: bool - the check loop's result.
+        """
         root, rel_file = self.split_target(target_filename, folder_name)
         self.base_dir = root
         root.mkdir(parents=True, exist_ok=True)
-        target_path = self._resolve(rel_file, root) if rel_file else None
+        self.test_patterns = [str(p).strip() for p in (test_files or []) if str(p).strip()]
+        if rel_file and str(rel_file) not in self.test_patterns:
+            self.test_patterns.insert(0, str(rel_file))
         self._agents, self._kinds = {}, []
 
         return await self._run_check_loop(
             task=task,
             root=root,
-            target_path=target_path,
+            target_path=None,
             max_extra_rounds=max_rounds,
             extra_prompt=extra_prompt,
             include_source=include_source,

@@ -11,7 +11,7 @@ DEFAULT_LATEX_CASCADE_LEVELS = [
 ]
 
 LATEX_FORMAT_PROMPT = r'''
-use the following format:
+use exactly the following format:
 \documentclass[12pt]{article}
 
 % Packages
@@ -41,7 +41,7 @@ LATEX_AGENT_PROMPT = DOCUMENT_AGENT_PROMPT + LATEX_FORMAT_PROMPT
 # Chinese version (shown by the GUI in 中文 mode); the LaTeX template and the
 # reply-format keywords stay English.
 LATEX_FORMAT_PROMPT_ZH = r'''
-使用以下格式：
+严格使用以下格式：
 \documentclass[12pt]{article}
 
 % Packages

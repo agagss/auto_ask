@@ -5,7 +5,10 @@ import re
 import subprocess
 import sys
 import venv
+from dataclasses import dataclass
 from pathlib import Path
+
+from .traceback_helper import Frame, TraceReport, TracebackHelper
 
 # import name -> pip name, for packages whose two names differ.
 IMPORT_TO_PIP = {
@@ -264,17 +267,50 @@ class PythonScriptHelper(TreeSitterScriptHelper):
 
 
 
-class PythonTracebackHandler:
+@dataclass
+class PythonFrame(Frame):
     """
-    Same interface as the C / C# / Java / JS handlers: capture() runs a script,
-    format() turns raw output into a trimmed traceback. Only the LAST traceback
-    in the output is kept (earlier chained exceptions are dropped). Source
-    lines and ^^^^ markers stay attached to their frame.
+    A Python stack frame: Frame plus source (str) - the frame's source line
+    as Python printed it under the File "..." line ("" when there is none).
+    """
+    source: str = ""
+
+
+class PythonTracebackHelper(TracebackHelper):
+    """
+    Python traceback report, same interface as the other handlers:
+    capture() runs a script, format() turns raw output into a report. Only
+    the LAST traceback in the output is kept (earlier chained exceptions are
+    dropped).
+
+    mode="truncated" (default) - the TracebackHelper layout: reason first,
+    innermost frame first, project frames with paths relative to
+    project_root and their source line, library frames shortened to
+    "[library] f (file.py:12)" and, with stop_at_imported, hidden except the
+    library call the crash happened in:
+
+        ZeroDivisionError: division by zero
+
+        Traceback (most recent call first):
+          stats/basic.py:12 in mean
+            return total / len(xs)
+          main.py:5 in <module>
+            print(mean([]))
+
+    mode="raw" - Python's own frame lines, outermost first, absolute paths,
+    source lines and ^^^^ markers kept; stop_at_imported cuts at the first
+    non-project frame.
+
+    site-packages / dist-packages never count as project files (so a venv
+    inside the project is external).
     """
 
-    HEADER = "Traceback (most recent call last):"
+    HEADER = "Traceback (most recent call first):"          # mode="truncated"
+    RAW_HEADER = "Traceback (most recent call last):"        # Python's own, mode="raw"
     FRAME_RE = re.compile(r'^\s*File "(.+?)", line (\d+)(?:, in (.+))?\s*$')
+    MARKER_RE = re.compile(r"^\s*[\^~]+\s*$")                # ^^^^ / ~~~~ under a source line
     EXTERNAL_DIRS = {"site-packages", "dist-packages"}
+    MODES = ("truncated", "raw")
 
     def __init__(
         self,
@@ -283,55 +319,130 @@ class PythonTracebackHandler:
         stop_at_imported=False,
         exclude_paths=None,
         python=None,
+        mode="truncated",
     ):
         """
         Inputs: executable (str|Path) - script to run; project_root (str|Path|None)
         - frames outside it count as imported (default cwd); stop_at_imported
-        (bool) - cut the traceback at the first non-project frame;
-        exclude_paths (list|None) - folders always treated as external;
-        python (str|None) - interpreter (default sys.executable).
-        Output: None.
+        (bool) - hide non-project frames; exclude_paths (list|None) - folders
+        always treated as external; python (str|None) - interpreter (default
+        sys.executable); mode (str) - "truncated" (TracebackHelper layout) or
+        "raw" (Python's own lines).
+        Output: None. Raises ValueError for an unknown mode.
         """
-        self.executable = str(executable)
-        self.project_root = Path(project_root or Path.cwd()).resolve()
-        self.stop_at_imported = stop_at_imported
-        self.exclude_paths = [Path(p).resolve() for p in (exclude_paths or [])]
+        super().__init__(executable, project_root, stop_at_imported, exclude_paths)
         self.python = python or sys.executable
+        self.mode = self._check_mode(mode)
 
-    def capture(self, *args, stop_at_imported=None) -> str:
+    def _check_mode(self, mode):
+        """Inputs: mode (str). Output: str - mode, if it is one of MODES (else ValueError)."""
+        if mode not in self.MODES:
+            raise ValueError(f"mode must be one of {self.MODES}, not {mode!r}")
+        return mode
+
+    # ---- running ---------------------------------------------------------
+
+    def command(self, *args) -> list[str]:
+        """Inputs: args - script arguments. Output: list[str] - [python, script, *args]."""
+        return [self.python, self.executable, *map(str, args)]
+
+    def capture(self, *args, stop_at_imported=None, mode=None, cwd=None, timeout=None) -> str:
         """
-        Inputs: args - command-line arguments for the script;
-        stop_at_imported (bool|None) - overrides the instance setting.
+        Inputs: args - command-line arguments for the script; stop_at_imported
+        (bool|None), mode (str|None) - override the instance settings; cwd,
+        timeout - as TracebackHelper.capture_raw().
         Output: str - formatted traceback of the run (see format()).
         """
-        stop = self.stop_at_imported if stop_at_imported is None else stop_at_imported
-        result = subprocess.run(
-            [self.python, self.executable, *map(str, args)],
-            capture_output=True,
-            text=True,
-        )
-        return self.format(result.stdout + "\n" + result.stderr, stop_at_imported=stop)
+        raw = self.capture_raw(*args, cwd=cwd, timeout=timeout)
+        if raw is None:
+            return "RuntimeError: the program could not be run (tool missing or timed out)"
+        return self.format(raw, stop_at_imported=stop_at_imported, mode=mode)
 
-    def format(self, output, stop_at_imported=None) -> str:
+    # ---- formatting ------------------------------------------------------
+
+    def format(self, output, stop_at_imported=None, mode=None) -> str:
         """
         Inputs: output (str) - raw stderr/stdout of a failed run;
-        stop_at_imported (bool|None) - overrides the instance setting.
-        Output: str - "<reason>\\n\\nTraceback (most recent call last):\\n  <frames>".
-        If no frame can be parsed, the stripped input is returned unchanged.
+        stop_at_imported (bool|None), mode (str|None) - override the instance
+        settings.
+        Output: str - the report in the chosen mode; the stripped input
+        unchanged when no frame can be parsed.
         """
-        stop = self.stop_at_imported if stop_at_imported is None else stop_at_imported
+        mode = self.mode if mode is None else self._check_mode(mode)
+        if mode == "raw":
+            stop = self.stop_at_imported if stop_at_imported is None else stop_at_imported
+            return self._format_raw(output or "", stop)
+        return super().format(output, stop_at_imported)
 
+    def _last_traceback(self, output):
+        """
+        Inputs: output (str).
+        Output: list[str] - the lines after the last "Traceback (most recent
+        call last):" header (all lines when there is none).
+        """
         lines = output.splitlines()
         start = 0
         for i, line in enumerate(lines):
-            if line.strip() == self.HEADER:
-                start = i + 1          # keep only the last traceback
+            if line.strip() == self.RAW_HEADER:
+                start = i + 1
+        return lines[start:]
 
+    def parse(self, output: str) -> TraceReport | None:
+        """
+        Inputs: output (str) - raw output of a failed run.
+        Output: TraceReport|None - the reason lines and the frames of the last
+        traceback, innermost first (each with its source line); None when no
+        frame is found.
+        """
+        frames, reason = [], []
+        for line in self._last_traceback(output or ""):
+            m = self.FRAME_RE.match(line)
+            if m and not reason:
+                frames.append(PythonFrame(
+                    func=(m.group(3) or "").strip(),
+                    path=self.resolve_path(m.group(1)),
+                    line=int(m.group(2)),
+                    where=f"{m.group(1)}:{m.group(2)}",
+                ))
+            elif not frames:
+                continue                # noise before the first frame
+            elif not reason and (line.startswith((" ", "\t")) or not line.strip()):
+                if line.strip() and not frames[-1].source and not self.MARKER_RE.match(line):
+                    frames[-1].source = line.strip()
+            else:
+                reason.append(line.rstrip())
+
+        if not frames:
+            return None
+        while reason and not reason[-1].strip():
+            reason.pop()
+        reason = [self.relativize(l) for l in reason] or ["RuntimeError: unknown Python error"]
+        return TraceReport(reason=reason, frames=frames[::-1])
+
+    def frame_text(self, frame: Frame) -> str:
+        """
+        Inputs: frame (Frame).
+        Output: str - TracebackHelper.frame_text(), plus the source line on a
+        second line for a project frame.
+        """
+        text = super().frame_text(frame)
+        source = getattr(frame, "source", "")
+        if source and self.is_project_frame(frame):
+            text += "\n    " + source
+        return text
+
+    def _format_raw(self, output, stop):
+        """
+        Inputs: output (str); stop (bool) - cut at the first non-project frame.
+        Output: str - "<reason>\\n\\nTraceback (most recent call last):\\n  <frames>"
+        with Python's own frame lines (the earlier PythonTracebackHandler
+        output); the stripped input when no frame can be parsed.
+        """
         frames, reason_lines = [], []
-        for line in lines[start:]:
+        for line in self._last_traceback(output):
             m = self.FRAME_RE.match(line)
             if m and not reason_lines:
-                frames.append({"text": line.strip(), "path": self._resolve_path(m.group(1))})
+                frames.append({"text": line.strip(), "path": self.resolve_path(m.group(1))})
             elif not frames:
                 continue                # noise before the first frame
             elif not reason_lines and (line.startswith((" ", "\t")) or not line.strip()):
@@ -344,64 +455,45 @@ class PythonTracebackHandler:
             return output.strip()
 
         if stop:
-            frames = self._filter_frames(frames)
+            filtered = []
+            for frame in frames:
+                if frame["path"] is not None and not self.is_project_file(frame["path"]):
+                    break
+                filtered.append(frame)
+            frames = filtered
 
         reason = "\n".join(reason_lines).strip() or "RuntimeError: unknown Python error"
-        result = [reason, "", self.HEADER]
+        result = [reason, "", self.RAW_HEADER]
         result.extend(f"  {f['text']}" for f in frames)
         return "\n".join(result)
 
-    @staticmethod
-    def _resolve_path(location):
+    # ---- paths -----------------------------------------------------------
+
+    def resolve_path(self, text: str) -> Path | None:
         """
-        Inputs: location (str) - path text from a File "..." line.
-        Output: Path|None - resolved path; None for "<string>", "<frozen ...>"
+        Inputs: text (str) - path text from a File "..." line.
+        Output: Path|None - resolved path (relative ones against the current
+        folder, as Python printed them); None for "<string>", "<frozen ...>"
         or anything unresolvable.
         """
-        if location.startswith("<"):
+        text = (text or "").strip()
+        if not text or text.startswith("<"):
             return None
         try:
-            return Path(location).resolve()
+            return Path(text).resolve()
         except (OSError, ValueError):
             return None
 
-    def _filter_frames(self, frames):
+    def is_project_file(self, path: Path | None) -> bool:
         """
-        Inputs: frames (list[dict]) - parsed frames, outermost first.
-        Output: list[dict] - frames up to (not including) the first excluded or
-        non-project frame. Frames with no known path are kept.
+        Inputs: path (Path|None).
+        Output: bool - under project_root, not excluded and not inside
+        site-packages / dist-packages.
         """
-        filtered = []
-        for frame in frames:
-            path = frame["path"]
-            if path is None:
-                filtered.append(frame)
-                continue
-            if self._is_excluded(path) or not self._is_project_file(path):
-                break
-            filtered.append(frame)
-        return filtered
-
-    def _is_project_file(self, path):
-        """
-        Inputs: path (Path).
-        Output: bool - True if under project_root and not inside site-packages /
-        dist-packages (so a venv located in the project still counts as external).
-        """
-        if self.EXTERNAL_DIRS & set(path.parts):
+        if path is None or self.EXTERNAL_DIRS & set(path.parts):
             return False
-        try:
-            path.relative_to(self.project_root)
-            return True
-        except ValueError:
-            return False
+        return super().is_project_file(path)
 
-    def _is_excluded(self, path):
-        """
-        Inputs: path (Path).
-        Output: bool - True if path is, or is inside, one of exclude_paths.
-        """
-        for excluded in self.exclude_paths:
-            if path == excluded or excluded in path.parents:
-                return True
-        return False
+
+# Older name, kept so existing imports keep working.
+PythonTracebackHandler = PythonTracebackHelper

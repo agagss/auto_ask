@@ -173,8 +173,9 @@ class LatexAgent(PipelineAgent):
         hierarchy path (no path = whole file); "added" inserts after that node
         (no path = end of the document body); "newfile" creates the file. Each
         edit is applied to the current text, so later paths see earlier edits.
-        Paths that cannot be found are skipped. A diff per file is logged.
-        Raises ValueError if neither target_path nor root is given.
+        Paths that cannot be found are skipped. Every edit is written to the
+        file as soon as it applies (write_lines: recorded in the file history at
+        once). Raises ValueError if neither target_path nor root is given.
         """
         if target_path is None and root is None:
             raise ValueError("apply_document_modifications needs target_path or root")
@@ -200,32 +201,35 @@ class LatexAgent(PipelineAgent):
         for path, sections in by_path.items():
             old_text = path.read_text(encoding="utf-8") if path.exists() else ""
             text = old_text
+            on_disk = old_text          # what the file holds now ("" = missing or empty)
 
             for s in sections:
                 body, hier = s["body"].strip("\n"), s["hierarchy"]
 
                 if s["kind"] == "document" and not hier:
                     text = body + "\n"
-                    continue
-
-                tree = LatexHelper(tex_source=text).build_cascade_structure(
-                    return_type="nested")
-                if not hier:
-                    pos = tree["end"]
-                    text = text[:pos] + "\n\n" + body + text[pos:]
-                    continue
-
-                node = LatexHelper.find_node(tree, hier)
-                if node is None:
-                    self._apply_error(self._rel(path, root), (
-                        f"{self._hier_text(hier)} was not found in it (copy the titles "
-                        "exactly from its structure tree), so this part was NOT applied."))
-                    continue
-
-                if s["kind"] == "document":
-                    text = text[:node["start"]] + body + text[node["end"]:]
                 else:
-                    text = text[:node["end"]] + "\n\n" + body + text[node["end"]:]
+                    tree = LatexHelper(tex_source=text).build_cascade_structure(
+                        return_type="nested")
+                    if not hier:
+                        pos = tree["end"]
+                        text = text[:pos] + "\n\n" + body + text[pos:]
+                    else:
+                        node = LatexHelper.find_node(tree, hier)
+                        if node is None:
+                            self._apply_error(self._rel(path, root), (
+                                f"{self._hier_text(hier)} was not found in it (copy the "
+                                "titles exactly from its structure tree), so this part "
+                                "was NOT applied."))
+                            continue
+                        if s["kind"] == "document":
+                            text = text[:node["start"]] + body + text[node["end"]:]
+                        else:
+                            text = text[:node["end"]] + "\n\n" + body + text[node["end"]:]
+
+                if text != on_disk:     # each edit written as soon as it applies
+                    self.write_lines(path, text.splitlines(keepends=True))
+                    on_disk = text
 
             if text == old_text:
                 print(f"[Parser] {path.name}: no changes.")
@@ -233,11 +237,6 @@ class LatexAgent(PipelineAgent):
                     self.unchanged_paths.append(self._rel(path, root))
                 continue
 
-            self.write_with_diff(
-                path,
-                old_text.splitlines(keepends=True),
-                text.splitlines(keepends=True),
-            )
             modified.append(str(path))
 
         return modified

@@ -1,5 +1,5 @@
 // Prints a receipt: node src/index.js
-const Cart = require('./cart');
+const { Cart } = require('./cart');
 const { formatMoney } = require('./format');
 const config = require('./config');
 

@@ -6,11 +6,10 @@ Run from the project root:   pip install "gradio>=5" && python gradio_gui.py
 Top right: ⚙️ Settings - a small panel with the language (English / 中文), the font size
            and the font style of the whole page (built-in styles or font files dropped in
            gui/fonts/: gui/appearance.py), all remembered in gui/settings.json.
-Left bar : "New run", the collapsible "AI records" section (one button per LLM: ChatGPT /
-           Claude / Gemini / DeepSeek) and, under it, "📜 Show log" (the run-log history)
-           and "📖 Tutorial" (a text tutorial with a worked example and what every tab
-           is for: gui/tutorial.py).
-Centre   : - New run   -> LLM, task, input root folder (+ its Include / Ignore lists; the
+Left bar : "New run", the collapsible "Session records" section (one button per LLM:
+           ChatGPT / Claude / Gemini / DeepSeek) and, under it, "📖 Tutorial" (a text
+           tutorial with a worked example and what every tab is for: gui/tutorial.py).
+Centre   : - New run   -> LLM, task, input root folder (+ its Include / Ignore / Test files; the
                           whole input group collapses with its ▾ button), output folder (empty
                           = the root, edited in place; every version is kept in the file
                           history), agent prompt, live log. There is no agent choice: every
@@ -32,8 +31,7 @@ Centre   : - New run   -> LLM, task, input root folder (+ its Include / Ignore l
                           in a new chat inside a claude.ai project, after syncing files to it)
            - LLM name  -> every saved conversation title (log/*/meta.json)
            - a title   -> its ask / answer history as a chat (log/<session>/history.jsonl)
-           - Show log  -> every run started from the GUI (log/gui_runs/<id>.json), newest
-                          first; a row opens that run's full console output (<id>.log)
+           - 🔍 detail -> a session's meta.json as a Key / Value table (← Back returns)
            - Tutorial  -> the how-to page (in the font picked in ⚙️ Settings)
 
 The folders typed into the form (or picked with the 📂 buttons, which open the file explorer
@@ -195,6 +193,16 @@ INCLUDE_SUGGESTIONS = ("src/", "docs/", "tests/", "*.py", "*.js", "*.ts", "*.htm
 IGNORE_SUGGESTIONS = tuple(dict.fromkeys(
     COMMON_IGNORES + tuple(e for v in LANGUAGE_IGNORES.values() for e in v)))
 
+# Test files: the project's own programs every check runs after the LLM's tests (each
+# must exit with code 0); the same defaults as local/runner.py DEFAULT_TEST_FILES. A name
+# matches at any depth, a path with "/" is relative to the output folder. For a language
+# with none of them, its agent runs the program it finds by itself.
+DEFAULT_TEST_FILES = ("main.py", "main.js", "index.js", "index.html", "main.cpp",
+                      "Main.java", "main.go", "Program.cs", "Main.lean")
+TEST_FILE_SUGGESTIONS = tuple(dict.fromkeys(
+    DEFAULT_TEST_FILES + ("app.py", "cli.py", "__main__.py", "run.py", "src/main.py",
+                          "server.js", "app.js", "Main.cs", "index.htm")))
+
 # Results of deleting one remote chat (delete_remote_chats).
 CHAT_DELETED, CHAT_ERROR = "deleted", "error"
 # Most sessions whose chats are deleted at the same time, one browser tab each
@@ -237,7 +245,12 @@ IGNORE_HINT = ("\n\n**Include** (blue chips) and **Ignore** (red chips) take git
                "and folders the run leaves alone - never copied, shown, sent, checkpointed or "
                "synced; it wins over Include. Its defaults follow the languages found in the "
                "root (refreshed when you leave the root field, unless you edited the list; ↺ "
-               "restores them). ▾ / ▸ collapses the whole input group to one summary line.")
+               "restores them). **Test files** (green chips): the project's own programs "
+               "every check runs after the LLM's tests - each must run to the end without "
+               "an error; a name matches at any depth (`main.py`), a path with `/` is "
+               "relative to the root; for a language with none of them the check runs the "
+               "program it finds by itself (↺ restores the defaults). ▾ / ▸ collapses the "
+               "whole input group to one summary line.")
 
 DOCKER_HINT = ("\n\n**Run in Docker**: every build, program and test runs in a container "
                "built from the project's `docker/` folder (language version and system "
@@ -280,7 +293,10 @@ IGNORE_HINT_ZH = ("\n\n**包含**（蓝色标签）和**忽略**（红色标签�
                   "文件 - 文件树、粘贴的文件、额外文件请求；所有文件仍会被构建和测试。**忽略**：运行时"
                   "不处理的文件和文件夹 - 不复制、不显示、不发送、不做检查点、不同步；它优先于包含。其默认"
                   "列表按根文件夹中发现的语言生成（离开根文件夹输入框时刷新，除非你已修改；↺ 可恢复"
-                  "默认）。▾ / ▸ 可把整个输入组折叠成一行摘要。")
+                  "默认）。**测试文件**（绿色标签）：每次检查在 LLM 的测试之后运行的项目自身程序 - "
+                  "每个都必须无错误地运行结束；名称在任意深度匹配（`main.py`），含 `/` 的路径相对于"
+                  "根文件夹；某种语言一个都没有时，检查会运行它自己找到的程序（↺ 恢复默认）。"
+                  "▾ / ▸ 可把整个输入组折叠成一行摘要。")
 
 DOCKER_HINT_ZH = ("\n\n**在 Docker 中运行**：所有构建、程序和测试都在一个由项目 `docker/` 文件夹"
                   "（语言版本和系统软件包，由 LLM 编写；只在其变化时重新构建）构建的容器中运行。"
@@ -300,8 +316,7 @@ I18N: dict[str, dict[str, str]] = {
     # left bar / top bar
     "app_title": {"en": "## Agent Console", "zh": "## 智能体控制台"},
     "new_run": {"en": "＋ New run", "zh": "＋ 新建运行"},
-    "records_label": {"en": "🤖 AI records", "zh": "🤖 AI 记录"},
-    "show_log": {"en": "📜 Show log", "zh": "📜 查看日志"},
+    "records_label": {"en": "🤖 Session records", "zh": "🤖 会话记录"},
     "tutorial": {"en": "📖 Tutorial", "zh": "📖 教程"},
     "settings": {"en": "⚙️ Settings", "zh": "⚙️ 设置"},
     "settings_head": {"en": "### ⚙️ Settings", "zh": "### ⚙️ 设置"},
@@ -335,8 +350,10 @@ I18N: dict[str, dict[str, str]] = {
     "root": {"en": "Input root folder (required)", "zh": "输入根文件夹（必填）"},
     "root_ph": {"en": "the project folder (created empty if missing); Include / Ignore are matched inside it",
                 "zh": "项目文件夹（不存在则新建空文件夹）；包含/忽略在其中匹配"},
-    "inputs_summary": {"en": "**Input** · 📁 `{root}` · {inc} include · {ign} ignore",
-                       "zh": "**输入** · 📁 `{root}` · 包含 {inc} 项 · 忽略 {ign} 项"},
+    "inputs_summary": {"en": "**Input** · 📁 `{root}` · {inc} include · {ign} ignore · "
+                             "{tst} test files",
+                       "zh": "**输入** · 📁 `{root}` · 包含 {inc} 项 · 忽略 {ign} 项 · "
+                             "测试文件 {tst} 个"},
     "inputs_none": {"en": "(no root folder yet)", "zh": "（尚未选择根文件夹）"},
     "include": {"en": "↳ Include (only these, gitignore style)",
                 "zh": "↳ 包含（只看这些，gitignore 风格）"},
@@ -347,6 +364,11 @@ I18N: dict[str, dict[str, str]] = {
     "ignore_ph": {"en": "type a pattern and press Enter, e.g. .venv, *.log, data/raw/ · "
                         "empty = ignore nothing",
                   "zh": "输入模式后按 Enter，例如 .venv、*.log、data/raw/ · 留空 = 不忽略"},
+    "test_files": {"en": "↳ Test files (programs every check runs after the LLM's tests)",
+                   "zh": "↳ 测试文件（每次检查在 LLM 的测试之后运行的程序）"},
+    "test_files_ph": {"en": "type a file name or path and press Enter, e.g. main.py, src/cli.py "
+                            "· ↺ restores the defaults",
+                      "zh": "输入文件名或路径后按 Enter，例如 main.py、src/cli.py · ↺ 恢复默认"},
     "output": {"en": "Output folder (optional)", "zh": "输出文件夹（可选）"},
     "output_ph": {"en": "empty = the input root folder (edited in place); else the root is "
                         "copied in first (never overwriting)",
@@ -429,13 +451,21 @@ I18N: dict[str, dict[str, str]] = {
     "back": {"en": "← Back", "zh": "← 返回"},
     "conversation": {"en": "Conversation", "zh": "对话"},
     "rounds_n": {"en": "{n} round(s)", "zh": "{n} 轮"},
+    "see_detail": {"en": "🔍 See detail", "zh": "🔍 查看详情"},
+    "meta_heading": {"en": "### {title}\n{started} · `{path}`",
+                     "zh": "### {title}\n{started} · `{path}`"},
+    "meta_missing": {"en": "(its meta.json can no longer be read)",
+                     "zh": "（其 meta.json 已无法读取）"},
     "tick_first": {"en": "Tick one or more rows first (click the ☐ cell or Select all).",
                    "zh": "请先勾选一行或多行（点击 ☐ 单元格或全选）。"},
-    "ask_delete": {"en": "Delete **{n}** item(s)? Conversations also have their {llm} chat "
-                         "deleted; the {syncs} project-sync log(s) are only removed locally. "
-                         "The log folders are removed and this cannot be undone.\n\n{titles}",
-                   "zh": "删除 **{n}** 项？对话会同时删除其 {llm} 远程对话；{syncs} 个项目同步"
-                         "日志只在本地删除。日志文件夹将被删除，且无法撤销。\n\n{titles}"},
+    "ask_delete": {"en": "Delete **{n}** item(s)? The whole session record goes: its log "
+                         "folder (meta.json, history, file history), its run logs and its "
+                         "resume token. Conversations also have their {llm} chat deleted; the "
+                         "{syncs} project-sync log(s) are only removed locally. This cannot be "
+                         "undone.\n\n{titles}",
+                   "zh": "删除 **{n}** 项？整个会话记录都会被删除：其日志文件夹（meta.json、历史、"
+                         "文件历史）、运行日志和恢复标记。对话会同时删除其 {llm} 远程对话；{syncs} "
+                         "个项目同步日志只在本地删除。此操作无法撤销。\n\n{titles}"},
     # run-log history page (📜 Show log)
     "logs_heading": {"en": "## Run logs", "zh": "## 运行日志"},
     "logs_sub": {"en": "{n} run(s), newest first - click a row to read its console output. "
@@ -876,8 +906,14 @@ STOP_FORCE_AFTER = 15     # seconds after Stop before a run that ignores it is a
 APP_CSS = """
 #console-css { display: none !important; }
 
-/* ---- Include / Ignore lists: sub-rows of the input root, shown as chips with a × ---- */
-#include-row, #ignore-row { padding-left: 28px !important; margin-top: -6px; }
+/* ---- the conversation page: a prompt is shown in a code block (ask_markdown), so its
+   lines wrap instead of scrolling sideways; their indentation is kept ---- */
+#chat-view pre, #chat-view pre code {
+  white-space: pre-wrap !important; word-break: break-word; overflow-wrap: anywhere;
+}
+
+/* ---- Include / Ignore / Test files: sub-rows of the input root, chips with a × ---- */
+#include-row, #ignore-row, #tests-row { padding-left: 28px !important; margin-top: -6px; }
 #inputs-summary { align-self: center; padding: 4px 8px; opacity: .85; }
 #include-chips .token {
   background: #2563eb !important; border-color: #2563eb !important; color: #fff !important;
@@ -887,9 +923,18 @@ APP_CSS = """
   background: #dc2626 !important; border-color: #dc2626 !important; color: #fff !important;
   border-radius: 999px !important;
 }
-#include-chips .token *, #ignore-chips .token * { color: #fff !important; fill: #fff !important; }
-#include-chips .token-remove, #ignore-chips .token-remove { margin-left: 4px; opacity: .85; }
-#include-chips .token-remove:hover, #ignore-chips .token-remove:hover { opacity: 1; }
+#tests-chips .token {
+  background: #16a34a !important; border-color: #16a34a !important; color: #fff !important;
+  border-radius: 999px !important;
+}
+#include-chips .token *, #ignore-chips .token *, #tests-chips .token * {
+  color: #fff !important; fill: #fff !important;
+}
+#include-chips .token-remove, #ignore-chips .token-remove, #tests-chips .token-remove {
+  margin-left: 4px; opacity: .85;
+}
+#include-chips .token-remove:hover, #ignore-chips .token-remove:hover,
+#tests-chips .token-remove:hover { opacity: 1; }
 
 /* ---- Normal / Project pill switch ---- */
 #mode-switch { flex-grow: 0 !important; min-width: 230px !important; }
@@ -1644,16 +1689,18 @@ def chips_update(value, suggestions) -> dict:
     return gr.update(value=chips, choices=list(dict.fromkeys([*suggestions, *chips])))
 
 
-def inputs_summary(root_s: str | None, include, ignore, lang: str = DEFAULT_LANG) -> str:
+def inputs_summary(root_s: str | None, include, ignore, lang: str = DEFAULT_LANG,
+                   tests=None) -> str:
     """
     Inputs: root_s (str | None) - the Input root folder field; include, ignore (list[str]
-    | str | None) - the Include / Ignore chips; lang (str) - interface language.
+    | str | None) - the Include / Ignore chips; lang (str) - interface language; tests
+    (list[str] | str | None) - the Test files chips.
     Output: str - the one-line markdown shown in place of the input group when it is
-    collapsed: the root folder and how many Include / Ignore patterns it has.
+    collapsed: the root folder and how many Include / Ignore / Test files patterns it has.
     """
     root = clean_path(root_s) or t(lang, "inputs_none")
     return t(lang, "inputs_summary", root=root, inc=len(chip_values(include)),
-             ign=len(chip_values(ignore)))
+             ign=len(chip_values(ignore)), tst=len(chip_values(tests)))
 
 
 def seed_output(src: Path, dst: Path, ignore: list[str] | None = None) -> None:
@@ -1746,10 +1793,11 @@ PRESETS_FILE = Path(__file__).resolve().parent / "presets.json"
 # Every New-run form field a preset stores, in the order of build_ui()'s preset_inputs.
 PRESET_FIELDS = ("llm", "task", "root", "output", "title", "prompt", "login", "headless",
                  "delete_chat", "rounds", "retries", "mode", "sync", "ignore", "include",
-                 "docker", "docker_vmode", "docker_versions")
+                 "docker", "docker_vmode", "docker_versions", "test_files")
 
 # Chip fields (lists of patterns) among PRESET_FIELDS -> the picker's suggestions.
-CHIP_FIELDS = {"ignore": IGNORE_SUGGESTIONS, "include": INCLUDE_SUGGESTIONS}
+CHIP_FIELDS = {"ignore": IGNORE_SUGGESTIONS, "include": INCLUDE_SUGGESTIONS,
+               "test_files": TEST_FILE_SUGGESTIONS}
 
 # Preset groups (the "group" field of a preset): a preset saved without one is in
 # DEFAULT_PRESET_GROUP, except the test presets (names starting with TEST_PRESET_PREFIX,
@@ -2188,6 +2236,9 @@ def migrate_preset(preset: dict, lang: str = DEFAULT_LANG) -> dict:
     if isinstance(p.get("ignore"), str):
         p["ignore"] = chip_values(p["ignore"])
     p["include"] = chip_values(p.get("include"))
+    # A preset saved before the Test files existed gets the defaults.
+    p["test_files"] = (list(DEFAULT_TEST_FILES) if p.get("test_files") is None
+                       else chip_values(p["test_files"]))
     old = parse_inputs(p.pop("inputs", None)) + [x for x in (clean_path(p.pop("input", None)),) if x]
     p.pop("file", None)
     if not clean_path(p.get("root")):
@@ -2449,6 +2500,24 @@ def set_run_bot(bot) -> None:
     run = CURRENT_RUN.get()
     if run is not None:
         run["bot"] = bot
+        if bot is not None:
+            link_run_log(run, bot)
+
+
+def link_run_log(run: dict, bot) -> None:
+    """
+    Inputs: run (dict) - a RUNS entry; bot - the session it just made.
+    Output: None. Stores the bot's log folder (resolved) as "session_dir" in the run's
+    log/gui_runs/<id>.json, so deleting that session record also deletes this run log
+    (remove_session_run_logs). Never raises.
+    """
+    run_log = run["run_log"]
+    try:
+        run_log.meta["session_dir"] = str(Path(bot.session_dir).resolve())
+        if run_log.ok and not run_log.closed:
+            run_log._write_meta()
+    except Exception:
+        pass
 
 
 def active_runs() -> list[dict]:
@@ -2696,7 +2765,7 @@ async def run_job(cfg: dict) -> str:
         if cfg.get("project"):
             bot.project_sync_root = dst
         ok = await guarded(bot, bot.run(
-            task=cfg["task"], target_filename=cfg.get("target"), folder_name=dst,
+            task=cfg["task"], folder_name=dst, test_files=cfg.get("test_files"),
             exclude=ignore, include=cfg.get("include") or None,
             max_rounds=cfg["rounds"], del_chat_after_finish=cfg["delete_chat"],
         ))
@@ -2760,7 +2829,7 @@ async def sync_job(cfg: dict) -> str:
 def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delete_chat,
               rounds, retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
               ignore_s=None, include_s=None, docker=False, docker_vmode=VMODE_AUTO,
-              docker_rows=None):
+              docker_rows=None, test_files_s=None):
     """
     Inputs: the form values (str / bool / number); root_s (str) - the Input root folder
     field (the project; Include / Ignore are matched inside it); output_s (str) - the
@@ -2771,7 +2840,9 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
     Ignore chips (None = not given: the agents' own defaults); include_s (list[str] | str
     | None) - the Include chips (empty / None = everything); docker (bool) - the "Run in
     Docker" box; docker_vmode (str) - its Runtime version switch (VMODE_AUTO /
-    VMODE_MANUAL); docker_rows - the version rows (the docker_rows state).
+    VMODE_MANUAL); docker_rows - the version rows (the docker_rows state); test_files_s
+    (list[str] | str | None) - the Test files chips (None = DEFAULT_TEST_FILES), stored
+    as cfg["test_files"].
     Output: (cfg, error) - cfg is a dict for run_job() and error is None, or cfg is None
     and error explains what is wrong. The root is required; a root that does not exist
     yet is created, empty, once every other check passed (a file there is an error);
@@ -2822,6 +2893,8 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
 
     ignore = None if ignore_s is None else chip_values(ignore_s)
     include = chip_values(include_s)
+    test_files = (list(DEFAULT_TEST_FILES) if test_files_s is None
+                  else chip_values(test_files_s))
     versions = {}
     if docker and docker_vmode == VMODE_MANUAL:
         versions, error = versions_from_rows(docker_rows, lang)
@@ -2840,6 +2913,7 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
         "sync_only": sync_only,
         "ignore": ignore,
         "include": include,
+        "test_files": test_files,
         "docker": bool(docker),
         "docker_versions": versions,
         "lang": lang,
@@ -2868,7 +2942,7 @@ def run_clash(cfg: dict, lang: str = DEFAULT_LANG) -> str | None:
 def start_run(llm, task, root_s, output_s, title, prompt, login, headless, delete_chat,
               rounds, retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
               ignore_s=None, ignore_auto=None, include_s=None, docker=False,
-              docker_vmode=VMODE_AUTO, docker_rows=None):
+              docker_vmode=VMODE_AUTO, docker_rows=None, test_files_s=None):
     """
     Inputs: the form values (as in build_cfg; lang also sets the language of the run's
     texts); ignore_auto (list[str] | None) - the Ignore picker's last automatic value:
@@ -2888,7 +2962,7 @@ def start_run(llm, task, root_s, output_s, title, prompt, login, headless, delet
         ignore_s = default_ignore(input_kinds(root_s))
     cfg, error = build_cfg(llm, task, root_s, output_s, title, prompt, login, headless,
                            delete_chat, rounds, retries, mode, sync_s, lang, ignore_s,
-                           include_s, docker, docker_vmode, docker_rows)
+                           include_s, docker, docker_vmode, docker_rows, test_files_s)
     if error:
         return f"⚠️ {error}", run_ids()
     clash = run_clash(cfg, lang)
@@ -3390,7 +3464,9 @@ def remove_session_logs(session: dict, session_cls) -> None:
     """
     Inputs: session (dict) - an entry of load_sessions(); session_cls (type) - the LLM's
     session class (session_class), which reads the chat id from a URL.
-    Output: None. Deletes log/<session>/ and, if its chat id (session_cls.chat_id_from_url)
+    Output: None. Deletes the whole session record: log/<session>/ (meta.json, history,
+    file history ...), every run log of that session (remove_session_run_logs) and, if
+    one of its chat ids (session_cls.chat_id_from_url, for every URL the run used)
     matches the log/<chat title>/ resume token's "urlid", that token too, so the deleted
     chat is never resumed by mistake. Nothing outside LOG_ROOT is touched.
     """
@@ -3398,18 +3474,43 @@ def remove_session_logs(session: dict, session_cls) -> None:
     session_dir = Path(session["dir"]).resolve()
     if root in session_dir.parents:
         shutil.rmtree(session_dir, ignore_errors=True)
+    remove_session_run_logs(session_dir)
 
-    urlid = session_cls.chat_id_from_url(session.get("url"))
-    if not urlid:
+    urlids = {session_cls.chat_id_from_url(u)
+              for u in [*(session.get("urls") or []), session.get("url")] if u}
+    urlids.discard(None)
+    urlids.discard("")
+    if not urlids:
         return
     try:
         token_dir = (LOG_ROOT / str(session["title"])).resolve()
         meta = token_dir / "meta.json"
         if (root in token_dir.parents and meta.is_file()
-                and json.loads(meta.read_text(encoding="utf-8")).get("urlid") == urlid):
+                and json.loads(meta.read_text(encoding="utf-8")).get("urlid") in urlids):
             shutil.rmtree(token_dir, ignore_errors=True)
     except (OSError, ValueError):
         pass
+
+
+def remove_session_run_logs(session_dir: Path) -> int:
+    """
+    Inputs: session_dir (Path) - a session's log folder, resolved.
+    Output: int - how many run logs were deleted: every log/gui_runs/<id>.json (+ .log)
+    whose "session_dir" is that folder, except the log of a run still going. Older run
+    logs (written before runs recorded their folder) are not linked and stay.
+    """
+    gone = 0
+    for entry in load_run_logs():
+        linked = entry.get("session_dir")
+        if not linked or run_log_state(entry) == "running":
+            continue
+        try:
+            same = Path(linked).resolve() == session_dir
+        except (OSError, ValueError):
+            same = False
+        if same and delete_run_log(entry):
+            gone += 1
+    return gone
 
 
 def delete_sessions(sessions, login, headless, force) -> str:
@@ -3487,8 +3588,9 @@ def make_chatbot():
     Inputs: none.
     Output: (gr.Chatbot, bool) - the chat component and whether it uses the
     {"role","content"} message format (older Gradio versions fall back to pairs).
+    elem_id "chat-view" lets APP_CSS wrap the long lines of the prompts' code blocks.
     """
-    base = dict(label="Conversation", height=680)
+    base = dict(label="Conversation", height=680, elem_id="chat-view")
     # Newest-API-last: each Gradio version accepts a different set of arguments.
     variants = (
         {"type": "messages", "show_copy_button": True},  # Gradio 4.4x / 5
@@ -3504,17 +3606,62 @@ def make_chatbot():
     return gr.Chatbot(), True
 
 
-def history_rows(sessions: list[dict], selected: list[str]) -> list[list]:
+# The ⏪ Restore page (its texts, diff view and handlers): gui/history_view.py.
+try:                                    # gui/ as a package (python -m gui.gui) ...
+    from gui import history_view
+except ImportError:                     # ... or run as a script (gui/ is sys.path[0])
+    import history_view
+
+
+# Column of the records table holding "🔍 See detail" (open_chat opens the meta page).
+DETAIL_COL = 7
+# Column holding "⏪ Restore" (gui/history_view.py opens the Restore page).
+RESTORE_COL = 8
+
+
+def history_rows(sessions: list[dict], selected: list[str],
+                 lang: str = DEFAULT_LANG) -> list[list]:
     """
     Inputs: sessions (list[dict]) - entries of load_sessions(); selected (list[str]) -
-    session folder names ticked for deletion.
+    session folder names ticked for deletion; lang (str) - language of the detail cell.
     Output: list[list] - table rows [tick, title, started, rounds, folder name, type,
-    status], where the tick is "☑" for selected sessions and "☐" for the others and type
-    is "chat" or "sync". The folder name stays at index 4 (open_chat reads it there).
+    status, "🔍 See detail", "⏪ Restore"], where the tick is "☑" for selected sessions
+    and "☐" for the others and type is "chat" or "sync" (a sync has no Restore cell).
+    The folder name stays at index 4 (open_chat reads it there), the detail cell at
+    DETAIL_COL, the Restore cell at RESTORE_COL.
     """
+    detail = t(lang, "see_detail")
+    restore = history_view.tr(lang, "cell")
     return [["☑" if Path(s["dir"]).name in selected else "☐", s["title"],
              fmt_time(s["time"]), s["rounds"], Path(s["dir"]).name,
-             s.get("kind", "chat"), s.get("status", "")] for s in sessions]
+             s.get("kind", "chat"), s.get("status", ""), detail,
+             "" if s.get("kind") == "sync" else restore] for s in sessions]
+
+
+def meta_rows(session: dict, lang: str = DEFAULT_LANG) -> list[list[str]]:
+    """
+    Inputs: session (dict) - a load_sessions() entry; lang (str).
+    Output: list[[key, value]] - its meta.json, one row per key in file order; a value
+    that is not a string (list, dict, number, bool, null) is shown as JSON. One row with
+    a note when the file cannot be read.
+    """
+    try:
+        meta = json.loads((Path(session["dir"]) / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [["meta.json", t(lang, "meta_missing")]]
+    if not isinstance(meta, dict):
+        return [["meta.json", json.dumps(meta, ensure_ascii=False)]]
+    return [[str(k), v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, indent=1)]
+            for k, v in meta.items()]
+
+
+def meta_heading(session: dict, lang: str = DEFAULT_LANG) -> str:
+    """
+    Inputs: session (dict) - a load_sessions() entry; lang (str).
+    Output: str - markdown heading of the meta page: title, start time, meta.json path.
+    """
+    return t(lang, "meta_heading", title=session["title"], started=fmt_time(session["time"]),
+             path=Path(session["dir"]) / "meta.json")
 
 
 def select_all_label(sessions: list[dict], selected: list[str], lang: str = DEFAULT_LANG) -> str:
@@ -3527,14 +3674,35 @@ def select_all_label(sessions: list[dict], selected: list[str], lang: str = DEFA
     return t(lang, "unselect_all" if names and names <= set(selected) else "select_all")
 
 
+def ask_markdown(ask: str) -> str:
+    """
+    Inputs: ask (str) - one prompt exactly as it was sent (history.jsonl "ask").
+    Output: str - the prompt inside one fenced text block, so the chat shows it verbatim:
+    a prompt is plain text (pasted files, folder trees, tracebacks), and rendered as
+    Markdown its indentation was lost (leading spaces dropped, 4-space lines turned into
+    stray code blocks, "#" / "*" lines turned into headings / lists). The fence is longer
+    than any backtick run starting a line of the prompt, so a ``` inside it (code
+    windows in the protocol, a pasted Markdown file) can never close the block early. An
+    empty prompt is returned as it is.
+    """
+    if not ask.strip():
+        return ask
+    runs = [len(line.lstrip()) - len(line.lstrip().lstrip("`"))
+            for line in ask.splitlines()]
+    fence = "`" * max(3, max(runs, default=0) + 1)
+    return f"{fence}text\n{ask.rstrip(chr(10))}\n{fence}"
+
+
 def to_chat(history: list[dict], messages_format: bool) -> list:
     """
     Inputs: history (list[dict]) - {"round","ask","answer"} entries; messages_format (bool).
     Output: list - chat messages, one user bubble then one assistant bubble per round.
+    The prompt (user bubble) is shown verbatim (ask_markdown); the reply stays Markdown
+    (its code windows are fenced already).
     """
     chat = []
     for m in history:
-        ask, answer = str(m.get("ask", "")), str(m.get("answer", ""))
+        ask, answer = ask_markdown(str(m.get("ask", ""))), str(m.get("answer", ""))
         if messages_format:
             chat.append({"role": "user", "content": ask})
             chat.append({"role": "assistant", "content": answer})
@@ -3577,15 +3745,16 @@ def build_ui() -> gr.Blocks:
         """Inputs: key (str), kw - placeholders. Output: str - key's text in the start language."""
         return t(lang0, key, **kw)
 
-    def pages(form: bool, hist: bool, chat: bool, logs: bool = False,
-              tutorial: bool = False) -> tuple:
+    def pages(form: bool, hist: bool, chat: bool, meta: bool = False,
+              tutorial: bool = False, restore: bool = False) -> tuple:
         """
-        Inputs: five bools - which centre page to show (New run, AI records list, chat,
-        run logs, tutorial).
+        Inputs: six bools - which centre page to show (New run, Session records list,
+        chat, session meta, tutorial, ⏪ Restore).
         Output: tuple of gr.update() showing only the chosen centre page.
         """
         return (gr.update(visible=form), gr.update(visible=hist), gr.update(visible=chat),
-                gr.update(visible=logs), gr.update(visible=tutorial))
+                gr.update(visible=meta), gr.update(visible=tutorial),
+                gr.update(visible=restore))
 
     with gr.Blocks(title="LLM Agent Console") as demo:
         # Styles injected as a hidden HTML block: works on every Gradio version (Gradio 6
@@ -3609,8 +3778,6 @@ def build_ui() -> gr.Blocks:
         preset_view = gr.State(None)     # the Load window's groups (preset_view_data)
         preset_pending = gr.State([])    # the preset whose ✕ was clicked (awaits Confirm)
         preset_move_name = gr.State("")  # the preset the Move window moves
-        logs_state = gr.State([])        # run logs listed on the 📜 Show log page
-        log_open_state = gr.State(None)  # id of the run log opened in its viewer
         runs_ids = gr.State([])          # ids of the runs listed as live logs (newest first)
         docker_rows = gr.State(version_rows([]))   # Runtime version rows [kind, version, done]
         docker_rows_view = gr.State(0)   # +1 = re-draw the version rows (not on every key)
@@ -3647,7 +3814,6 @@ def build_ui() -> gr.Blocks:
                 with gr.Accordion(T("records_label"), open=True,
                                   elem_id="records-acc") as records_acc:
                     llm_btns = {name: gr.Button(name) for name in LLMS}
-                logs_btn = gr.Button(T("show_log"), elem_id="logs-btn")
                 tutorial_btn = gr.Button(T("tutorial"), elem_id="tutorial-btn")
                 quit_btn = gr.Button(T("quit"), variant="stop", size="sm", elem_id="quit-btn")
                 # Shown by ⏻ Quit: the question and its answers, all in the page (no
@@ -3725,6 +3891,17 @@ def build_ui() -> gr.Blocks:
                                                 elem_id="ignore-chips")
                                             ignore_reset = gr.Button("↺", size="sm", scale=0,
                                                                      min_width=44)
+                                        # The Test files (green chips): programs every check
+                                        # runs after the LLM's tests; ↺ restores the defaults.
+                                        with gr.Row(elem_id="tests-row"):
+                                            tests_in = gr.Dropdown(
+                                                choices=list(TEST_FILE_SUGGESTIONS),
+                                                value=list(DEFAULT_TEST_FILES),
+                                                multiselect=True, allow_custom_value=True,
+                                                label=T("test_files"), info=T("test_files_ph"),
+                                                scale=4, elem_id="tests-chips")
+                                            tests_reset = gr.Button("↺", size="sm", scale=0,
+                                                                    min_width=44)
                                 # Where the run works: empty = the root (in place).
                                 with gr.Row():
                                     output_in = gr.Textbox(label=T("output"), lines=1, max_lines=4,
@@ -3889,8 +4066,9 @@ def build_ui() -> gr.Blocks:
                     del_status = gr.Markdown("")
                     hist_df = gr.Dataframe(
                         headers=["Del", "Title", "Started", "Rounds", "Session", "Type",
-                                 "Status"],
-                        datatype=["str", "str", "str", "number", "str", "str", "str"],
+                                 "Status", "Detail", "Restore"],
+                        datatype=["str", "str", "str", "number", "str", "str", "str", "str",
+                                  "str"],
                         value=[], interactive=False, wrap=True,
                     )
                     hist_refresh = gr.Button(T("refresh"), size="sm")
@@ -3903,29 +4081,22 @@ def build_ui() -> gr.Blocks:
                     chat_title = gr.Markdown("")
                     chatbot.render()
 
-                # ---- page 4: run logs (📜 Show log) ----
-                with gr.Group(visible=False) as logs_page:
-                    logs_title = gr.Markdown(T("logs_heading"))
-                    logs_sub = gr.Markdown("")
+                # ---- page 4: a session's meta.json (🔍 See detail in the records table) ----
+                with gr.Group(visible=False) as meta_page:
                     with gr.Row():
-                        logs_refresh = gr.Button(T("refresh"), size="sm", scale=0)
-                        log_del_btn = gr.Button(T("log_delete"), variant="stop", size="sm",
-                                                scale=0)
-                        log_del_yes = gr.Button(T("confirm_delete"), variant="stop", size="sm",
-                                                scale=0, visible=False)
-                        log_del_no = gr.Button(T("cancel"), size="sm", scale=0, visible=False)
-                    log_del_md = gr.Markdown("")
-                    logs_df = gr.Dataframe(
-                        headers=["Started", "LLM", "Task", "Result", "Duration", "Log"],
-                        datatype=["str"] * 6, value=[], interactive=False, wrap=True,
-                    )
-                    log_view_head = gr.Markdown(T("log_view_none"))
-                    log_view = gr.Textbox(label=T("log"), lines=22, max_lines=22,
-                                          interactive=False, autoscroll=True)
+                        meta_back_btn = gr.Button(T("back"), size="sm", scale=0)
+                    meta_title = gr.Markdown("")
+                    meta_df = gr.Dataframe(headers=["Key", "Value"], datatype=["str", "str"],
+                                           value=[], interactive=False, wrap=True)
 
                 # ---- page 5: tutorial (📖 Tutorial; gui/tutorial.py) ----
                 with gr.Column(visible=False) as tutorial_page:
                     tutorial_view = gr.HTML(tutorial_html(lang0, font_size0, font_style0))
+
+                # ---- page 6: ⏪ Restore - a session's rounds and their diffs ----
+                # (the "⏪ Restore" cell of the records table; gui/history_view.py)
+                with gr.Column(visible=False) as restore_page:
+                    restore_ui = history_view.build(lang0)
 
         # ---- "Load preset" window: floats over the page (PRESET_MODAL_CSS) ----
         with gr.Column(visible=False, elem_id="preset-modal", variant="panel") as preset_modal:
@@ -4020,7 +4191,8 @@ def build_ui() -> gr.Blocks:
                 preset_move_new_btn = gr.Button(T("preset_move_new_btn"), size="sm",
                                                 scale=0, min_width=80)
 
-        page_outputs = [form_page, hist_page, chat_page, logs_page, tutorial_page]
+        page_outputs = [form_page, hist_page, chat_page, meta_page, tutorial_page,
+                        restore_page]
 
         # ---------------- small text helpers (language-aware) ----------------
         def title_update(lang: str, mode: str):
@@ -4063,13 +4235,12 @@ def build_ui() -> gr.Blocks:
 
         # ---------------- language ----------------
         def apply_lang(lang, llm, mode, task, prompt, hist_llm, sessions, selected,
-                       logs, open_log_id, font_size=None, font_style=None):
+                       font_size=None, font_style=None):
             """
             Inputs: lang (str) - newly picked language; llm, mode, task (str) - form values
             (they decide the mode-dependent texts); prompt (str) - the Agent prompt field;
             hist_llm (str), sessions (list[dict]), selected (list[str]) - the history
-            page's state; logs (list[dict]), open_log_id (str | None) - the run-log page's
-            state; font_size, font_style - the font picked in ⚙️ Settings (kept as it is;
+            page's state; font_size, font_style - the font picked in ⚙️ Settings (kept as it is;
             the Tutorial page is re-rendered in the new language with it).
             Output: dict component -> update re-labelling every page in that language
             (values the user typed are kept; the Agent prompt switches to the preset in
@@ -4079,13 +4250,12 @@ def build_ui() -> gr.Blocks:
             """
             save_lang(lang)
             L = lambda key, **kw: t(lang, key, **kw)
-            sessions, selected, logs = sessions or [], selected or [], logs or []
+            sessions, selected = sessions or [], selected or []
             return {
                 lang_in: gr.update(label=L("lang_label")),
                 app_title_md: L("app_title"),
                 new_btn: gr.update(value=L("new_run")),
                 records_acc: gr.update(label=L("records_label")),
-                logs_btn: gr.update(value=L("show_log")),
                 tutorial_btn: gr.update(value=L("tutorial")),
                 tutorial_view: tutorial_html(lang, font_size, font_style),
                 settings_btn: gr.update(value=L("settings")),
@@ -4109,6 +4279,7 @@ def build_ui() -> gr.Blocks:
                 root_in: gr.update(label=L("root"), placeholder=L("root_ph")),
                 include_in: gr.update(label=L("include"), info=L("include_ph")),
                 ignore_in: gr.update(label=L("ignore"), info=L("ignore_ph")),
+                tests_in: gr.update(label=L("test_files"), info=L("test_files_ph")),
                 output_in: gr.update(label=L("output"), placeholder=L("output_ph")),
                 title_in: title_update(lang, mode),
                 sync_in: gr.update(label=L("sync"), placeholder=L("sync_ph")),
@@ -4135,14 +4306,7 @@ def build_ui() -> gr.Blocks:
                 back_btn: gr.update(value=L("back")),
                 chat_refresh: gr.update(value=L("refresh")),
                 chatbot: gr.update(label=L("conversation")),
-                logs_title: L("logs_heading"),
-                logs_sub: logs_sub_text(lang, logs),
-                logs_refresh: gr.update(value=L("refresh")),
-                log_del_btn: gr.update(value=L("log_delete")),
-                log_del_yes: gr.update(value=L("confirm_delete")),
-                log_del_no: gr.update(value=L("cancel")),
-                log_view_head: run_log_head(find_run_log(logs, open_log_id), lang),
-                log_view: gr.update(label=L("log")),
+                meta_back_btn: gr.update(value=L("back")),
                 load_head_md: L("load_preset_head"),
                 preset_list_md: L("preset_list"),
                 preset_move_new_in: gr.update(label=L("preset_move_new")),
@@ -4154,26 +4318,25 @@ def build_ui() -> gr.Blocks:
                 quit_no_btn: gr.update(value=L("cancel")),
             }
 
-        lang_outputs = [lang_in, app_title_md, new_btn, records_acc, logs_btn, tutorial_btn,
+        lang_outputs = [lang_in, app_title_md, new_btn, records_acc, tutorial_btn,
                         tutorial_view, settings_btn, settings_head_md, font_size_in,
                         font_style_in, font_note_md, settings_close, form_head, save_preset_btn,
                         load_preset_btn, preset_name_in, preset_group_in, preset_save_ok,
                         preset_save_cancel,
                         llm_in, mode_in, task_in, root_in, output_in, include_in, ignore_in,
-                        title_in,
+                        tests_in, title_in,
                         sync_in, hint, prompt_in, login_in, headless_in, delete_in,
                         docker_in, docker_vmode_in,
                         rounds_in, retries_in, run_btn, stop_btn, hist_title,
                         hist_sub, sel_all_btn, del_btn, confirm_btn, cancel_btn, force_in,
-                        hist_refresh, back_btn, chat_refresh, chatbot, logs_title, logs_sub,
-                        logs_refresh, log_del_btn, log_del_yes, log_del_no, log_view_head,
-                        log_view, load_head_md,
+                        hist_refresh, back_btn, chat_refresh, chatbot, meta_back_btn,
+                        load_head_md,
                         preset_list_md, quit_btn, preset_move_new_in, preset_move_new_btn,
                         preset_del_yes, preset_del_no, quit_ask_md, quit_yes_btn, quit_no_btn]
         lang_in.change(apply_lang,
                        inputs=[lang_in, llm_in, mode_in, task_in, prompt_in,
                                llm_state, sessions_state, selected_state,
-                               logs_state, log_open_state, font_size_in, font_style_in],
+                               font_size_in, font_style_in],
                        outputs=lang_outputs)
 
         # ---------------- navigation ----------------
@@ -4197,7 +4360,7 @@ def build_ui() -> gr.Blocks:
             # Selection and any pending confirmation are reset every time the list is rebuilt.
             return (*pages(False, True, False), t(lang, "hist_heading", llm=llm),
                     hist_sub_text(lang, llm, sessions),
-                    history_rows(sessions, []), sessions, llm,
+                    history_rows(sessions, [], lang), sessions, llm,
                     [], gr.update(value=t(lang, "delete_sel", n=0)),
                     gr.update(visible=False), gr.update(visible=False), "", None,
                     gr.update(value=select_all_label(sessions, [], lang)))
@@ -4212,9 +4375,10 @@ def build_ui() -> gr.Blocks:
             selected (list[str]) - folder names ticked for deletion; lang (str);
             evt (gr.SelectData) - the clicked table cell.
             Output: page updates + chat heading, chat messages, opened session, table rows,
-            selection, the Delete button label and the Select-all button label. Clicking the
-            ☐/☑ cell toggles that row's tick; clicking anywhere else on the row opens the
-            conversation.
+            selection, the Delete button label, the Select-all button label, the meta page's
+            heading and table. Clicking the ☐/☑ cell toggles that row's tick, the
+            "🔍 See detail" cell (DETAIL_COL) shows the session's meta.json; clicking
+            anywhere else on the row opens the conversation.
             """
             row = getattr(evt, "row_value", None)
             session = None
@@ -4223,21 +4387,30 @@ def build_ui() -> gr.Blocks:
             if session is None:
                 idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
                 session = sessions[idx] if 0 <= idx < len(sessions) else None
-            # table, selection, Delete button, Select-all button unchanged
-            keep = (gr.update(), selected, gr.update(), gr.update())
+            # table, selection, Delete button, Select-all button, meta page unchanged
+            keep = (gr.update(), selected, gr.update(), gr.update(), gr.update(), gr.update())
             if session is None:
                 return (*pages(False, True, False), gr.update(), gr.update(), gr.update(), *keep)
 
             col = evt.index[1] if isinstance(evt.index, (list, tuple)) and len(evt.index) > 1 else 1
+            if col == RESTORE_COL or getattr(evt, "value", None) in history_view.cell_texts():
+                # the ⏪ Restore cell: history_view.wire opens that page, nothing changes here
+                return (*[gr.update()] * len(page_outputs), gr.update(), gr.update(),
+                        gr.update(), *keep)
+            if col == DETAIL_COL or getattr(evt, "value", None) == t(lang, "see_detail"):
+                return (*pages(False, False, False, True), gr.update(), gr.update(), session,
+                        gr.update(), selected, gr.update(), gr.update(),
+                        meta_heading(session, lang), meta_rows(session, lang))
             # The tick cell: detect it by column OR by its value, whichever this Gradio version gives.
             if col == 0 or getattr(evt, "value", None) in ("☐", "☑"):
                 name = Path(session["dir"]).name
                 selected = ([n for n in selected if n != name] if name in selected
                             else list(selected) + [name])
                 return (*pages(False, True, False), gr.update(), gr.update(), gr.update(),
-                        history_rows(sessions, selected), selected,
+                        history_rows(sessions, selected, lang), selected,
                         gr.update(value=t(lang, "delete_sel", n=len(selected))),
-                        gr.update(value=select_all_label(sessions, selected, lang)))
+                        gr.update(value=select_all_label(sessions, selected, lang)),
+                        gr.update(), gr.update())
 
             heading = (f"### {session['title']}\n"
                        f"{fmt_time(session['time'])} · {t(lang, 'rounds_n', n=session['rounds'])}"
@@ -4254,7 +4427,7 @@ def build_ui() -> gr.Blocks:
             """
             names = [Path(s["dir"]).name for s in sessions]
             new = [] if names and set(names) <= set(selected) else names
-            return (history_rows(sessions, new), new,
+            return (history_rows(sessions, new, lang), new,
                     gr.update(value=t(lang, "delete_sel", n=len(new))),
                     gr.update(value=select_all_label(sessions, new, lang)))
 
@@ -4371,7 +4544,8 @@ def build_ui() -> gr.Blocks:
         back_btn.click(go_history, inputs=[llm_state, lang_in], outputs=hist_outputs)
         hist_df.select(open_chat, inputs=[sessions_state, llm_state, selected_state, lang_in],
                        outputs=page_outputs + [chat_title, chatbot, session_state,
-                                               hist_df, selected_state, del_btn, sel_all_btn])
+                                               hist_df, selected_state, del_btn, sel_all_btn,
+                                               meta_title, meta_df])
         sel_all_btn.click(toggle_select_all, inputs=[sessions_state, selected_state, lang_in],
                           outputs=[hist_df, selected_state, del_btn, sel_all_btn])
 
@@ -4416,87 +4590,16 @@ def build_ui() -> gr.Blocks:
                           outputs=hist_outputs + [del_status])
         chat_refresh.click(refresh_chat, inputs=session_state, outputs=chatbot)
 
-        # ---------------- 📜 Show log: the run-log history ----------------
-        def go_logs(lang: str, open_id: str | None = None, note: str = ""):
-            """
-            Inputs: lang (str); open_id (str | None) - the run log open in the viewer (it is
-            re-read, so a running log shows its newest output); note (str) - message shown
-            under the buttons.
-            Output: page updates (the run-log page) + subtitle, table rows, the log list,
-            hidden Confirm / Cancel, the note, the open log's id (None when it is gone),
-            the viewer's heading and text.
-            """
-            logs = load_run_logs()
-            entry = find_run_log(logs, open_id)
-            return (*pages(False, False, False, True), logs_sub_text(lang, logs),
-                    run_log_rows(logs, lang), logs,
-                    gr.update(visible=False), gr.update(visible=False), note,
-                    entry["id"] if entry else None, run_log_head(entry, lang),
-                    read_run_log(entry, lang))
+        # ---------------- 🔍 See detail: ← Back returns to the records list ----------------
+        meta_back_btn.click(go_history, inputs=[llm_state, lang_in], outputs=hist_outputs)
 
-        logs_outputs = page_outputs + [logs_sub, logs_df, logs_state, log_del_yes, log_del_no,
-                                       log_del_md, log_open_state, log_view_head, log_view]
-
-        def open_log(logs, lang, evt: gr.SelectData):
-            """
-            Inputs: logs (list[dict]) - run logs listed; lang (str); evt (gr.SelectData) -
-            the clicked table cell.
-            Output: (open log id, viewer heading, viewer text, Confirm, Cancel, note) - the
-            clicked run's log opened in the viewer (any pending delete question is closed).
-            """
-            hide = gr.update(visible=False)
-            row = getattr(evt, "row_value", None)
-            entry = find_run_log(logs, row[5]) if row and len(row) >= 6 else None
-            if entry is None:
-                idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-                entry = logs[idx] if isinstance(idx, int) and 0 <= idx < len(logs) else None
-            if entry is None:
-                return gr.update(), gr.update(), gr.update(), hide, hide, ""
-            return (entry["id"], run_log_head(entry, lang), read_run_log(entry, lang),
-                    hide, hide, "")
-
-        def ask_delete_log(logs, open_id, lang):
-            """
-            Inputs: logs (list[dict]); open_id (str | None) - the opened log; lang (str).
-            Output: (Confirm, Cancel, note) - Confirm / Cancel shown with the question, or
-            hidden with the reason when no log is open or it belongs to the running run.
-            Nothing is deleted yet.
-            """
-            hide, show = gr.update(visible=False), gr.update(visible=True)
-            entry = find_run_log(logs, open_id)
-            if entry is None:
-                return hide, hide, t(lang, "log_pick_first")
-            if run_log_state(entry) == "running":
-                return hide, hide, t(lang, "log_running_nodelete")
-            return show, show, t(lang, "log_delete_ask", title=run_log_task(entry, lang),
-                                 started=entry.get("started", ""))
-
-        def do_delete_log(logs, open_id, lang):
-            """
-            Inputs: logs (list[dict]); open_id (str | None) - the opened log (Confirm was
-            clicked); lang (str).
-            Output: go_logs() updates - the list re-read after deleting the log's two files
-            (delete_run_log), the viewer cleared, a note saying what happened.
-            """
-            entry = find_run_log(logs, open_id)
-            if entry is None:
-                return go_logs(lang, None, t(lang, "log_pick_first"))
-            if run_log_state(entry) == "running":
-                return go_logs(lang, open_id, t(lang, "log_running_nodelete"))
-            key = "log_deleted" if delete_run_log(entry) else "log_delete_err"
-            return go_logs(lang, None, t(lang, key, title=run_log_task(entry, lang)))
-
-        logs_btn.click(go_logs, inputs=[lang_in, log_open_state], outputs=logs_outputs)
-        logs_refresh.click(go_logs, inputs=[lang_in, log_open_state], outputs=logs_outputs)
-        logs_df.select(open_log, inputs=[logs_state, lang_in],
-                       outputs=[log_open_state, log_view_head, log_view, log_del_yes,
-                                log_del_no, log_del_md])
-        log_del_btn.click(ask_delete_log, inputs=[logs_state, log_open_state, lang_in],
-                          outputs=[log_del_yes, log_del_no, log_del_md])
-        log_del_yes.click(do_delete_log, inputs=[logs_state, log_open_state, lang_in],
-                          outputs=logs_outputs)
-        log_del_no.click(lambda: (gr.update(visible=False), gr.update(visible=False), ""),
-                         outputs=[log_del_yes, log_del_no, log_del_md])
+        # ---- ⏪ Restore: a session's rounds, their diffs and the restore (history_view) ----
+        history_view.wire(
+            restore_ui, hist_df=hist_df, sessions_state=sessions_state, llm_state=llm_state,
+            lang_in=lang_in, page_outputs=page_outputs,
+            show_page=lambda: pages(False, False, False, False, False, True),
+            back_outputs=hist_outputs, go_back=go_history, restore_col=RESTORE_COL,
+            busy=lambda folder: folder in active_session_dirs(), fmt_time=fmt_time)
 
         # ---- root / output pickers, and the Ignore defaults that follow the root ----
         ignore_refresh = dict(fn=refresh_ignore,
@@ -4508,41 +4611,49 @@ def build_ui() -> gr.Blocks:
         output_browse.click(browse_folder, inputs=output_in, outputs=output_in)
         ignore_reset.click(reset_ignore, inputs=root_in,
                            outputs=[ignore_in, ignore_auto])
+        tests_reset.click(lambda: chips_update(DEFAULT_TEST_FILES, TEST_FILE_SUGGESTIONS),
+                          outputs=tests_in)
 
-        # ---- collapse / expand the input group (root, Include, Ignore) ----
-        def toggle_inputs(is_open: bool, root_s: str, include: list, ignore: list, lang: str):
+        # ---- collapse / expand the input group (root, Include, Ignore, Test files) ----
+        def toggle_inputs(is_open: bool, root_s: str, include: list, ignore: list, lang: str,
+                          tests: list | None = None):
             """
             Inputs: is_open (bool) - whether the input group is shown; root_s (str), include,
-            ignore (list[str]) - its values; lang (str).
+            ignore (list[str]) - its values; lang (str); tests (list[str] | None) - the
+            Test files chips.
             Output: (new open flag, group visibility, summary line update, new arrow). A
             collapsed group is replaced by one line naming the root and its pattern counts.
             """
             now_open = not is_open
             return (now_open, gr.update(visible=now_open),
                     gr.update(visible=not now_open,
-                              value=inputs_summary(root_s, include, ignore, lang)),
+                              value=inputs_summary(root_s, include, ignore, lang, tests)),
                     gr.update(value="▾" if now_open else "▸"))
 
-        def refresh_summary(root_s: str, include: list, ignore: list, lang: str):
+        def refresh_summary(root_s: str, include: list, ignore: list, lang: str,
+                            tests: list | None = None):
             """
             Inputs: root_s (str), include, ignore (list[str]) - the input group's values;
-            lang (str).
+            lang (str); tests (list[str] | None) - the Test files chips.
             Output: gr.update - the collapsed summary line re-written (it stays current when
             a preset or the language changes the group while it is collapsed).
             """
-            return gr.update(value=inputs_summary(root_s, include, ignore, lang))
+            return gr.update(value=inputs_summary(root_s, include, ignore, lang, tests))
 
-        inputs_btn.click(toggle_inputs, inputs=[inputs_open, root_in, include_in, ignore_in, lang_in],
+        inputs_btn.click(toggle_inputs,
+                         inputs=[inputs_open, root_in, include_in, ignore_in, lang_in, tests_in],
                          outputs=[inputs_open, inputs_box, inputs_md, inputs_btn])
-        for field in (root_in, include_in, ignore_in, lang_in):
-            field.change(refresh_summary, inputs=[root_in, include_in, ignore_in, lang_in],
+        for field in (root_in, include_in, ignore_in, lang_in, tests_in):
+            field.change(refresh_summary,
+                         inputs=[root_in, include_in, ignore_in, lang_in, tests_in],
                          outputs=inputs_md, show_progress="hidden")
         include_clear.click(clear_include, outputs=include_in)
 
         # ---------------- presets ----------------
         preset_inputs = [llm_in, task_in, root_in, output_in, title_in, prompt_in, login_in,
                          headless_in, delete_in, rounds_in, retries_in, mode_in, sync_in,
-                         ignore_in, include_in, docker_in, docker_vmode_in, docker_rows]
+                         ignore_in, include_in, docker_in, docker_vmode_in, docker_rows,
+                         tests_in]
 
         # "Run in Docker" shows the Runtime version switch; Manual shows the version rows.
         for control in (docker_in, docker_vmode_in):
@@ -4799,7 +4910,7 @@ def build_ui() -> gr.Blocks:
             inputs=[llm_in, task_in, root_in, output_in, title_in, prompt_in, login_in,
                     headless_in, delete_in, rounds_in, retries_in, mode_in, sync_in, lang_in,
                     ignore_in, ignore_auto, include_in, docker_in, docker_vmode_in,
-                    docker_rows],
+                    docker_rows, tests_in],
             outputs=[status, runs_ids],
         )
         stop_btn.click(stop_ui, inputs=lang_in, outputs=status)

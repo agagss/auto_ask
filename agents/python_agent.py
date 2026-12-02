@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from agents.pipeline_agent import PipelineAgent
-from local.script_manager.python_script_helper import PythonTracebackHandler, VenvHelper
+from local.script_manager.python_script_helper import PythonTracebackHelper, VenvHelper
 from llm.protocols.python_protocol import PYTHON_AGENT_PROMPT
 
 
@@ -184,13 +184,14 @@ class PythonAgent(PipelineAgent):
         stderr (str) - the program's raw error output; label (str) - what was run,
         named over the full copy.
         Output: str - the traceback for the LLM: its last traceback, only the frames in
-        project files (PythonTracebackHandler with stop_at_imported: the frames inside
-        libraries are cut off, the error line is always kept). When that leaves anything
+        project files (PythonTracebackHelper, mode="truncated", stop_at_imported: paths
+        relative to root, library frames hidden except the call the error happened in,
+        the error line is always kept). When that leaves anything
         out, the raw output is kept in bot.full_tracebacks under label and FULL_TB_NOTE
         is added, so the LLM can ask for it ("### I need: full traceback").
         """
-        handler = PythonTracebackHandler(executable=script, project_root=root,
-                                         stop_at_imported=True)
+        handler = PythonTracebackHelper(executable=script, project_root=root,
+                                        stop_at_imported=True, mode="truncated")
         short = handler.format(stderr)
         if short.strip() == stderr.strip():
             return short
@@ -225,7 +226,7 @@ class PythonAgent(PipelineAgent):
         Inputs: entry (Path) - the .py file to run; root (Path); timeout (int, sec).
         Output: (ok, stdout_lines, error_text). ok is False on a non-zero exit,
         a traceback or a timeout; error_text is "" on success and is formatted
-        by PythonTracebackHandler when it is a traceback.
+        by PythonTracebackHelper when it is a traceback.
         """
         actual, stderr, returncode = self._run_with_installs(entry, root, timeout)
 

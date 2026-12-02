@@ -66,7 +66,6 @@ class ClaudeSession(ChatSession):
     REPLY_COPY_SELECTOR = ("[data-testid='message-actions'] button[aria-label='Copy'], "
                            "button[data-testid='action-bar-copy']")
     STOP_BUTTON_APPEAR_TIMEOUT_MS = 10000   # after sending: give Stop this long to show up
-    SEND_CONFIRM_SEC = 60                   # wait for proof that the prompt went out
 
     def __init__(
         self,
@@ -183,43 +182,20 @@ class ClaudeSession(ChatSession):
         # Your messages already in the page: none of them is this prompt.
         before = await self.mark_old_prompts()
 
-        sent = False
-
-        for selector in self.SEND_BUTTON_SELECTORS:
-            send_button = self.page.locator(selector).last
-
-            try:
-                await send_button.wait_for(
-                    state="visible",
-                    timeout=5000,
-                )
-
-                if await send_button.is_enabled():
-                    await send_button.click()
-                    sent = True
-                    break
-
-            except Exception:
-                continue
-
-        if not sent:
-            await composer.press("Enter")
-
-        print(f"[Claude] Prompt submitted; waiting for reply #{index + 1}.")
-
         async def prompt_shown() -> bool:
             """Inputs: none. Output: bool - more messages of yours than before the send."""
             return await self._count(self.USER_MSG_SELECTOR) > before
 
-        # Proof it went out: the composer emptied (checked first), else Stop / your message.
+        # Shared send (ChatSession.submit_prompt): SEND_ATTEMPTS tries, each checked
+        # (the composer emptied, else Stop / your message shown).
         try:
-            how = await self.wait_prompt_sent(
-                composer, self.SEND_CONFIRM_SEC,
+            await self.submit_prompt(
+                composer,
                 also=[("stop button", self._generating), ("your message shown", prompt_shown)],
                 blocked=self._raise_if_blocked)
         except RuntimeError as exc:
             raise RuntimeError(f"Claude prompt was not answered: {exc}") from exc
-        print(f"[Claude] Prompt sent ({how}).")
+        print(f"[Claude] Prompt submitted; waiting for reply #{index + 1}.")
 
         # The reply = the first reply after your last message (scrolled to the bottom);
         # done = no Stop button AND its own Copy button is there.

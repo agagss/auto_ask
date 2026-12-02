@@ -27,7 +27,6 @@ class ChatGPTSession(ChatSession):
     NEW_TURN_TIMEOUT_SEC = 60          # wait for proof that the prompt was sent
     STOP_BUTTON_APPEAR_TIMEOUT_MS = 10000   # after sending: wait for the stop button to show up (as Gemini)
     RESPONSE_TIMEOUT_MS = 900000            # wait for the reply (its Copy button) to appear
-    SEND_RETRY_DELAY_SEC = 1.5         # wait after clicking Send before falling back to Enter
     PAGE_PING_TIMEOUT_SEC = 5          # a healthy page draws a frame within milliseconds
     PAGE_HANG_GRACE_SEC = 30           # a frozen page may recover by itself within this
 
@@ -412,37 +411,24 @@ class ChatGPTSession(ChatSession):
                 raise ContextWindowFull(
                     "ChatGPT: send failed, 'Context window full' banner shown.")
 
-        how = await self.wait_prompt_sent(
-            composer, self.NEW_TURN_TIMEOUT_SEC,
+        # Shared send (ChatSession.submit_prompt): clicks Send (or Enter), SEND_ATTEMPTS
+        # tries, each checked; ContextWindowFull from `blocked` passes through.
+        how = await self.submit_prompt(
+            composer,
             also=[("stop button", self._generating), ("new turn", new_turn)],
             blocked=blocked)
         print(f"[ChatGPT] Prompt sent ({how}).")
 
-    async def _submit(self, composer, before: set[str]) -> None:
+    async def _click_send_button(self, button) -> str | None:
         """
-        Inputs: composer (Locator) - filled composer; before (set[str]) - turn keys
-        recorded before sending.
-        Output: None. Clicks Send; presses Enter only if, after SEND_RETRY_DELAY_SEC,
-        the prompt is still in the composer and nothing started - so the prompt is
-        never sent twice.
+        Inputs: button (Locator) - a ready Send button.
+        Output: str | None - "click" when clicked without focus (click_unfocused,
+        works in a background tab), else None (submit_prompt then presses Enter).
         """
-        send_button = self.page.locator(self.SEND_BUTTON_SELECTORS[0]).first
-        clicked = False
         try:
-            await send_button.wait_for(state="visible", timeout=5000)
-            if await send_button.is_enabled():
-                # No focus or drawing needed (click_unfocused): works in a background tab.
-                clicked = await self.click_unfocused(send_button)
+            return "click" if await self.click_unfocused(button) else None
         except Exception:
-            pass
-
-        if clicked:
-            await asyncio.sleep(self.SEND_RETRY_DELAY_SEC)
-            if (not await self._composer_text(composer) or await self._generating()
-                    or await self._new_turn_keys(before)):
-                return
-
-        await composer.press("Enter")
+            return None
 
     # ------------------------------------------------------------------
     # "Context window full": only checked after a send failed (_wait_sent)
@@ -789,9 +775,7 @@ class ChatGPTSession(ChatSession):
         # back while you scroll can never pass for the new one.
         before = await self._turn_keys() | self._seen_turn_keys
 
-        await self._submit(composer, before)
-
-        print(f"[ChatGPT] Prompt submitted; waiting for reply #{index + 1}.")
+        print(f"[ChatGPT] Sending; then waiting for reply #{index + 1}.")
 
         try:
             await self._wait_sent(composer, before)

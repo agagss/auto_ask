@@ -1,4 +1,3 @@
-import difflib
 import json
 import os
 import re
@@ -6,7 +5,8 @@ import shutil
 import warnings
 from pathlib import Path
 
-from llm.protocols.protocol_mixin import FORMAT_FIX_PROMPT, WAIT_SIGNAL, FuzzyHeaderPattern
+from llm.protocols.protocol_mixin import (FORMAT_FIX_PROMPT, WAIT_SIGNAL, FuzzyHeaderPattern,
+                                          header_format)
 from local.ignore_rules import IgnoreRules
 from local.file_ops_protocol import FileOpError, check_protected, parse_file_op_window
 from local.image_protocol import ImageMatrixError, matrix_to_image_bytes, parse_image_window
@@ -27,7 +27,8 @@ class ReplyProtocol:
                         `### This is a file move:[old, new]` windows)
       * file writing    (file deletions and moves - local/file_ops_protocol.py,
                         done first; new files, hierarchy edits, a syntax guard
-                        per edit, diff logging, modification metadata, images
+                        per edit, every applied part written at once and put
+                        in the session's file history right away, images
                         from an [r,g,b] matrix - local/image_protocol.py); every part
                         that is not applied is recorded in self.apply_errors so
                         it can be sent back to the LLM
@@ -88,10 +89,11 @@ class ReplyProtocol:
         r"^[ \t]*###[ \t]*(?:extra file needed|i[ \t]+need)[ \t]*:[ \t]*(?P<spec>.*)$",
         re.IGNORECASE)
     # The item a "### I need:" line names (NEED_PROMPT): folder hierarchy, file
-    # hierarchy: <file>, file content: <file>[: parts], session task, current task list,
-    # full traceback.
+    # hierarchy: <file>, file summary: <data file>, file content: <file>[: parts],
+    # session task, current task list, full traceback.
     NEED_ITEM_RE = re.compile(
-        r"^[ \t]*(?P<kind>folder[ \t]+hierarchy|file[ \t]+hierarchy|file[ \t]+content"
+        r"^[ \t]*(?P<kind>folder[ \t]+hierarchy|file[ \t]+hierarchy|file[ \t]+summary"
+        r"|file[ \t]+content"
         r"|session[ \t]+task|(?:current[ \t]+)?task[ \t]+list|full[ \t]+traceback)\b"
         r"[ \t]*:?[ \t]*(?P<rest>.*)$",
         re.IGNORECASE | re.DOTALL)
@@ -738,45 +740,31 @@ class ReplyProtocol:
             last_start = start
         return new_lines
 
-    def write_with_diff(self, path: Path, old_lines: list[str], new_lines: list[str]) -> str:
+    def write_lines(self, path: Path, lines: list[str]) -> Path:
         """
-        Inputs: path (Path); old_lines, new_lines (list[str]).
-        Output: str - path of the diff log. Writes new_lines to path, logs a
-        unified diff to self.log_dir (<name>_<N>, N counted from the diff
-        files already there). The
-        content before and after is recorded in the session's file history
-        (log/<time>/file_history/), so any version can be restored.
+        Inputs: path (Path) - a project file; lines (list[str]) - its complete new
+        content.
+        Output: Path - path, written now (missing folders created). The content
+        before and after goes into the session's file history at once (the round's
+        group: log/<time>/file_history/rounds/<id>/ and index.json), so the log
+        always matches the file on disk.
         """
-        os.makedirs(self.log_dir, exist_ok=True)
-        diff = difflib.unified_diff(
-            old_lines, new_lines,
-            fromfile=f"a/{path.name}", tofile=f"b/{path.name}", lineterm="\n",
-        )
-        idx = self._get_next_modification_index(str(path))
-        log_filename = os.path.join(self.log_dir, f"{path.name}_{idx}")
-        with open(log_filename, "w", encoding="utf-8") as f:
-            f.writelines(diff)
-
         path.parent.mkdir(parents=True, exist_ok=True)
         self._history_note("before_change", path)
-        path.write_text("".join(new_lines), encoding="utf-8")
+        path.write_text("".join(lines), encoding="utf-8")
         self._history_note("after_change", path)
-        print(f"[Parser] Updated '{path}' (diff: '{log_filename}', index {idx}).")
-        return log_filename
+        print(f"[Parser] Updated '{path}'.")
+        return path
 
-    def _get_next_modification_index(self, filename: str) -> int:
+    def write_with_diff(self, path: Path, old_lines: list[str], new_lines: list[str]) -> str:
         """
-        Inputs: filename (str) - file being modified.
-        Output: int - next unused modification number in self.log_dir.
+        Inputs: path (Path); old_lines (list[str]) - not used any more; new_lines
+        (list[str]) - the file's complete new content.
+        Output: str - the path written. The old name of write_lines, kept for code
+        that still calls it: no diff file is written any more (the full copies of
+        every round are in the file history).
         """
-        os.makedirs(self.log_dir, exist_ok=True)
-        prefix = f"{os.path.basename(filename)}_"
-        indices = [
-            int(name[len(prefix):])
-            for name in os.listdir(self.log_dir)
-            if name.startswith(prefix) and name[len(prefix):].isdigit()
-        ]
-        return max(indices) + 1 if indices else 1
+        return str(self.write_lines(path, new_lines))
 
     # ------------------------------------------------------------------
     # Extra-file / external-action / finish protocol
@@ -900,6 +888,8 @@ class ReplyProtocol:
             for name, paths in asked.items():
                 if kind == "file hierarchy":
                     paths = [["hierarchy"]]
+                elif kind == "file summary":
+                    paths = [["summary"]]
                 elif not paths:
                     paths = [["all"]]
                 request.setdefault(name, []).extend(paths)
@@ -1265,7 +1255,8 @@ class ReplyProtocol:
                 first = window.strip().splitlines()[0][:120]
                 print(f"[Agent] Code window without a header skipped: {first!r}")
                 self.skipped_windows.append(
-                    (first, "its first line is not a header the parser recognizes"))
+                    (first, "its first line is not a header the parser recognizes\n"
+                     + header_format()))
             if framed and len(blocks) > 1:
                 print(f"[Agent] One code window holds {len(blocks)} headers; "
                       f"splitting it (one part per window is expected).")
@@ -1276,8 +1267,25 @@ class ReplyProtocol:
                 else:
                     self.skipped_windows.append(
                         (m.group(0).strip()[:120],
-                         "its header is malformed (bad path or %%%[[kind, name], ...] list)"))
+                         "its header is malformed (bad path or %%%[[kind, name], ...] list)\n"
+                         + header_format(m.group(1))))
         return items
+
+    def skipped_window_errors(self, tail: str) -> list[tuple[str, str]]:
+        """
+        Inputs: tail (str) - what the LLM should do now, e.g. "Resend only this part,
+        with its header in the format below.".
+        Output: list[tuple[str, str]] - one ("", message) per window the last
+        parse_code_reply skipped: "window: <first line> can't be applied (<why>), so it
+        was skipped; <tail>", then the header format(s) with an example each that the
+        skip reason carries (header_format, after its first line).
+        """
+        out = []
+        for line, reason in getattr(self, "skipped_windows", []):
+            why, _, formats = reason.partition("\n")
+            out.append(("", f"window: {line} can't be applied ({why}), so it was skipped; "
+                            f"{tail}" + (f"\n{formats}" if formats else "")))
+        return out
 
     def format_problem(self, text: str) -> str:
         """
@@ -1325,15 +1333,20 @@ class ReplyProtocol:
         language helper); lines (list[str]); hier (list[str]) from
         parse_hierarchy().
         Output: dict|None - node with 1-based inclusive "start"/"end" (and
-        "special" for pseudo nodes). [] is the whole file. A lone bare word
-        ([[imports]], [[main]]) is tried as a pseudo node first; otherwise
-        the titles are matched against the structure tree. None if not found.
+        "special" for pseudo nodes). [] is the whole file. [[start]] is the place
+        right before the file's first declaration (start_node), the same in every
+        language. Another lone bare word ([[imports]], [[main]]) is tried as the
+        language's own pseudo node first; otherwise the titles are matched against
+        the structure tree. None if not found.
         """
         if not hier:
             return {"start": 1, "end": len(lines), "level": -1}
         try:
             helper = self.script_helper.helper_for(path)
             script = "".join(lines)
+            if len(hier) == 1 and hier[0].strip().lower() == "start":
+                return self.start_node(
+                    lines, helper.build_cascade_structure(script, return_type="nested"))
             if len(hier) == 1 and not hier[0].startswith("["):
                 special = helper.special_node(hier[0].lower(), script)
                 if special:
@@ -1343,6 +1356,25 @@ class ReplyProtocol:
         except Exception as e:
             print(f"[Agent] Cannot build the hierarchy of {path.name}: {e}")
             return None
+
+    @staticmethod
+    def start_node(lines: list[str], tree: dict) -> dict:
+        """
+        Inputs: lines (list[str]) - the file; tree (dict) - its structure tree
+        (build_cascade_structure(..., "nested")).
+        Output: dict - the pseudo node [[start]] {"start": 0, "end": N, "level": 0,
+        "special": "start"}: an added part goes after line N, i.e. right before the
+        file's first top-level declaration (class, function, ...; its leading comments
+        and decorators count as part of it), after the code above it (imports,
+        constants) and before the blank lines that keep that code apart from the
+        declaration. A file without declarations gets it at the end of its content, an
+        empty file at the top. Nothing can be modified or deleted there (start 0).
+        """
+        firsts = [c["start"] for c in tree.get("children", []) if c.get("start")]
+        end = min(min(firsts) - 1, len(lines)) if firsts else len(lines)
+        while end > 0 and not lines[end - 1].strip():
+            end -= 1
+        return {"start": 0, "end": end, "level": 0, "special": "start"}
 
     INDENT_RE = re.compile(r"[ \t]*")
 
@@ -1476,7 +1508,14 @@ class ReplyProtocol:
         # added: insert after `end`
         if end > 0 and end <= len(new) and not new[end - 1].endswith("\n"):
             new[end - 1] += "\n"
-        if node.get("special") != "imports":
+        special = node.get("special")
+        if special == "start":
+            # right under the code above the first declaration (imports ...), with no
+            # blank line before it; a blank line after it when a declaration follows
+            # at once
+            if end < len(new) and new[end].strip():
+                block = block + ["\n"]
+        elif special != "imports":
             if end > 0 and end <= len(new) and new[end - 1].strip():
                 block = ["\n"] + block
             if end < len(new) and new[end].strip():
@@ -1604,7 +1643,9 @@ class ReplyProtocol:
         (newfile, or modified without hierarchy) replaces the file first (the
         last one wins); hierarchy edits then apply in reply order, each
         re-locating its node in the CURRENT text so earlier edits never
-        shift later ones. A diff is logged per file. Test items are never
+        shift later ones. Every part is written to the file the moment it
+        applies (write_lines), so the file and its file history always match,
+        even when a later part fails or the run stops. Test items are never
         written into the project. File deletions and moves are done FIRST,
         in reply order (apply_file_ops), so a moved file is edited under its
         new path; image items are written last (apply_image_items).
@@ -1635,6 +1676,7 @@ class ReplyProtocol:
             old = (path.read_text(encoding="utf-8").splitlines(keepends=True)
                    if path.exists() else [])
             lines = list(old)
+            on_disk = list(old)        # what the file holds now ([] = missing or empty)
 
             whole = [s for s in sections
                      if s["op"] == "newfile" or (s["op"] == "modified" and s["hier"] is None)]
@@ -1651,6 +1693,9 @@ class ReplyProtocol:
                         + problem))
                     continue
                 lines = candidate
+                if lines != on_disk:           # written at once: disk and history match
+                    self.write_lines(path, lines)
+                    on_disk = lines
             elif edits and not path.exists():
                 self._apply_error(rel, (
                     "the file does not exist, so its modified/added/deleted parts "
@@ -1665,12 +1710,14 @@ class ReplyProtocol:
                     self._apply_error(rel, (
                         f"{label}: the file has no declaration at this path, so this "
                         "part was NOT applied. Copy the titles exactly from the "
-                        "file's structure tree, every enclosing class included."))
+                        "file's structure tree, every enclosing class included.\n"
+                        + header_format(f"{s['op']} code")))
                     continue
                 if s["op"] != "added" and node["start"] < 1:
                     self._apply_error(rel, (
                         f"{label}: there is no code there to "
-                        f"{self.OP_VERBS.get(s['op'], s['op'])}, so this part was NOT applied."))
+                        f"{self.OP_VERBS.get(s['op'], s['op'])}, so this part was NOT applied.\n"
+                        + header_format(f"{s['op']} code")))
                     continue
                 candidate = self.apply_code_edit(lines, s["op"], node, s["body"],
                                                  hier=hier, path=path)
@@ -1687,14 +1734,15 @@ class ReplyProtocol:
                         "NOT applied (the file is unchanged by it):\n" + problem))
                     continue
                 lines = candidate
+                if lines != on_disk:           # each part written as soon as it applies
+                    self.write_lines(path, lines)
+                    on_disk = lines
 
             if lines == old:
                 print(f"[Parser] {path.name}: no changes.")
                 if path.exists():
                     self.unchanged_paths.append(rel)
                 continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self.write_with_diff(path, old, lines)
             written.append(path)
 
         written += self.apply_image_items(items, root)

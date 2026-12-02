@@ -39,7 +39,7 @@ def whole_file_prompt(kind: str, style_rules: str) -> str:
     the style rules.
     """
     return (
-        "For your following answer throughout the chat use this reply format.\n"
+        "For your following answer throughout the chat use exactly this reply format.\n"
         "\n"
         "REPLY FORMAT\n"
         f"you edit {kind} files; reply only with code windows (``` fenced blocks), "
@@ -84,7 +84,7 @@ def whole_file_prompt_zh(kind: str, style_rules: str) -> str:
     ### header and ''' README ''' stays English: the parser reads them).
     """
     return (
-        "在本对话接下来的所有回答中都使用以下回复格式。\n"
+        "在本对话接下来的所有回答中都严格使用以下回复格式。\n"
         "\n"
         "回复格式（REPLY FORMAT）\n"
         f"你编辑 {kind} 文件；只用代码窗口（``` 围起来的代码块）回复，窗口之外不要写任何内容\n"

@@ -177,13 +177,14 @@ class JavaAgent(PipelineAgent):
         """
         handler = JavaTracebackHandler(executable=str(source), project_root=root,
                                        stop_at_imported=True)
-        formatted = handler.format(err or "(no output)")
+        err = err or "(no output)"
+        report = handler.report(err)
+        if report and "Traceback" in report:
+            return report
         first = next((l.strip() for l in err.splitlines() if l.strip()), "")
-        if "unknown Java runtime error" in formatted and first:
-            formatted = formatted.replace("RuntimeError: unknown Java runtime error", first, 1)
-        if "at " not in formatted:
-            formatted += "\n\n" + (err or "(no output)")[-1500:]
-        return formatted
+        if not report or report.startswith(handler.UNKNOWN_REASON):
+            report = first or handler.UNKNOWN_REASON
+        return report + "\n\n" + err[-1500:]
 
     def _execute(self, entry: Path, root: Path, timeout: int):
         """

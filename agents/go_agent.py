@@ -322,7 +322,7 @@ class GoAgent(PipelineAgent):
         report; otherwise "RuntimeError: ..." with the stderr tail.
         """
         stderr = stderr.strip()
-        report = GoTracebackHandler(root).format(stderr)
+        report = GoTracebackHandler(project_root=root, stop_at_imported=True).report(stderr)
         if report:
             cut = re.search(r"^(?:panic: |fatal error: )", stderr, re.MULTILINE)
             before = stderr[:cut.start()].strip() if cut else ""
@@ -396,9 +396,9 @@ class GoAgent(PipelineAgent):
         Inputs: as PipelineAgent._check_project.
         Output: (ok, error_text). First `go build ./...` (every package must
         compile, also in a library checked only by tests), then the shared
-        check: run the entry, then every test program.
+        check: every test program, then the Test files (_entries).
         """
-        if self._find_entry(root, target_path, tests) is not None or tests:
+        if self._entries(root, target_path, tests) or tests:
             self._prepare(root)
             print("\n[Pipeline] go build ./...")
             ok, error_text = self._build_all(root, timeout)
@@ -417,7 +417,8 @@ class GoAgent(PipelineAgent):
         """
         cut = re.search(r"^(?:panic: |fatal error: )", text, re.MULTILINE)
         if cut:   # format on the absolute paths: they tell project and library frames apart
-            report = GoTracebackHandler(root).format(text[cut.start():])
+            report = GoTracebackHandler(project_root=root,
+                                        stop_at_imported=True).report(text[cut.start():])
             if report:
                 text = text[:cut.start()] + report
         text = self._relativize(text, root)

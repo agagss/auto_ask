@@ -58,7 +58,8 @@ def test_cfg(bot_name: str, out_dir, task: str, title: str = "", **pipeline_kwar
     task (str); title (str) - chat-title prefix ("" = untitled); pipeline_kwargs - what
     the tests used to pass to bot.run(): folder_name (the project folder; default: the
     target file's folder, else out_dir), target_filename (relative to folder_name, or a
-    path when folder_name is not given), max_rounds, and any other bot.run argument
+    path when folder_name is not given: the test's only Test file, run on every check
+    in place of the default list), max_rounds, and any other bot.run argument
     (include_source, timeout, output_folder, run_cmd, extra_prompt, ...).
     Output: dict - a cfg for runner.run_job, built by runner.build_cfg with the GUI's
     defaults (combined prompt, Ignore defaults for the folder's languages, login on,
@@ -84,8 +85,8 @@ def test_cfg(bot_name: str, out_dir, task: str, title: str = "", **pipeline_kwar
         ignore_s=runner.default_ignore(runner.input_kinds(root)))
     if error:
         raise ValueError(error)
-    if target:
-        cfg["target"] = str(target)
+    if target:                               # the old target file: now the one Test file
+        cfg["test_files"] = [str(target)]
     cfg["run_kwargs"] = {k: v for k, v in pipeline_kwargs.items() if k not in CFG_KWARGS}
     return cfg
 

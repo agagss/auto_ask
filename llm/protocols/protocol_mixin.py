@@ -1,5 +1,7 @@
 import re
 
+from local.data_preview import MAX_JSON_ITEMS, MAX_ROW_DISPLAY
+
 FINISH_PROMPT = (
     "if you are very sure the task is fully done and nothing more needs changing,"
     "just send back a window start with ### task finished: {one-line summary}, "
@@ -22,7 +24,7 @@ NO_TOOLS_PROMPT = (
     "interpreter, analysis), no Canvas, canvas or artifacts, no file creation, "
     "uploads or download links, no web search; never write, run or test code on "
     "your side\n"
-    "everything goes in the reply text itself, in the required format: a tool, "
+    "everything goes in the reply text itself, in exactly the required format: a tool, "
     "panel or file of yours never reaches my project, so a reply that only "
     "describes changes made there changes nothing\n"
     "I build, run and test the project after every reply and send you the result: "
@@ -35,10 +37,54 @@ NO_TOOLS_PROMPT_ZH = (
     "在本对话中绝不要使用你自己的工具：不要代码执行（Python、代码解释器、分析工具），"
     "不要 Canvas、画布或 artifacts，不要创建文件、上传或下载链接，不要网页搜索；"
     "绝不要在你那边编写、运行或测试代码\n"
-    "所有内容都直接写在回复文本中，按要求的格式：你的工具、面板或文件永远不会到达我的"
+    "所有内容都直接写在回复文本中，严格按要求的格式：你的工具、面板或文件永远不会到达我的"
     "项目，所以只描述在那里所做修改的回复不会改变任何东西\n"
     "每次回复后由我编译、运行并测试项目，再把结果发给你：对不在你代码窗口中的代码，"
     "绝不要说测试通过，也绝不要把清单项标为 done\n"
+)
+
+# Data files (local/data_preview.py, local/table_helper.py): what "file summary" and
+# "file content" give for them. Part of NEED_PROMPT and of the combined prompt.
+DATA_FILES_RULE = (
+    "DATA FILES (.csv .tsv .xlsx .xlsm .parquet .json .jsonl .ndjson, databases .duckdb "
+    ".sqlite .db) never come raw: file summary gives a table's sheets / tables with row "
+    "counts, columns and types, or a JSON file's merged key tree (every key chain once, "
+    "how often it occurs, its value types; the items of an array are merged); file "
+    "content gives a table's rows - all of them when it has at most "
+    + str(MAX_ROW_DISPLAY) + ", else the first " + str(MAX_ROW_DISPLAY) + " with a note "
+    "- and a JSON file whole when it holds at most " + str(MAX_JSON_ITEMS) + " values, "
+    "else one example per key chain with a note; for other rows or values send a "
+    "table query\n"
+)
+
+DATA_FILES_RULE_ZH = (
+    "数据文件（DATA FILES：.csv .tsv .xlsx .xlsm .parquet .json .jsonl .ndjson，数据库 "
+    ".duckdb .sqlite .db）从不原样发送：file summary 给出表格的工作表/表及其行数、列和类型，或 "
+    "JSON 文件合并后的键树（每条键链一次，带出现次数和值类型；数组的元素被合并）；file content "
+    "给出表格的行——不超过 " + str(MAX_ROW_DISPLAY) + " 行时全部给出，否则给出前 "
+    + str(MAX_ROW_DISPLAY) + " 行并附说明——以及 JSON 文件：不超过 " + str(MAX_JSON_ITEMS)
+    + " 个值时完整给出，否则每条键链给一个示例并附说明；需要其他行或值时发送表格查询\n"
+)
+
+# One line for the combined prompt's ### I need entry.
+DATA_FILES_SHORT = (
+    "data files (.csv .tsv .xlsx .parquet .json .jsonl, databases) never come raw: file "
+    "summary: {file} = a table's sheets / tables, row counts, columns and types, or a "
+    "JSON file's merged key tree (each key chain once with how often it occurs; array "
+    "items merged); file content: {file} = a table's rows (all when at most "
+    + str(MAX_ROW_DISPLAY) + ", else the first " + str(MAX_ROW_DISPLAY) + " with a note) "
+    "or a JSON file (whole when at most " + str(MAX_JSON_ITEMS) + " values, else one "
+    "example per key chain with a note); other files with no hierarchy (.txt .yml "
+    "config) always come whole"
+)
+
+DATA_FILES_SHORT_ZH = (
+    "数据文件（.csv .tsv .xlsx .parquet .json .jsonl、数据库）从不原样发送：file summary: "
+    "{file} = 表格的工作表/表、行数、列和类型，或 JSON 文件合并后的键树（每条键链一次，带出现"
+    "次数；数组元素合并）；file content: {file} = 表格的行（不超过 " + str(MAX_ROW_DISPLAY)
+    + " 行时全部，否则前 " + str(MAX_ROW_DISPLAY) + " 行并附说明）或 JSON 文件（不超过 "
+    + str(MAX_JSON_ITEMS) + " 个值时完整，否则每条键链一个示例并附说明）；其他没有层级的文件"
+    "（.txt .yml 配置文件）总是整个发送"
 )
 
 # What I send and what the LLM may ask for: every item has ONE name, used both in
@@ -55,6 +101,7 @@ NEED_PROMPT = (
     "sections / headings ('|_ [kind, name]' lines, indented by nesting, with line "
     "ranges and sizes)\n"
     "### This is my file content: {full_filename}  the file (or the parts you asked for)\n"
+    "### This is my file summary: {full_filename}  a data file's structure (see DATA FILES)\n"
     "### This is my session task:  the task of this chat\n"
     "### This is my current task list:  your task checklist as I have it\n"
     "### This is my current error:  what failed when I checked the project\n"
@@ -67,6 +114,7 @@ NEED_PROMPT = (
     "### I need: file hierarchy: {full_filename}\n"
     "### I need: file content: {full_filename}\n"
     "### I need: file content: {full_filename}: [kind, name][kind, name], [kind, name]\n"
+    "### I need: file summary: {full_filename}   (data files only, see DATA FILES)\n"
     "### I need: session task\n"
     "### I need: current task list\n"
     "### I need: full traceback   (a Python error I sent is shortened to the project's "
@@ -78,8 +126,9 @@ NEED_PROMPT = (
     "### I need: file hierarchy: utils/helpers.py\n"
     "### I need: file content: utils/helpers.py: [class, Parser][function, parse], [function, helper]\n"
     "### I need: file content: main.py\n"
-    "a file with no hierarchy (.txt .json .csv .yml .ini, config files) always comes "
-    "whole; only ask for files my folder hierarchy lists: a file it does not list does "
+    + DATA_FILES_RULE +
+    "a file with no hierarchy that is no data file (.txt .yml .ini, config files) always "
+    "comes whole; only ask for files my folder hierarchy lists: a file it does not list does "
     "not exist yet, so create it with ### This is a newfile code instead (when the "
     "folder is empty, create every file you need right away)\n"
 )
@@ -91,6 +140,7 @@ NEED_PROMPT_ZH = (
     "### This is my file hierarchy: {full_filename}  文件中的声明/章节/标题（'|_ [kind, name]' "
     "行，按嵌套缩进，带行号范围和大小）\n"
     "### This is my file content: {full_filename}  文件内容（或你请求的部分）\n"
+    "### This is my file summary: {full_filename}  数据文件的结构（见 DATA FILES）\n"
     "### This is my session task:  本对话的任务\n"
     "### This is my current task list:  我这里记录的你的任务清单\n"
     "### This is my current error:  我检查项目时失败的内容\n"
@@ -102,6 +152,7 @@ NEED_PROMPT_ZH = (
     "### I need: file hierarchy: {full_filename}\n"
     "### I need: file content: {full_filename}\n"
     "### I need: file content: {full_filename}: [kind, name][kind, name], [kind, name]\n"
+    "### I need: file summary: {full_filename}   （仅限数据文件，见 DATA FILES）\n"
     "### I need: session task\n"
     "### I need: current task list\n"
     "### I need: full traceback   （我发送的 Python 错误只保留项目文件中的帧；这会给出完整的 "
@@ -111,7 +162,8 @@ NEED_PROMPT_ZH = (
     "### I need: file hierarchy: utils/helpers.py\n"
     "### I need: file content: utils/helpers.py: [class, Parser][function, parse], [function, helper]\n"
     "### I need: file content: main.py\n"
-    "没有层级的文件（.txt .json .csv .yml .ini、配置文件）总是整个发送；只请求我的文件夹层级中"
+    + DATA_FILES_RULE_ZH +
+    "不是数据文件且没有层级的文件（.txt .yml .ini、配置文件）总是整个发送；只请求我的文件夹层级中"
     "列出的文件：没有列出的文件还不存在，请用 ### This is a newfile code 创建它（文件夹为空时，"
     "立即创建你需要的所有文件）\n"
 )
@@ -325,7 +377,7 @@ WAIT_PROMPT = (
     "parts, or more files than one message holds), do not answer it yet: reply with ONE "
     "window holding only this line, nothing else:\n"
     + WAIT_SIGNAL + "\n"
-    "the last message says everything has been sent; answer that one in the usual reply "
+    "the last message says everything has been sent; answer that one in exactly the usual reply "
     "format, never with this line\n"
 )
 
@@ -335,7 +387,7 @@ WAIT_PROMPT_ZH = (
     "当我的消息结尾说下一条消息还有后续内容（一个文件被分成几部分，或文件太多一条消息放不下）时，"
     "先不要回答：只回复一个窗口，窗口中只有下面这一行，不要其他任何内容：\n"
     + WAIT_SIGNAL + "\n"
-    "最后一条消息会说明所有内容都已发送；对那一条按通常的回复格式回答，绝不要回复这一行\n"
+    "最后一条消息会说明所有内容都已发送；对那一条严格按通常的回复格式回答，绝不要回复这一行\n"
 )
 
 # ----------------------------------------------------------------------
@@ -387,7 +439,7 @@ EMPTY_FOLDER_STRUCTURE = (
 EMPTY_FOLDER_NOTE = (
     "There are no existing files, so there is nothing to ask for: do not send "
     "### I need for files. Create every file the task needs right away with "
-    "### This is a newfile code, in the usual reply format.\n"
+    "### This is a newfile code, in exactly the usual reply format.\n"
 )
 
 # Legacy framing (one code window holding every part). Used by the Lean,
@@ -493,7 +545,7 @@ DOCUMENT_AGENT_PROMPT_ZH = BASE_AGENT_PROMPT_ZH + (
 # Framing for the code agents (Python, C++, Java, C#, JavaScript): one code
 # window per part, so a file's content can never be mistaken for a header.
 CODE_WINDOW_PROMPT = (
-    "For your following answer throughout the chat use this reply format.\n"
+    "For your following answer throughout the chat use exactly this reply format.\n"
     "\n"
     "REPLY FORMAT\n"
     "reply only with code windows (``` fenced blocks), write nothing outside them\n"
@@ -560,7 +612,7 @@ CODE_WINDOW_PROMPT = (
 # Chinese version: explanations in Chinese, every header / keyword the parser
 # reads (### ..., [kind, name], %%%, [[imports]], ''' README ''') stays English.
 CODE_WINDOW_PROMPT_ZH = (
-    "在本对话接下来的所有回答中都使用以下回复格式。\n"
+    "在本对话接下来的所有回答中都严格使用以下回复格式。\n"
     "\n"
     "回复格式（REPLY FORMAT）\n"
     "只用代码窗口（``` 围起来的代码块）回复，窗口之外不要写任何内容\n"
@@ -616,6 +668,45 @@ CODE_WINDOW_PROMPT_ZH = (
      + CHECKLIST_PROMPT_ZH + IMAGE_PROMPT_ZH + FILE_OPS_PROMPT_ZH + "\n" + NO_TOOLS_PROMPT_ZH)
 
 
+# Every code / test header with one example (the example hierarchy is the method run of
+# the class Parser in test.py). Sent again whenever a header could not be used - in the
+# short protocol reminder, the format-fix prompt and the "NOT applied" notes of a part
+# (header_format) - so the LLM sees the exact form right next to the problem.
+HEADER_FORMATS = (
+    ("newfile code", "### This is a newfile code:{file}",
+     "### This is a newfile code:utils/helpers.py"),
+    ("modified code", "### This is a modified code:{file}",
+     "### This is a modified code:test.py   (the complete file)"),
+    ("modified code", "### This is a modified code:{file}%%%{path} ###",
+     "### This is a modified code:test.py%%%[[class, Parser], [function, run]] ###"),
+    ("added code", "### This is an added code:{file}%%%{path} ###",
+     "### This is an added code:test.py%%%[[class, Parser], [function, run]] ###   "
+     "(%%%[] = end of file, %%%[[start]] = before the first declaration)"),
+    ("deleted code", "### This is a deleted code:{file}%%%{path} ###",
+     "### This is a deleted code:test.py%%%[[class, Parser], [function, helper]] ###"),
+    ("test case", "### Test case:{file}", "### Test case:test.py"),
+    ("test case", "### Test case:{file}%%N", "### Test case:test.py%%3   (rewrites test #3)"),
+)
+
+
+def header_format(*ops: str) -> str:
+    """
+    Inputs: ops (str) - canonical header ops ("newfile code", "modified code",
+    "added code", "deleted code", "test case"); none given = every header.
+    Output: str - one line per matching HEADER_FORMATS entry:
+    "the format is: <format>, e.g. <example>" (both lines for "modified code": the
+    whole-file and the %%% form).
+    """
+    wanted = {op.lower() for op in ops}
+    return "\n".join(f"the format is: {fmt}, e.g. {example}"
+                     for op, fmt, example in HEADER_FORMATS if not wanted or op in wanted)
+
+
+# The same list as prompt lines, "<format>   e.g. <example>" (each ends with a newline).
+HEADER_EXAMPLE_LINES = "".join(f"{fmt}   e.g. {example}\n"
+                               for _, fmt, example in HEADER_FORMATS)
+
+
 # Sent back instead of applying a reply whose code windows have no header.
 FORMAT_FIX_PROMPT = (
     "Your last reply was NOT applied: {problems} had no header line the parser "
@@ -624,6 +715,8 @@ FORMAT_FIX_PROMPT = (
     "'### This is a deleted code:', '### Test case:', "
     "'### This is a new img file:', '### This is a file deletion:', "
     "'### This is a folder deletion:' or '### This is a file move:'.\n"
+    "The code and test headers, each with an example:\n"
+    + HEADER_EXAMPLE_LINES.replace("{", "{{").replace("}", "}}") +
     "Every code window must open with a bare ``` line, and its header must be "
     "the next line, inside the window (not on the ``` line, not above it). When "
     "the file's content itself has lines starting with ``` (e.g. a Markdown file "
@@ -641,7 +734,7 @@ FORMAT_FIX_PROMPT = (
     "```\n"
     "The task checklist window keeps its own header "
     "(### This is current task_checklist.json) and comes last.\n"
-    "Resend the complete reply in this format.\n"
+    "Resend the complete reply in exactly this format.\n"
 )
 
 
@@ -651,7 +744,7 @@ APPLY_FIX_PROMPT = (
     "and are in the files now:\n"
     "{problems}\n\n"
     "{outlines}"
-    "Resend ONLY the parts that were not applied, fixed, in the required format "
+    "Resend ONLY the parts that were not applied, fixed, in exactly the required format "
     "(copy declaration titles exactly from the structure above), followed by the "
     "task checklist window. Do not resend parts that were applied.\n"
 )
@@ -662,7 +755,7 @@ APPLY_FIX_PROMPT = (
 NO_CHANGES_PROMPT = (
     "Your last reply created or changed no files: it had no code or test window. "
     "A task checklist or a plan on its own does nothing. Send the actual changes "
-    "now, in the required format: the code windows and their test windows, "
+    "now, in exactly the required format: the code windows and their test windows, "
     "then the task checklist window last (if your format uses one). If you must "
     "see existing files first, send only the ### I need request; if "
     "the task really is complete, send ### task finished. Put everything in the "
@@ -678,7 +771,7 @@ UNCHANGED_PROMPT = (
     "sent, so sending it again does nothing - do not resend it. Only the files "
     "listed in my folder hierarchy exist; anything else you sent "
     "earlier was NOT applied. Send the parts that are still missing or wrong now, "
-    "in the required format: the code windows and their test windows, then the "
+    "in exactly the required format: the code windows and their test windows, then the "
     "task checklist window last. If the task really is complete, send "
     "### task finished.\n"
 )
@@ -687,7 +780,7 @@ UNCHANGED_PROMPT = (
 # Put under the task in the first task prompt: the round before only installed
 # the format and was answered with OK; this one must be answered with work.
 TASK_START_NOTE = (
-    "This message holds the task: answer it now in the reply format (code windows, "
+    "This message holds the task: answer it now in exactly the reply format (code windows, "
     "their test windows, then the task checklist window), not with OK.\n"
 )
 
@@ -697,7 +790,7 @@ TASK_START_NOTE = (
 FOLLOW_UP_NOTE = (
     "Only this is sent now. If you need more (folder hierarchy, a file hierarchy or "
     "content, the session task, the current task list), ask with ### I need: ... "
-    "first; otherwise reply in the required format.\n"
+    "first; otherwise reply in exactly the required format.\n"
 )
 ERROR_FIX_NOTE = "Fix the error above.\n"
 
@@ -708,7 +801,7 @@ SKILL_SETUP_NOTE = (
     "SETUP ONLY: this message just sets the reply format for the rest of the chat; "
     "there is no task in it yet. Do not apply the format to this message: send no "
     "code window, no task checklist, no extra-file request and no task finished. "
-    "Reply with only the word OK. Use the format from the next message on, which "
+    "Reply with only the word OK. Use exactly this format from the next message on, which "
     "holds the task.\n"
 )
 
@@ -717,7 +810,7 @@ SKILL_SETUP_NOTE = (
 # asked for WAIT_SIGNAL): now the LLM must answer with work.
 LAST_PART_NOTE = (
     "Everything you asked for has now been sent (this was the last part). Do not send "
-    + WAIT_SIGNAL + " now: answer in the required format.\n"
+    + WAIT_SIGNAL + " now: answer in exactly the required format.\n"
 )
 
 
@@ -726,14 +819,8 @@ LAST_PART_NOTE = (
 # reply that can be resolved comes back.
 SHORT_PROTOCOL_PROMPT = (
     "PROTOCOL REMINDER - reply only with ``` code windows; the first line inside each "
-    "window is one of these (a README block goes under code headers):\n"
-    "### This is a newfile code:{file}\n"
-    "### This is a modified code:{file}\n"
-    "### This is a modified code:{file}%%%{path} ###\n"
-    "### This is an added code:{file}%%%{path} ###\n"
-    "### This is a deleted code:{file}%%%{path} ###\n"
-    "### Test case:{file}\n"
-    "### Test case:{file}%%N\n"
+    "window is exactly one of these (a README block goes under code headers):\n"
+    + HEADER_EXAMPLE_LINES +
     "### Test removed:N\n"
     "### This is a new img file:{file}\n"
     "### This is a file deletion:{file}\n"
@@ -741,7 +828,8 @@ SHORT_PROTOCOL_PROMPT = (
     "### This is a folder deletion:{folder}\n"
     "### This is current task_checklist.json   (the last window of every reply that sends files)\n"
     "### I need: folder hierarchy | file hierarchy: {file} | file content: {file} | "
-    "file content: {file}: [kind, name] | session task | current task list | full traceback   "
+    "file content: {file}: [kind, name] | file summary: {file} | session task | "
+    "current task list | full traceback   "
     "(the whole reply; one item per line)\n"
     "### This is a table query: {file}   (the whole reply; then ONE read-only SQL statement)\n"
     "### external action needed:\\n Problem: {summary}\\n Action: {what to do}   (the whole reply)\n"
@@ -758,7 +846,7 @@ def reminder_prompt(reason: str, tail: str | None = None) -> str:
     ### command, one line each), then the tail.
     """
     return (f"Your last reply could not be used: {reason}\n\n" + SHORT_PROTOCOL_PROMPT
-            + "\n" + (tail or "Send the reply again in this format.") + "\n")
+            + "\n" + (tail or "Send the reply again in exactly this format.") + "\n")
 
 
 # Every program run (entry point, tests, builds) gets EMPTY input, and is stopped
@@ -1112,18 +1200,26 @@ NO TOOLS
 - I build, run and test after every reply and send you the result: never say tests pass, and never mark an item done, for code that is not in your code windows
 
 HEADERS
+(each with an example; the example hierarchy is the method run of the class Parser in test.py)
 ### This is a newfile code:{file}                    new file; content = the complete file
+  e.g. ### This is a newfile code:utils/helpers.py
 ### This is a modified code:{file}                   whole-file rewrite; content = the COMPLETE file (also for code that is no declaration: imports, constants, config)
+  e.g. ### This is a modified code:test.py
 ### This is a modified code:{file}%%%{path} ###      replace one declaration/section with its complete new text
-### This is an added code:{file}%%%{path} ###        insert right after it, same level; %%%[] = end of file, %%%[[imports]] = after the last import
+  e.g. ### This is a modified code:test.py%%%[[class, Parser], [function, run]] ###
+### This is an added code:{file}%%%{path} ###        insert right after it, same level; %%%[] = end of file, %%%[[start]] = before the first declaration (class / function / ...) of the file - where new imports go
+  e.g. ### This is an added code:test.py%%%[[class, Parser], [function, run]] ###   (a new method right after run)
+  e.g. ### This is an added code:test.py%%%[[start]] ###   (new import lines, before the first class / function)
+  e.g. ### This is an added code:test.py%%%[] ###   (new code at the end of the file)
 ### This is a deleted code:{file}%%%{path} ###       delete it; the window holds only the header
+  e.g. ### This is a deleted code:test.py%%%[[class, Parser], [function, helper]] ###
 {path} = titles from the outermost declaration down, copied exactly from the structure tree, every enclosing one included, e.g. [[class, Parser], [function, run]]; never line numbers
 files without a structure tree (.md .txt .html .css .json, config files) take whole-file headers only, never %%%
 a part whose declaration is not found, or that would break the file's syntax, is NOT applied and you are told which; keep unrelated content as it is
 
 CONTROL REPLIES (the whole reply is this one window)
-### I need: {item}                       to see more; one request per line: folder hierarchy | file hierarchy: {file} | file content: {file} | file content: {file}: [kind, name][kind, name], [kind, name] (only those parts; titles copied from the file hierarchy; adjacent brackets = nested, comma = another part) | session task | current task list; only ask for files my folder hierarchy lists - create missing ones instead; a file with no hierarchy (.txt .json .csv .yml config) always comes whole
-  my messages use the same names as headings: ### This is my folder hierarchy: / ### This is my file hierarchy: {file} / ### This is my file content: {file} / ### This is my session task: / ### This is my current task list: / ### This is my current error:
+### I need: {item}                       to see more; one request per line: folder hierarchy | file hierarchy: {file} | file content: {file} | file content: {file}: [kind, name][kind, name], [kind, name] (only those parts; titles copied from the file hierarchy; adjacent brackets = nested, comma = another part) | file summary: {file} | session task | current task list; only ask for files my folder hierarchy lists - create missing ones instead; """ + DATA_FILES_SHORT + """
+  my messages use the same names as headings: ### This is my folder hierarchy: / ### This is my file hierarchy: {file} / ### This is my file content: {file} / ### This is my file summary: {file} / ### This is my session task: / ### This is my current task list: / ### This is my current error:
   the first task message holds my folder hierarchy and the session task; after it I send only what you ask for, and after a failed check only my current error (with short notes) - ask for anything else you need
 ### This is a table query: {table or database file}   then ONE read-only DuckDB SQL statement (SQL only - Python or other code for tables is never run) (SELECT / WITH / FROM / DESCRIBE / SUMMARIZE) that returns only the rows, columns or values you need, files by path relative to the project root: FROM read_csv('data/x.csv'), read_parquet(...), read_json(...), read_xlsx('data/x.xlsx', sheet = 'S'); a .duckdb / .sqlite / .db named on the header line is attached by its stem (SELECT * FROM shop.orders), a .sql script named there is loaded first. I run it and send back the result (CSV, at most 200 rows). Use it instead of asking for a table's file content (asking for a table file gives its sheets / tables, columns and first rows); several queries in a row are fine
 ### external action needed:\\\\n Problem: {summary}\\\\n Action: {what the user must do}      only when editing files cannot fix it; never just to build, run or test (I do that after every reply)
@@ -1139,20 +1235,20 @@ items are parts of the result (a file, a feature, its tests), not steps; set the
 
 TESTS (code files; none for LaTeX, Lean, Markdown, text)
 - never put test-only code into project files (no test prints, demo mains, test hooks)
-- for each created/changed testable file add a window ### Test case:{file} holding a standalone test program for it (rules per language below); it is saved to <project>/.autotest/, run, then deleted
+- for each created/changed testable file add a window ### Test case:{file} (e.g. ### Test case:test.py) holding a standalone test program for it (rules per language below); it is saved to <project>/.autotest/, run, then deleted
 - it passes on exit code 0; a failing check prints what was expected and what it got, then exits non-zero; no input, servers, GUI or sleeps: it finishes in seconds
 - every program (the project's entry point too) runs with NO input (stdin is empty) and is stopped when it prints more than 2 MB or uses too much memory: a program that reads input must stop cleanly when the input ends (per language below), never loop on an empty answer
-- tests are kept as test #N and re-run on every check; a new test window always adds a test; rewrite a test that has not passed yet with ### Test case:{file}%%N; a passed test is frozen - fix the code; drop a wrong one with a window whose first line is ### Test removed:N and whose content is the reason; acceptance tests (from the user) never change
+- tests are kept as test #N and re-run on every check; a new test window always adds a test; rewrite a test that has not passed yet with ### Test case:{file}%%N (e.g. ### Test case:test.py%%3 rewrites test #3); a passed test is frozen - fix the code; drop a wrong one with a window whose first line is ### Test removed:N and whose content is the reason; acceptance tests (from the user) never change
 
 LANGUAGES - titles in {path}, how the project is checked, how a test is written
 PYTHON (.py): object-oriented; titles [class, n], [function, n] (methods too), [[main]] = the if __name__ == '__main__' block; no blocking calls (input(), plt.show()); input ends: input() raises EOFError, readline() returns '' - stop then; runs in a private venv, imports installed automatically; test = plain script with assert got == want, f"expected {want!r}, got {got!r}", run with the project folder as working dir and on sys.path (import by path from it); a pytest suite in the project is run too
-C++ (.cpp .hpp): C++17, standard library, no CMake; the file with int main() is built with g++ -std=c++17 together with every source without main, so shared code goes in .hpp + .cpp without main; #pragma once; input ends when std::getline / std::cin >> fails - stop then; #include project headers by path from the project folder; titles [class|struct|enum|union|function, n], namespaces are not titles, methods sit under their class, a template<...> line belongs to its declaration, overloads need unique names, [[imports]] = the #include lines; a class/struct part ends with its ;; test = .cpp with its own main (assert or print to std::cerr and return 1), built with -I <project folder>
-C# (.cs): every file belongs to a buildable .csproj or is one file-based app; titles [class|struct|interface|enum|record|method|constructor, n], namespaces are not titles, [[imports]] = using lines; Console.ReadLine() returns null when input ends - stop then (never ?? "" in a loop); test = Program.cs (top-level code or Main) that exits 1 or throws on failure, built as a console project referencing the .csproj: public types only, add the namespaces with using
-JAVA (.java): Java 17+, standard library unless a pom.xml is made; one public class per file named after it, package = folder path (no src/ without pom.xml); built with javac (mvn with pom.xml); titles [class|interface|enum|record|method|constructor, n], overloads need unique names, [[imports]] = after the last import/package line; input ends when Scanner.hasNextLine() is false / readLine() returns null - stop then; test = one .java without a package line, first class has main, run as java -ea -cp <classes> <file>: throw new AssertionError("expected " + want + ", got " + got)
-JAVASCRIPT (Node .js .mjs): CommonJS (require/module.exports) in .js, ES modules only in .mjs; titles [class|function|method, n] (const f = () => {} is [function, f]; class methods and function fields are [method, n]), [[imports]] = require/import lines; no readline, servers, open timers or stdin (a program that must read stdin stops on its 'end' / readline 'close'); test = script in the same module system using node:assert/strict, run from <project>/.autotest/, so reach project files with '../' + their path
+C++ (.cpp .hpp): C++17, standard library, no CMake; the file with int main() is built with g++ -std=c++17 together with every source without main, so shared code goes in .hpp + .cpp without main; #pragma once; input ends when std::getline / std::cin >> fails - stop then; #include project headers by path from the project folder; titles [class|struct|enum|union|function, n], namespaces are not titles, methods sit under their class, a template<...> line belongs to its declaration, overloads need unique names, [[start]] = before the first declaration (new #include lines go there); a class/struct part ends with its ;; test = .cpp with its own main (assert or print to std::cerr and return 1), built with -I <project folder>
+C# (.cs): every file belongs to a buildable .csproj or is one file-based app; titles [class|struct|interface|enum|record|method|constructor, n], namespaces are not titles, [[start]] = before the first declaration (new using lines go there); Console.ReadLine() returns null when input ends - stop then (never ?? "" in a loop); test = Program.cs (top-level code or Main) that exits 1 or throws on failure, built as a console project referencing the .csproj: public types only, add the namespaces with using
+JAVA (.java): Java 17+, standard library unless a pom.xml is made; one public class per file named after it, package = folder path (no src/ without pom.xml); built with javac (mvn with pom.xml); titles [class|interface|enum|record|method|constructor, n], overloads need unique names, [[start]] = before the first declaration (new import lines go there); input ends when Scanner.hasNextLine() is false / readLine() returns null - stop then; test = one .java without a package line, first class has main, run as java -ea -cp <classes> <file>: throw new AssertionError("expected " + want + ", got " + got)
+JAVASCRIPT (Node .js .mjs): CommonJS (require/module.exports) in .js, ES modules only in .mjs; titles [class|function|method, n] (const f = () => {} is [function, f]; class methods and function fields are [method, n]), [[start]] = before the first declaration (new require/import lines go there); no readline, servers, open timers or stdin (a program that must read stdin stops on its 'end' / readline 'close'); test = script in the same module system using node:assert/strict, run from <project>/.autotest/, so reach project files with '../' + their path
 WEB (.html .css browser .js): a static site served from the project folder and opened in headless Chromium; no build step, npm or CDN: local files linked by relative path, module scripts import './x.js'; touch the DOM only when it is ready; opening a page must give no uncaught error, console.error, 404 or alert; .js titles as in JavaScript, .html/.css whole-file only; the main page is the .html target, else index.html; test = the BODY of an async function run inside a fresh, loaded copy of the page (no Node, require or import), with $(sel), $$(sel), text(sel), await click(sel), await fill(sel, v), await press(sel, 'Enter'), await sleep(ms), await waitFor(sel or () => cond), assert(c, msg), assertEqual(got, want, msg), mod (exports of an ES module under test); drive the page like a user, never reload or navigate
-GO (.go): a module with go.mod (standard library unless the task names a module; never write go.sum); a package = a folder, imported as module path + folder (the module path comes with the project state); the program run is the package main folder with func main(); go build ./... must pass; unused imports/variables are errors; return error values, no os.Exit/log.Fatal outside main; input ends when bufio.Scanner.Scan() is false - stop then; all titles are top level: [function|struct|interface|type, n] and [method, Receiver.n] (never nested: [[method, Cache.Get]]); [[imports]] = the whole import block (modified = send it complete); const/var blocks and init() need a whole-file rewrite; test = file of package autotest with func TestXxx(t *testing.T) and t.Errorf("expected %v, got %v", want, got), run as go test -v <file> from the project folder: import project packages by path, exported names only (package main cannot be imported)
-LEAN 4 (.lean): titles [def|theorem|structure|instance|..., n] (lemma = theorem), everything inside namespace X ... end X is nested under [namespace, X], [[imports]] = after the last import; checked with lake build (Lake project) or lean <file>; no test windows
+GO (.go): a module with go.mod (standard library unless the task names a module; never write go.sum); a package = a folder, imported as module path + folder (the module path comes with the project state); the program run is the package main folder with func main(); go build ./... must pass; unused imports/variables are errors; return error values, no os.Exit/log.Fatal outside main; input ends when bufio.Scanner.Scan() is false - stop then; all titles are top level: [function|struct|interface|type, n] and [method, Receiver.n] (never nested: [[method, Cache.Get]]); [[start]] = before the first declaration (an added import block goes there; to change the existing import block, e.g. drop an unused import, rewrite the whole file); const/var blocks and init() need a whole-file rewrite; test = file of package autotest with func TestXxx(t *testing.T) and t.Errorf("expected %v, got %v", want, got), run as go test -v <file> from the project folder: import project packages by path, exported names only (package main cannot be imported)
+LEAN 4 (.lean): titles [def|theorem|structure|instance|..., n] (lemma = theorem), everything inside namespace X ... end X is nested under [namespace, X], [[start]] = before the first declaration (Lean needs every import at the very top of the file: to add one, rewrite the whole file); checked with lake build (Lake project) or lean <file>; no test windows
 LATEX (.tex): titles from the document hierarchy: [section, title], [subsection, title], environments [theorem, name] or untitled [proof]; a replaced node includes its \\\\section{...} line or \\\\begin...\\\\end; %%%[] appends at the end of the document body; layout: article 12pt with inputenc, amsmath, amssymb, amsthm, geometry (margin 1in) and the environments theorem, definition, lemma, example, remark, proof (numbered per section); no text outside an environment; start every section and environment with a short [tag] or {tag} saying what is inside; concise; never compiled
 MARKDOWN (.md) / TEXT (.txt): whole files only (newfile; modified = the complete file; added = text appended at the end); Markdown is GitHub-flavoured: one # title, headings in order, fenced code with a language (so a .md file with code blocks always goes in a 4-backtick ```` window, see LONGER FENCE); text uses no Markdown and keeps the file's layout
 """ + IMAGE_PROMPT + FILE_OPS_PROMPT + WAIT_PROMPT
@@ -1187,18 +1283,26 @@ dotnet build
 - 每次回复后由我编译、运行并测试，再把结果发给你：对不在你代码窗口中的代码，绝不要说测试通过，也绝不要把任务项标为 done
 
 标题行
+（每个都附一个例子；例子中的层级是 test.py 里 Parser 类的 run 方法）
 ### This is a newfile code:{file}                    新文件；内容 = 完整文件
+  例如 ### This is a newfile code:utils/helpers.py
 ### This is a modified code:{file}                   整文件重写；内容 = 完整文件（也用于不属于声明的代码：导入、常量、配置）
+  例如 ### This is a modified code:test.py
 ### This is a modified code:{file}%%%{path} ###      用完整的新文本替换一个声明/章节
-### This is an added code:{file}%%%{path} ###        在它之后、同一层级插入；%%%[] = 文件末尾，%%%[[imports]] = 最后一个导入之后
+  例如 ### This is a modified code:test.py%%%[[class, Parser], [function, run]] ###
+### This is an added code:{file}%%%{path} ###        在它之后、同一层级插入；%%%[] = 文件末尾，%%%[[start]] = 文件中第一个声明（类/函数等）之前 - 新的导入写在这里
+  例如 ### This is an added code:test.py%%%[[class, Parser], [function, run]] ###（紧接在 run 之后的新方法）
+  例如 ### This is an added code:test.py%%%[[start]] ###（新的导入行，放在第一个类/函数之前）
+  例如 ### This is an added code:test.py%%%[] ###（追加到文件末尾的新代码）
 ### This is a deleted code:{file}%%%{path} ###       删除它；窗口中只有标题行
+  例如 ### This is a deleted code:test.py%%%[[class, Parser], [function, helper]] ###
 {path} = 从最外层声明往下的各级标题，从结构树原样复制，包括每个外层，例如 [[class, Parser], [function, run]]；绝不用行号
 没有结构树的文件（.md .txt .html .css .json、配置文件）只能整文件修改，绝不用 %%%
 找不到声明、或会造成语法错误的部分不会被应用，并会告诉你是哪一个；无关内容保持原样
 
 控制回复（整个回复就是这一个窗口）
-### I need: {item}                       需要更多信息；每行一个请求：folder hierarchy | file hierarchy: {file} | file content: {file} | file content: {file}: [kind, name][kind, name], [kind, name]（只给这些部分；标题从文件层级中复制；相邻方括号 = 嵌套，逗号 = 另一部分）| session task | current task list；只请求我的文件夹层级中列出的文件，缺少的文件直接新建；没有层级的文件（.txt .json .csv .yml 配置文件）总是整个发送
-  我的消息使用相同名称作为标题：### This is my folder hierarchy: / ### This is my file hierarchy: {file} / ### This is my file content: {file} / ### This is my session task: / ### This is my current task list: / ### This is my current error:
+### I need: {item}                       需要更多信息；每行一个请求：folder hierarchy | file hierarchy: {file} | file content: {file} | file content: {file}: [kind, name][kind, name], [kind, name]（只给这些部分；标题从文件层级中复制；相邻方括号 = 嵌套，逗号 = 另一部分）| file summary: {file} | session task | current task list；只请求我的文件夹层级中列出的文件，缺少的文件直接新建；""" + DATA_FILES_SHORT_ZH + """
+  我的消息使用相同名称作为标题：### This is my folder hierarchy: / ### This is my file hierarchy: {file} / ### This is my file content: {file} / ### This is my file summary: {file} / ### This is my session task: / ### This is my current task list: / ### This is my current error:
   第一条任务消息包含我的文件夹层级和本次任务；之后我只发送你请求的内容，检查失败后只发送当前错误（附简短说明）——你需要的其他信息都要主动请求
 ### This is a table query: {表格或数据库文件}   后接一条只读的 DuckDB SQL 语句（只接受 SQL - 处理表格的 Python 或其他代码一律不会运行）（SELECT / WITH / FROM / DESCRIBE / SUMMARIZE），只返回你需要的行、列或值，文件用相对项目根目录的路径：FROM read_csv('data/x.csv')、read_parquet(...)、read_json(...)、read_xlsx('data/x.xlsx', sheet = 'S')；标题行中写出的 .duckdb / .sqlite / .db 按文件名（不含扩展名）挂载（SELECT * FROM shop.orders），写出的 .sql 脚本会先被载入。我运行它并把结果发回（CSV，最多 200 行）。对表格用它代替请求整个文件内容（请求表格文件会得到其工作表/表、列和前几行）；可以连续发送多个查询
 ### external action needed:\\\\n Problem: {问题概要}\\\\n Action: {用户需要做的事}      仅当修改文件无法解决时使用；绝不为了编译、运行或测试而请求（每次回复后由我来做）
@@ -1214,20 +1318,20 @@ dotnet build
 
 测试（代码文件；LaTeX、Lean、Markdown、文本没有测试）
 - 绝不在项目文件中写只为测试服务的代码（测试打印、演示 main、测试钩子）
-- 每个被创建/修改、可测试的文件，加一个 ### Test case:{file} 窗口，内容是检查它的独立测试程序（各语言规则见下）；它被保存到 <project>/.autotest/、运行、然后删除
+- 每个被创建/修改、可测试的文件，加一个 ### Test case:{file} 窗口（例如 ### Test case:test.py），内容是检查它的独立测试程序（各语言规则见下）；它被保存到 <project>/.autotest/、运行、然后删除
 - 退出码 0 即通过；检查失败时打印期望值和实际值，然后以非 0 退出；不要输入、服务器、GUI 或 sleep：几秒内结束
 - 每个程序（包括项目的入口程序）运行时都没有输入（stdin 为空），输出超过 2 MB 或占用内存过多时会被停止：读取输入的程序必须在输入结束时干净地退出（各语言见下），绝不要在空回答上循环
-- 测试以 test #N 保留并在每次检查时重跑；新的测试窗口总是新增测试；还没通过的测试用 ### Test case:{file}%%N 重写；通过过的测试被冻结 - 修改代码而不是测试；错误的测试用第一行为 ### Test removed:N、内容为原因的窗口删除；验收测试（用户写的）永远不变
+- 测试以 test #N 保留并在每次检查时重跑；新的测试窗口总是新增测试；还没通过的测试用 ### Test case:{file}%%N 重写（例如 ### Test case:test.py%%3 重写 test #3）；通过过的测试被冻结 - 修改代码而不是测试；错误的测试用第一行为 ### Test removed:N、内容为原因的窗口删除；验收测试（用户写的）永远不变
 
 各语言 - {path} 中的标题、项目如何检查、测试如何写
 PYTHON (.py)：面向对象；标题 [class, n]、[function, n]（方法也是），[[main]] = if __name__ == '__main__' 块；不要阻塞调用（input()、plt.show()）；输入结束：input() 抛出 EOFError、readline() 返回 '' - 此时退出；在私有 venv 中运行，导入的包自动安装；测试 = 普通脚本，用 assert got == want, f"expected {want!r}, got {got!r}"，以项目文件夹为工作目录且在 sys.path 中（按从它开始的路径导入）；项目中的 pytest 测试也会运行
-C++ (.cpp .hpp)：C++17、标准库、不要 CMake；含 int main() 的文件用 g++ -std=c++17 与所有不含 main 的源文件一起构建，所以共享代码放在 .hpp + 不含 main 的 .cpp；#pragma once；std::getline / std::cin >> 失败即输入结束 - 此时退出；按从项目文件夹开始的路径 #include；标题 [class|struct|enum|union|function, n]，命名空间不是标题，方法在其类之下，template<...> 行属于其声明，重载需要不同名字，[[imports]] = #include 行；class/struct 部分以 ; 结尾；测试 = 带自己 main 的 .cpp（assert，或打印到 std::cerr 并 return 1），用 -I <project folder> 构建
-C# (.cs)：每个文件属于可构建的 .csproj，或是单文件应用；标题 [class|struct|interface|enum|record|method|constructor, n]，命名空间不是标题，[[imports]] = using 行；输入结束时 Console.ReadLine() 返回 null - 此时退出（绝不在循环里用 ?? ""）；测试 = Program.cs（顶层代码或 Main），失败时退出码 1 或抛异常，构建为引用 .csproj 的控制台项目：只用 public 类型，用 using 加命名空间
-JAVA (.java)：Java 17+，除非创建 pom.xml 否则只用标准库；每个 public 类放在同名文件中，package = 文件夹路径（没有 pom.xml 就不要 src/）；用 javac 构建（有 pom.xml 用 mvn）；标题 [class|interface|enum|record|method|constructor, n]，重载需要不同名字，[[imports]] = 最后一个 import/package 行之后；Scanner.hasNextLine() 为 false / readLine() 返回 null 即输入结束 - 此时退出；测试 = 没有 package 行的 .java，第一个类带 main，以 java -ea -cp <classes> <file> 运行：throw new AssertionError("expected " + want + ", got " + got)
-JAVASCRIPT (Node .js .mjs)：.js 用 CommonJS（require/module.exports），只有 .mjs 用 ES 模块；标题 [class|function|method, n]（const f = () => {} 是 [function, f]；类方法和函数字段是 [method, n]），[[imports]] = require/import 行；不要 readline、服务器、未清除的定时器或 stdin（必须读 stdin 的程序在 'end' / readline 'close' 时退出）；测试 = 与被测文件同一模块系统的脚本，用 node:assert/strict，从 <project>/.autotest/ 运行，所以用 '../' + 路径访问项目文件
+C++ (.cpp .hpp)：C++17、标准库、不要 CMake；含 int main() 的文件用 g++ -std=c++17 与所有不含 main 的源文件一起构建，所以共享代码放在 .hpp + 不含 main 的 .cpp；#pragma once；std::getline / std::cin >> 失败即输入结束 - 此时退出；按从项目文件夹开始的路径 #include；标题 [class|struct|enum|union|function, n]，命名空间不是标题，方法在其类之下，template<...> 行属于其声明，重载需要不同名字，[[start]] = 第一个声明之前（新的 #include 行写在这里）；class/struct 部分以 ; 结尾；测试 = 带自己 main 的 .cpp（assert，或打印到 std::cerr 并 return 1），用 -I <project folder> 构建
+C# (.cs)：每个文件属于可构建的 .csproj，或是单文件应用；标题 [class|struct|interface|enum|record|method|constructor, n]，命名空间不是标题，[[start]] = 第一个声明之前（新的 using 行写在这里）；输入结束时 Console.ReadLine() 返回 null - 此时退出（绝不在循环里用 ?? ""）；测试 = Program.cs（顶层代码或 Main），失败时退出码 1 或抛异常，构建为引用 .csproj 的控制台项目：只用 public 类型，用 using 加命名空间
+JAVA (.java)：Java 17+，除非创建 pom.xml 否则只用标准库；每个 public 类放在同名文件中，package = 文件夹路径（没有 pom.xml 就不要 src/）；用 javac 构建（有 pom.xml 用 mvn）；标题 [class|interface|enum|record|method|constructor, n]，重载需要不同名字，[[start]] = 第一个声明之前（新的 import 行写在这里）；Scanner.hasNextLine() 为 false / readLine() 返回 null 即输入结束 - 此时退出；测试 = 没有 package 行的 .java，第一个类带 main，以 java -ea -cp <classes> <file> 运行：throw new AssertionError("expected " + want + ", got " + got)
+JAVASCRIPT (Node .js .mjs)：.js 用 CommonJS（require/module.exports），只有 .mjs 用 ES 模块；标题 [class|function|method, n]（const f = () => {} 是 [function, f]；类方法和函数字段是 [method, n]），[[start]] = 第一个声明之前（新的 require/import 行写在这里）；不要 readline、服务器、未清除的定时器或 stdin（必须读 stdin 的程序在 'end' / readline 'close' 时退出）；测试 = 与被测文件同一模块系统的脚本，用 node:assert/strict，从 <project>/.autotest/ 运行，所以用 '../' + 路径访问项目文件
 WEB (.html .css 浏览器 .js)：静态网站，从项目文件夹提供并在无头 Chromium 中打开；不要构建步骤、npm 或 CDN：用相对路径链接本地文件，模块脚本 import './x.js'；DOM 就绪后才操作；打开页面不能有未捕获错误、console.error、404 或 alert；.js 标题同 JavaScript，.html/.css 只能整文件修改；主页面是 .html 目标文件，否则是 index.html；测试 = 在页面的全新已加载副本中运行的 async 函数体（没有 Node、require、import），可用 $(sel)、$$(sel)、text(sel)、await click(sel)、await fill(sel, v)、await press(sel, 'Enter')、await sleep(ms)、await waitFor(sel 或 () => cond)、assert(c, msg)、assertEqual(got, want, msg)、mod（被测 ES 模块的导出）；像用户一样操作页面，不要重新加载或跳转
-GO (.go)：带 go.mod 的模块（除非任务指定模块，否则只用标准库；绝不写 go.sum）；一个包 = 一个文件夹，以模块路径 + 文件夹导入（模块路径随项目状态给出）；被运行的程序是带 func main() 的 package main 文件夹；go build ./... 必须通过；未使用的导入/变量是错误；返回 error 值，main 之外不要 os.Exit/log.Fatal；bufio.Scanner.Scan() 为 false 即输入结束 - 此时退出；所有标题都是顶层：[function|struct|interface|type, n] 和 [method, Receiver.n]（绝不嵌套：[[method, Cache.Get]]）；[[imports]] = 整个 import 块（modified 要发送完整块）；const/var 块和 init() 需整文件重写；测试 = package autotest 的文件，含 func TestXxx(t *testing.T) 和 t.Errorf("expected %v, got %v", want, got)，从项目文件夹以 go test -v <file> 运行：按路径导入项目包，只用导出名（package main 不能导入）
-LEAN 4 (.lean)：标题 [def|theorem|structure|instance|..., n]（lemma = theorem），namespace X ... end X 中的内容都嵌套在 [namespace, X] 下，[[imports]] = 最后一个 import 之后；用 lake build（Lake 项目）或 lean <file> 检查；没有测试窗口
+GO (.go)：带 go.mod 的模块（除非任务指定模块，否则只用标准库；绝不写 go.sum）；一个包 = 一个文件夹，以模块路径 + 文件夹导入（模块路径随项目状态给出）；被运行的程序是带 func main() 的 package main 文件夹；go build ./... 必须通过；未使用的导入/变量是错误；返回 error 值，main 之外不要 os.Exit/log.Fatal；bufio.Scanner.Scan() 为 false 即输入结束 - 此时退出；所有标题都是顶层：[function|struct|interface|type, n] 和 [method, Receiver.n]（绝不嵌套：[[method, Cache.Get]]）；[[start]] = 第一个声明之前（新增的 import 块写在这里；要修改已有的 import 块，例如删掉未使用的导入，请整文件重写）；const/var 块和 init() 需整文件重写；测试 = package autotest 的文件，含 func TestXxx(t *testing.T) 和 t.Errorf("expected %v, got %v", want, got)，从项目文件夹以 go test -v <file> 运行：按路径导入项目包，只用导出名（package main 不能导入）
+LEAN 4 (.lean)：标题 [def|theorem|structure|instance|..., n]（lemma = theorem），namespace X ... end X 中的内容都嵌套在 [namespace, X] 下，[[start]] = 第一个声明之前（Lean 要求所有 import 都在文件最开头：要新增 import，请整文件重写）；用 lake build（Lake 项目）或 lean <file> 检查；没有测试窗口
 LATEX (.tex)：标题来自文档层级：[section, 标题]、[subsection, 标题]、环境 [theorem, 名称] 或无标题的 [proof]；替换的节点包含其 \\\\section{...} 行或 \\\\begin...\\\\end；%%%[] 追加到正文末尾；版式：article 12pt，使用 inputenc、amsmath、amssymb、amsthm、geometry（页边距 1in），以及 theorem、definition、lemma、example、remark、proof 环境（按 section 编号）；文字不要放在环境之外；每个 section 和环境开头写一个简短的 [标签] 或 {标签} 说明内容；简洁；不会被编译
 MARKDOWN (.md) / 文本 (.txt)：只能整文件修改（newfile；modified = 完整文件；added = 追加到末尾）；Markdown 用 GitHub 风格：一个 # 标题、标题层级按顺序、代码块写明语言（所以带代码块的 .md 文件总是放在 4 个反引号的 ```` 窗口中，见 LONGER FENCE）；文本不用 Markdown，保持文件原有版式
 """ + IMAGE_PROMPT_ZH + FILE_OPS_PROMPT_ZH + WAIT_PROMPT_ZH

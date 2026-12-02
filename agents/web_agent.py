@@ -534,7 +534,7 @@ class WebAgent(PipelineAgent):
         local server once, runs the shared check (main page, then every test)
         inside them, and closes both.
         """
-        if self._find_entry(root, target_path, tests) is None and not tests:
+        if not self._entries(root, target_path, tests) and not tests:
             return super()._check_project(root, target_path, tests, timeout)
         self._test_targets.clear()
         session = contextlib.ExitStack()

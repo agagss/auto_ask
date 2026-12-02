@@ -50,6 +50,13 @@ CONSOLE_NAME = "console.log"      # the run's console output inside the run's lo
 # The agents' test folder: never copied from the input root, whatever the Ignore list says.
 ALWAYS_IGNORE = (".autotest",)
 
+# Test files: the project's own programs every check runs after the LLM's tests (each
+# must exit with code 0). A name matches at any depth, a path with "/" is relative to the
+# output folder (local/ignore_rules.py syntax). For a language with none of them, its
+# agent runs the program it finds by itself.
+DEFAULT_TEST_FILES = ("main.py", "main.js", "index.js", "index.html", "main.cpp",
+                      "Main.java", "main.go", "Program.cs", "Main.lean")
+
 # LLM name (GUI / cfg["llm"]) -> class name stored under "bot" in log/<run>/meta.json
 LLMS = {"ChatGPT": "ChatGPTSession", "Claude": "ClaudeSession", "Gemini": "GeminiSession",
         "DeepSeek": "DeepSeekSession"}
@@ -292,6 +299,15 @@ def default_ignore(kinds=()) -> list[str]:
     Ignore chips start with it; the command line and the tests use it when no list is given.
     """
     return default_ignore_list(kinds)
+
+
+def default_test_files() -> list[str]:
+    """
+    Inputs: none.
+    Output: list[str] - DEFAULT_TEST_FILES as a list: the GUI's Test files chips start
+    with it; the command line uses it when no --test-file is given.
+    """
+    return list(DEFAULT_TEST_FILES)
 
 
 def chip_values(value) -> list[str]:
@@ -907,7 +923,8 @@ async def run_job(cfg: dict, run_log: RunLog | None = None, on_bot=None) -> tupl
     Output: (ok, message) - ok (bool) whether the run succeeded, message (str) a one-line
     result. prepare_output() first, then the unified pipeline in the output folder:
     bot.run (no agent is chosen: every file is handled by the agent of its type),
-    cfg.get("target") (a file sent in full, if set), the Ignore list (exclude=...), the
+    cfg["test_files"] (programs run on every check; an old cfg["target"] adds one), the
+    Ignore list (exclude=...), the
     Include list (include=...) and cfg["run_kwargs"] (extra bot.run arguments, e.g. a
     test's timeout). Always stops the bot (also when cancelled). In Claude project mode the
     files to sync are taken relative to the output folder. A browser window that is
@@ -924,7 +941,7 @@ async def run_job(cfg: dict, run_log: RunLog | None = None, on_bot=None) -> tupl
         if cfg.get("project"):
             bot.project_sync_root = dst
         kwargs = dict(task=cfg["task"], target_filename=cfg.get("target"), folder_name=dst,
-                      exclude=cfg.get("ignore"),
+                      exclude=cfg.get("ignore"), test_files=cfg.get("test_files"),
                       include=cfg.get("include") or None, max_rounds=cfg.get("rounds", 3),
                       del_chat_after_finish=bool(cfg.get("delete_chat")))
         kwargs.update(cfg.get("run_kwargs") or {})
@@ -986,7 +1003,7 @@ async def sync_job(cfg: dict, run_log: RunLog | None = None, on_bot=None) -> tup
 
 def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delete_chat,
               rounds, retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
-              ignore_s=None, include_s=None, docker=False):
+              ignore_s=None, include_s=None, docker=False, test_files_s=None):
     """
     Inputs: the run values (the GUI's form fields, or the command-line arguments): llm
     (str) - a LLMS name; task (str); root_s (str) - the input root folder (the project;
@@ -997,7 +1014,8 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
     files to sync; lang (str) - language of the messages (stored as cfg["lang"]); ignore_s
     (list[str] | str | None) - the Ignore list (None = the agents' own defaults);
     include_s (list[str] | str | None) - the Include list (empty / None = everything);
-    docker (bool).
+    docker (bool); test_files_s (list[str] | str | None) - the Test files (None =
+    DEFAULT_TEST_FILES; empty = none listed).
     Output: (cfg, error) - cfg is a dict for run_job() and error is None, or cfg is None
     and error explains what is wrong. The root is required; a root that does not exist
     yet is created, empty, once every other check passed; the output folder may be the
@@ -1042,6 +1060,7 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
 
     ignore = None if ignore_s is None else chip_values(ignore_s)
     include = chip_values(include_s)
+    test_files = default_test_files() if test_files_s is None else chip_values(test_files_s)
 
     return {
         "llm": llm, "task": task, "root": root, "output": dst,
@@ -1055,6 +1074,7 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
         "sync_only": sync_only,
         "ignore": ignore,
         "include": include,
+        "test_files": test_files,
         "docker": bool(docker),
         "lang": lang,
         "run_kwargs": {},
@@ -1188,6 +1208,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--ignore-add", action="append", default=[], metavar="PATTERN",
                     help="added to the Ignore list (defaults or --ignore) (repeatable)")
     ap.add_argument("--no-ignore", action="store_true", help="ignore nothing")
+    ap.add_argument("--test-file", action="append", default=None, metavar="PATTERN",
+                    help="a Test file: a program of the project every check runs after the "
+                         "LLM's tests (repeatable; replaces the defaults: "
+                         + ", ".join(DEFAULT_TEST_FILES) + ")")
+    ap.add_argument("--no-test-files", action="store_true",
+                    help="list no Test files (each language runs the program it finds)")
     ap.add_argument("--prompt-file", help="agent prompt (default: the GUI's combined prompt)")
     ap.add_argument("--no-login", action="store_true",
                     help="fresh browser without the saved profile (ChatGPT / Gemini only)")
@@ -1229,7 +1255,8 @@ def cfg_from_args(args: argparse.Namespace) -> tuple[dict | None, str | None]:
         login=not args.no_login, headless=args.headless, delete_chat=args.delete_chat,
         rounds=args.rounds, retries=args.retries,
         mode=PROJECT_MODE if args.project else NORMAL_MODE, sync_s=args.sync,
-        lang=args.lang, ignore_s=ignore, include_s=args.include, docker=args.docker)
+        lang=args.lang, ignore_s=ignore, include_s=args.include, docker=args.docker,
+        test_files_s=[] if args.no_test_files else args.test_file)
 
 
 def main(argv=None) -> int:

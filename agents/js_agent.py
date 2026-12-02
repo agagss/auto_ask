@@ -363,10 +363,11 @@ class JsAgent(PipelineAgent):
         """
         handler = JSTracebackHandler(script=script, project_root=root,
                                      stop_at_imported=True, node=self.node)
-        formatted = handler.format(stderr or "(no output)")
-        if "at " not in formatted:
-            formatted += "\n\n" + (stderr or "(no output)")[-1500:]
-        return formatted
+        stderr = stderr or "(no output)"
+        report = handler.report(stderr)
+        if report and "Traceback" in report:
+            return report
+        return (report + "\n\n" if report else "") + stderr[-1500:]
 
     def _execute(self, entry: Path, root: Path, timeout: int):
         """

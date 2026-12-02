@@ -56,10 +56,6 @@ class GeminiSession(ChatSession):
     # One element per prompt sent in the chat (counted to see that a send went out).
     USER_TURN_SELECTOR = 'user-query'
 
-    SEND_BUTTON_WAIT_MS = 4000     # wait for an enabled, visible Send button
-    SEND_CONFIRM_SEC = 6           # wait for a send to show (new turn / empty box / Stop)
-    SEND_ATTEMPTS = 3              # tries before giving up (each one checked first)
-
     STOP_BUTTON_SELECTORS = [
         'button[aria-label*="Stop"]',
         '[data-test-id="stop-button"]',
@@ -255,32 +251,8 @@ class GeminiSession(ChatSession):
         return found
 
     # --------------------------------------------------
-    # Submit (click Send, checked)
+    # Submit: ChatSession.submit_prompt (shared); this nudge is its hook
     # --------------------------------------------------
-
-    async def _send_button(self, timeout_ms: int):
-        """
-        Inputs: timeout_ms (int) - how long to look.
-        Output: Locator | None - the last VISIBLE, enabled Send button of the first
-        SEND_BUTTON_SELECTORS entry that has one (aria-disabled="true" counts as
-        disabled), or None when none shows up in time.
-        """
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_ms / 1000
-        while True:
-            self.ensure_running()
-            for selector in self.SEND_BUTTON_SELECTORS:
-                try:
-                    button = self.page.locator(f"{selector} >> visible=true").last
-                    if (await button.count()
-                            and await button.get_attribute("aria-disabled") != "true"
-                            and await button.is_enabled()):
-                        return button
-                except Exception:
-                    continue
-            if loop.time() >= deadline:
-                return None
-            await asyncio.sleep(0.25)
 
     async def _nudge_composer(self, composer) -> None:
         """
@@ -298,75 +270,6 @@ class GeminiSession(ChatSession):
             await asyncio.sleep(0.3)
         except Exception:
             pass
-
-    async def _was_sent(self, turns_before: int, composer) -> bool:
-        """
-        Inputs: turns_before (int) - USER_TURN_SELECTOR count before the send;
-        composer (Locator) - the prompt box.
-        Output: bool - True when, within SEND_CONFIRM_SEC, the prompt went out: the
-        prompt box emptied (checked first), else a new user turn or a Stop button
-        (wait_prompt_sent); False when none of them showed up in time.
-        """
-        async def new_turn() -> bool:
-            """Inputs: none. Output: bool - a user turn was added since the send."""
-            return await self._count(self.USER_TURN_SELECTOR) > turns_before
-
-        try:
-            how = await self.wait_prompt_sent(
-                composer, self.SEND_CONFIRM_SEC,
-                also=[("new user turn", new_turn), ("stop button", self._generating)])
-        except RuntimeError:
-            return False
-        print(f"[Gemini] Send confirmed ({how}).")
-        return True
-
-    async def _submit_prompt(self, composer) -> str:
-        """
-        Inputs: composer (Locator) - the prompt box, already holding the prompt.
-        Output: str - how it was sent ("click", "js click" or "Enter"). Each attempt:
-        find an enabled Send button (_send_button; if there is none, nudge the editor
-        with real key presses first, _nudge_composer, and look again), click it
-        (a script click if the normal click is blocked), else press Enter; then check
-        it really went out (_was_sent) before trying again, so a prompt is never sent
-        twice. Raises RuntimeError after SEND_ATTEMPTS failed attempts.
-        """
-        turns_before = await self._count(self.USER_TURN_SELECTOR)
-
-        for attempt in range(1, self.SEND_ATTEMPTS + 1):
-            button = await self._send_button(self.SEND_BUTTON_WAIT_MS)
-            if button is None:
-                print("[Gemini] No enabled Send button yet; nudging the editor.")
-                await self._nudge_composer(composer)
-                button = await self._send_button(self.SEND_BUTTON_WAIT_MS)
-
-            how = None
-            if button is not None:
-                try:
-                    await button.click(timeout=5000)
-                    how = "click"
-                except Exception:
-                    try:
-                        await button.evaluate("b => b.click()")
-                        how = "js click"
-                    except Exception:
-                        how = None
-            if how is None:
-                await composer.press("Enter")
-                how = "Enter"
-
-            if await self._was_sent(turns_before, composer):
-                print(f"[Gemini] Prompt sent ({how}).")
-                return how
-
-            print(f"[Gemini] Send attempt {attempt}/{self.SEND_ATTEMPTS} ({how}) did "
-                  "not go out; retrying.")
-            await self._nudge_composer(composer)
-
-        raise RuntimeError(
-            f"Gemini did not send the prompt after {self.SEND_ATTEMPTS} attempts: the "
-            "Send button never became clickable and Enter did nothing. "
-            f"Current URL: {self.page.url}"
-        )
 
     # --------------------------------------------------
     # Send prompt
@@ -408,7 +311,15 @@ class GeminiSession(ChatSession):
         # Your messages already in the page: none of them is this prompt.
         before = await self.mark_old_prompts()
 
-        await self._submit_prompt(composer)
+        turns_before = await self._count(self.USER_TURN_SELECTOR)
+
+        async def new_turn() -> bool:
+            """Inputs: none. Output: bool - a user turn was added since the send."""
+            return await self._count(self.USER_TURN_SELECTOR) > turns_before
+
+        # Shared send (ChatSession.submit_prompt): SEND_ATTEMPTS tries, each checked.
+        await self.submit_prompt(
+            composer, also=[("new user turn", new_turn), ("stop button", self._generating)])
 
         print(f"[Gemini] Prompt submitted; waiting for reply #{index + 1}.")
 

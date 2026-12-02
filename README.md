@@ -130,9 +130,12 @@ agent-console
 | Output folder | leave empty, so the root folder is edited in place |
 | Include | `*.py` and `README.md` (type each one, then press Enter) |
 | Ignore | add `samples/` to the chips that are already there |
+| Test files | leave the defaults (`main.py`, `index.html`, `Main.java` ...) |
 | Max rounds | `5` |
 
 Include and Ignore are optional. Each pattern becomes a chip when you press Enter, and × removes it. Here **Include** means the LLM sees only the Python files and the README, and **Ignore** keeps a `samples/` folder of large test texts out of the run: it is never listed, sent or changed. Ignore already holds the usual build and cache folders (`.venv`, `__pycache__`, `node_modules` ...), filled in from the languages found.
+
+**Test files** are the project's own programs that every check runs after the LLM's tests. Each one that exists must run to the end without an error, with no input. The defaults are the usual program names, such as `main.py`. A name matches at any depth, and a path with `/` is relative to the root; ↺ restores the defaults. For a language with none of its test files, the check runs the program it finds by itself. Here none of them exists, so the check runs `wordcount.py` with no arguments: it must end without an error then too (for example by printing its usage), and the LLM is told so in the first prompt.
 
 Leave the other options at their defaults. Because the folder is empty, the task says
 "Python" and the file is a `.py`, the Python agent is used.
@@ -184,6 +187,7 @@ python -m local.file_history log/<run> restore wordcount.py <version>
 |---|---|
 | Output folder | where the changed files go; empty = edit the root in place (set one for important projects) |
 | Include / Ignore | chips with file patterns: the only files the LLM sees / files the run never touches |
+| Test files | the project's own programs every check runs after the LLM's tests (default: `main.py`, `index.html`, `Main.java` ...); each must run without an error |
 | Login to LLM | use the saved Chrome profile (always on for Claude and DeepSeek) |
 | Headless | no visible browser window; use it only once you're signed in |
 | Delete chat when finished | removes the chat on the LLM's site (the local log stays) |

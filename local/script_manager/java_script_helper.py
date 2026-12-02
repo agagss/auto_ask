@@ -1,7 +1,7 @@
+from .traceback_helper import Frame, TraceReport, TracebackHelper
 from .treesitter_script_helper import TreeSitterScriptHelper
 
 import re
-import subprocess
 from pathlib import Path
 
 class JavaScriptHelper(TreeSitterScriptHelper):
@@ -58,142 +58,139 @@ class JavaScriptHelper(TreeSitterScriptHelper):
             pkg = [i for i, l in enumerate(lines, 1) if re.match(r"\s*package\s", l)]
             last = pkg[0] if pkg else 0
         return {"start": last, "end": last, "level": 0, "special": "imports"}
-    
-class JavaTracebackHandler:
-    def __init__(
-        self,
-        executable,
-        project_root=None,
-        stop_at_imported=False,
-        exclude_paths=None,
-        java="java",
-    ):
-        self.executable = str(executable)
-        self.project_root = Path(
-            project_root or Path.cwd()
-        ).resolve()
-        self.stop_at_imported = stop_at_imported
-        self.exclude_paths = [
-            Path(path).resolve()
-            for path in (exclude_paths or [])
-        ]
+
+
+class JavaTracebackHandler(TracebackHelper):
+    """
+    Crash report for a Java program, read from its stderr:
+
+        Exception in thread "main" java.lang.IllegalStateException: bad total
+            at com.demo.Cart.total(Cart.java:14)
+            at com.demo.Main.main(Main.java:6)
+        Caused by: java.lang.ArithmeticException: / by zero
+            at com.demo.Price.unit(Price.java:9)
+            at com.demo.Cart.total(Cart.java:12)
+            ... 1 more
+
+    becomes
+
+        RuntimeError: java.lang.IllegalStateException: bad total
+        Caused by: java.lang.ArithmeticException: / by zero
+
+        Traceback (most recent call first):
+          com/demo/Cart.java:14 in com.demo.Cart.total
+          com/demo/Main.java:6 in com.demo.Main.main
+
+        Caused by java.lang.ArithmeticException:
+          com/demo/Price.java:9 in com.demo.Price.unit
+          com/demo/Cart.java:12 in com.demo.Cart.total
+
+    A frame's file is found from its class's package (com.demo.Cart ->
+    <root>/com/demo/Cart.java), else by file name anywhere under
+    project_root; JDK frames (java.base/...) are library frames. See
+    TracebackHelper for the report layout.
+    """
+
+    EXCEPTION_RE = re.compile(
+        r'^(?:Exception in thread "[^"]*"\s+)?(?P<exc>[\w.$]+(?:Exception|Error|Throwable)\b(?::.*)?)$'
+    )
+    NESTED_RE = re.compile(r"^(?P<kind>Caused by|Suppressed): (?P<exc>.+)$")
+    SOURCE_RE = re.compile(r"^(?P<file>[^:()]+\.java):(?P<line>\d+)$")
+    UNKNOWN_REASON = "RuntimeError: unknown Java runtime error"
+    MAX_REASON_LINES = 5
+
+    def __init__(self, executable, project_root=None, stop_at_imported=False,
+                 exclude_paths=None, java="java"):
+        """
+        Inputs: executable (str|Path) - the class or .java file capture()
+        runs; project_root, stop_at_imported, exclude_paths - as
+        TracebackHelper; java (str) - the java executable.
+        Output: None.
+        """
+        super().__init__(executable, project_root, stop_at_imported, exclude_paths)
         self.java = java
 
-    def capture(self, *args, stop_at_imported=None) -> str:
-        stop = (
-            self.stop_at_imported
-            if stop_at_imported is None
-            else stop_at_imported
-        )
+    def command(self, *args) -> list[str]:
+        """Inputs: args - program arguments. Output: list[str] - [java, executable, *args]."""
+        return [self.java, self.executable, *map(str, args)]
 
-        result = subprocess.run(
-            [self.java, self.executable, *map(str, args)],
-            capture_output=True,
-            text=True,
-        )
+    def parse(self, output: str) -> TraceReport | None:
+        """
+        Inputs: output (str) - stderr of `java`.
+        Output: TraceReport|None - the exception line (plus message lines and
+        every "Caused by:" line) as the reason, its stack as the frames, and
+        each "Caused by:" / "Suppressed:" stack as a section; with no exception
+        line, the first block of "at" lines with UNKNOWN_REASON; None when
+        there is neither.
+        """
+        lines = [l.strip() for l in (output or "").splitlines()]
+        start = next((i for i, l in enumerate(lines) if self.EXCEPTION_RE.match(l)), None)
+        if start is None:
+            i = next((i for i, l in enumerate(lines) if l.startswith("at ")), None)
+            if i is None:
+                return None
+            reason = [self.UNKNOWN_REASON]
+        else:
+            reason = ["RuntimeError: " + self.EXCEPTION_RE.match(lines[start]).group("exc")]
+            i = start + 1
+            while (i < len(lines) and not lines[i].startswith("at ")
+                   and not self.NESTED_RE.match(lines[i])):
+                if lines[i] and len(reason) < self.MAX_REASON_LINES:
+                    reason.append(lines[i])
+                i += 1
 
-        output = result.stdout + "\n" + result.stderr
+        frames, sections, current = [], [], None
+        for line in lines[i:]:
+            nested = self.NESTED_RE.match(line)
+            if line.startswith("at "):
+                (current if current is not None else frames).append(self._frame(line[3:]))
+            elif nested:
+                exc = nested.group("exc")
+                if nested.group("kind") == "Caused by":
+                    reason.append(f"Caused by: {exc}")
+                current = []
+                sections.append((f"{nested.group('kind')} {exc.split(':', 1)[0]}", current))
+            elif line.startswith("...") or not line:
+                continue                         # "... 2 more" / blank
+            else:
+                break                            # the stack trace is over
+        return TraceReport([self.relativize(r) for r in reason], frames, sections)
 
-        return self.format(output, stop_at_imported=stop)
+    def _frame(self, text: str) -> Frame:
+        """
+        Inputs: text (str) - a frame without "at ":
+        "java.base/java.util.Objects.checkIndex(Objects.java:385)",
+        "app//com.demo.Main.main(Main.java:5)", "X.f(Native Method)".
+        Output: Frame - the method, its source file (when found under
+        project_root), line and "File.java:line".
+        """
+        call, _, src = text.rpartition("(")
+        src = src.rstrip(")")
+        prefix, _, func = call.rpartition("/")
+        m = self.SOURCE_RE.match(src)
+        if not m:
+            return Frame(func or call, where=src)
+        file, line = m.group("file"), int(m.group("line"))
+        return Frame(func, self._find_source(func, file, prefix), line, f"{file}:{line}")
 
-    def format(self, output, stop_at_imported=None) -> str:
-        stop = (
-            self.stop_at_imported
-            if stop_at_imported is None
-            else stop_at_imported
-        )
-
-        lines = output.splitlines()
-        reason = "RuntimeError: unknown Java runtime error"
-        frames = []
-
-        for line in lines:
-            text = line.strip()
-
-            # Example: java.lang.ArithmeticException: / by zero
-            if not frames and re.match(
-                r"^[\w.$]+(?:Exception|Error)(?::|$)", text
-            ):
-                reason = f"RuntimeError: {text}"
-
-            # Example: at com.example.Main.calculate(Main.java:12)
-            if text.startswith("at "):
-                match = re.search(
-                    r"\((.+\.java):(\d+)\)$",
-                    text,
-                )
-
-                frames.append({
-                    "text": text,
-                    "file": match.group(1) if match else None,
-                    "line": int(match.group(2)) if match else None,
-                })
-
-        if stop:
-            frames = self._filter_frames(frames)
-
-        result = [
-            reason,
-            "",
-            "Traceback (most recent call last):",
-        ]
-        result.extend(f"  {frame['text']}" for frame in frames)
-
-        return "\n".join(result)
-
-    def _filter_frames(self, frames):
-        filtered = []
-
-        for frame in frames:
-            filename = frame["file"]
-
-            # Native, generated, or source-less frame.
-            if filename is None:
-                filtered.append(frame)
-                continue
-
-            path = self._find_source(filename)
-
-            # If source cannot be located, preserve the frame rather
-            # than incorrectly classifying it as external.
-            if path is None:
-                filtered.append(frame)
-                continue
-
-            if self._is_excluded(path):
-                break
-
-            if not self._is_project_file(path):
-                break
-
-            filtered.append(frame)
-
-        return filtered
-
-    def _find_source(self, filename):
-        """Resolve a Java stack-trace filename against the project tree."""
+    def _find_source(self, func: str, file: str, prefix: str) -> Path | None:
+        """
+        Inputs: func (str) - "com.demo.Main.main"; file (str) - "Main.java";
+        prefix (str) - class loader / module before the last "/" ("" for
+        classes on the class path, "java.base" for the JDK).
+        Output: Path|None - <root>/<package path>/<file> if it exists; else,
+        for a class-path class, the first file of that name under
+        project_root; None otherwise.
+        """
+        package = func.split(".")[:-2]           # drop Class and method
+        candidate = self.project_root.joinpath(*package, file)
+        if candidate.is_file():
+            return candidate.resolve()
+        if prefix and not prefix.startswith("app"):
+            return None                          # a JDK / named module class
         try:
-            matches = list(self.project_root.rglob(filename))
-            return matches[0].resolve() if matches else None
+            return next((p.resolve() for p in self.project_root.rglob(file)
+                         if not self.is_excluded(p.resolve())), None)
         except (OSError, ValueError):
             return None
-
-    def _is_project_file(self, path):
-        try:
-            path.relative_to(self.project_root)
-            return True
-        except ValueError:
-            return False
-
-    def _is_excluded(self, path):
-        for excluded in self.exclude_paths:
-            try:
-                path.relative_to(excluded)
-                return True
-            except ValueError:
-                if path == excluded:
-                    return True
-
-        return False
-
   

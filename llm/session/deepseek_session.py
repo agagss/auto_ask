@@ -42,6 +42,7 @@ class DeepSeekSession(ChatSession):
     # see STOP_BUTTON_SELECTORS), so a send click can never stop a running reply.
     SEND_BUTTON_SELECTOR = ("div[role='button'].ds-button--primary.ds-button--circle"
                             ":not(:has(svg path[d^='M2 4.88']))")
+    SEND_BUTTON_SELECTORS = [SEND_BUTTON_SELECTOR]    # used by ChatSession.submit_prompt
     TOGGLE_SELECTOR = "div.ds-toggle-button"          # "DeepThink", "Search"
 
     # Verified from the message-list HTML. Every message (user or assistant)
@@ -162,23 +163,13 @@ class DeepSeekSession(ChatSession):
         except Exception as exc:
             print(f"[DeepSeek] Could not set {label} to {on}: {exc}")
 
-    async def _click_send(self, composer) -> None:
+    async def _button_ready(self, button) -> bool:
         """
-        Inputs: composer (Locator) - the filled textarea.
-        Output: None. Clicks the send button once it is enabled (up to 30 s,
-        e.g. while attachments upload), else presses Enter in the composer.
+        Inputs: button (Locator) - a visible Send button candidate.
+        Output: bool - False while it has the ds-button--disabled class (DeepSeek's
+        disabled marker, e.g. while attachments upload), else True.
         """
-        button = self.page.locator(self.SEND_BUTTON_SELECTOR).first
-        for _ in range(120):
-            try:
-                classes = await button.get_attribute("class") or ""
-                if await button.is_visible() and "ds-button--disabled" not in classes:
-                    await button.click()
-                    return
-            except Exception:
-                pass
-            await asyncio.sleep(0.25)
-        await composer.press("Enter")
+        return "ds-button--disabled" not in (await button.get_attribute("class") or "")
 
     # ------------------------------------------------------------------
     # Prompt / response
@@ -233,18 +224,15 @@ class DeepSeekSession(ChatSession):
         # Your messages already in the page: none of them is this prompt.
         before = await self.mark_old_prompts()
 
-        await self._click_send(composer)
-        print("[DeepSeek] Prompt submitted.")
-
         async def new_message() -> bool:
             """Inputs: none. Output: bool - the message list changed since the send."""
             sig_now = await self._turn_signature()
             return sig_now is not None and sig_now != sig_before
 
-        # Proof it went out: the composer emptied (checked first), else a new message / Stop.
-        how = await self.wait_prompt_sent(
-            composer, self.NEW_TURN_TIMEOUT_SEC,
-            also=[("new message", new_message), ("stop button", self._generating)])
+        # Shared send (ChatSession.submit_prompt): SEND_ATTEMPTS tries, each checked
+        # (the composer emptied, else a new message / Stop).
+        how = await self.submit_prompt(
+            composer, also=[("new message", new_message), ("stop button", self._generating)])
         print(f"[DeepSeek] Prompt sent ({how}).")
 
         # The reply = the first reply item after your last message (scrolled to the

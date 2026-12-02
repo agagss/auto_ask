@@ -1,6 +1,6 @@
+from .traceback_helper import Frame, TraceReport, TracebackHelper
 from .treesitter_script_helper import TreeSitterScriptHelper
 import re
-import subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -77,171 +77,146 @@ class JsScriptHelper(TreeSitterScriptHelper):
         return (kind, name) if name else None
 
 
+class JSTracebackHandler(TracebackHelper):
+    """
+    Crash report for a Node.js program, read from its stderr:
 
+        TypeError: Cannot read properties of undefined (reading 'price')
+            at total (/p/src/cart.js:12:21)
+            at Object.<anonymous> (/p/src/index.js:4:13)
+            at Module._compile (node:internal/modules/cjs/loader:1256:14)
 
+    becomes
 
+        TypeError: Cannot read properties of undefined (reading 'price')
 
-class JSTracebackHandler:
-    def __init__(
-        self,
-        script,
-        project_root=None,
-        stop_at_imported=False,
-        exclude_paths=None,
-        node="node",
-    ):
-        self.script = str(Path(script).resolve())
-        self.project_root = Path(
-            project_root or Path.cwd()
-        ).resolve()
-        self.stop_at_imported = stop_at_imported
-        self.exclude_paths = [
-            Path(p).resolve() for p in (exclude_paths or [])
-        ]
+        Traceback (most recent call first):
+          src/cart.js:12 in total
+          src/index.js:4 in Object.<anonymous>
+          (1 library frame(s) hidden)
+
+    The first "...Error:" / "...Exception:" line is the reason (with the
+    message lines under it, and the "file:line" + source excerpt Node prints
+    above it, so a SyntaxError still names its line); the "at ..." lines
+    right after it are the
+    frames. file:// URLs are read as paths; node:internal and node_modules
+    frames are library frames. See TracebackHelper for the report layout.
+    """
+
+    REASON_RE = re.compile(
+        r"^(?:Uncaught\s+)?[A-Za-z_$][\w.$]*(?:Error|Exception)(?:\s+\[[\w-]+\])?:"
+    )
+    FRAME_RE = re.compile(
+        r"^at\s+(?:(?P<func>.+?)\s+\()?(?P<loc>(?:file://)?[^()\s]+?)"
+        r":(?P<line>\d+):(?P<col>\d+)\)?$"
+    )
+    LOCATION_RE = re.compile(r"^(?P<loc>(?:file://)?[^\s()]+?\.[cm]?jsx?):(?P<line>\d+)$")
+    UNKNOWN_REASON = "RuntimeError: unknown JavaScript runtime error"
+    MAX_REASON_LINES = 8
+    EXTERNAL_DIRS = {"node_modules"}
+
+    def __init__(self, script, project_root=None, stop_at_imported=False,
+                 exclude_paths=None, node="node"):
+        """
+        Inputs: script (str|Path) - the file capture() runs; project_root,
+        stop_at_imported, exclude_paths - as TracebackHelper; node (str) -
+        the node executable.
+        Output: None.
+        """
+        super().__init__(Path(script).resolve(), project_root,
+                         stop_at_imported, exclude_paths)
+        self.script = self.executable
         self.node = node
 
-    def capture(self, *args, stop_at_imported=None) -> str:
-        stop = (
-            self.stop_at_imported
-            if stop_at_imported is None
-            else stop_at_imported
-        )
+    def command(self, *args) -> list[str]:
+        """Inputs: args - script arguments. Output: list[str] - [node, script, *args]."""
+        return [self.node, self.script, *map(str, args)]
 
-        result = subprocess.run(
-            [self.node, self.script, *map(str, args)],
-            capture_output=True,
-            text=True,
-        )
-
-        output = result.stdout + "\n" + result.stderr
-
-        return self.format(output, stop_at_imported=stop)
-
-    def format(self, output, stop_at_imported=None) -> str:
-        stop = (
-            self.stop_at_imported
-            if stop_at_imported is None
-            else stop_at_imported
-        )
-
-        reason = "RuntimeError: unknown JavaScript runtime error"
-        frames = []
-
-        for line in output.splitlines():
-            text = line.strip()
-
-            # Typical Node.js error:
-            # TypeError: Cannot read properties of undefined
-            if (
-                reason == "RuntimeError: unknown JavaScript runtime error"
-                and re.match(
-                    r"^[A-Za-z_$][\w.$]*Error:",
-                    text,
-                )
-            ):
-                reason = text
-
-            frame = self._parse_frame(text)
-            if frame is not None:
-                frames.append(frame)
-
-        if stop:
-            frames = self._filter_frames(frames)
-
-        lines = [
-            reason,
-            "",
-            "Traceback (most recent call last):",
-        ]
-        lines.extend(f"  {frame['text']}" for frame in frames)
-
-        return "\n".join(lines)
-
-    @staticmethod
-    def _parse_frame(text):
-        if not text.startswith("at "):
-            return None
-
-        # Handles:
-        #   at foo (/project/file.js:12:5)
-        #   at /project/file.js:12:5
-        #   at file:///project/file.js:12:5
-        match = re.search(
-            r"\(?((?:file://)?[^()\s]+):(\d+):(\d+)\)?$",
-            text,
-        )
-
-        if not match:
-            return {
-                "text": text,
-                "path": None,
-            }
-
-        location = match.group(1)
-        path = JSTracebackHandler._resolve_path(location)
-
-        return {
-            "text": text,
-            "path": path,
-        }
-
-    @staticmethod
-    def _resolve_path(location):
-        try:
-            if location.startswith("file://"):
-                parsed = urlparse(location)
-                location = unquote(parsed.path)
-
-                # Windows file URLs can have /C:/... paths.
-                if re.match(r"^/[A-Za-z]:/", location):
-                    location = location[1:]
-
-            path = Path(location)
-
-            if not path.is_absolute():
+    def parse(self, output: str) -> TraceReport | None:
+        """
+        Inputs: output (str) - stderr of the program.
+        Output: TraceReport|None - the error line (plus its message lines) and
+        the "at" frames under it, innermost first; when no error line is found,
+        the first block of "at" lines with UNKNOWN_REASON; None when there is
+        neither.
+        """
+        lines = (output or "").splitlines()
+        start = next((i for i, l in enumerate(lines)
+                      if self.REASON_RE.match(l.strip())), None)
+        if start is None:
+            i = next((i for i, l in enumerate(lines)
+                      if l.strip().startswith("at ")), None)
+            if i is None:
                 return None
+            reason = [self.UNKNOWN_REASON]
+        else:
+            reason = [self.relativize(lines[start].strip())] + self._location(lines, start)
+            i = start + 1
+            while i < len(lines) and not lines[i].strip().startswith("at "):
+                if lines[i].strip() and len(reason) < self.MAX_REASON_LINES:
+                    reason.append(self.relativize(lines[i].rstrip()))
+                i += 1
+            if i >= len(lines):              # no stack: the rest is not its message
+                reason = reason[:1]
 
-            return path.resolve()
+        frames = []
+        while i < len(lines) and lines[i].strip().startswith("at "):
+            frames.append(self._frame(lines[i].strip()))
+            i += 1
+        return TraceReport(reason, frames)
 
-        except (OSError, ValueError):
+    def _location(self, lines: list[str], start: int) -> list[str]:
+        """
+        Inputs: lines (list[str]) - the output; start (int) - the error line.
+        Output: list[str] - the "<file>:<line>" header Node prints above the
+        error (where it was thrown, or where a SyntaxError is), made
+        relative, with the source line and ^ marker under it; [] when there
+        is none.
+        """
+        for j in range(start - 1, max(start - 8, -1), -1):
+            m = self.LOCATION_RE.match(lines[j].strip())
+            if m:
+                block = [self.relativize(m.group("loc")) + ":" + m.group("line")]
+                return block + [l.rstrip() for l in lines[j + 1:start] if l.strip()][:2]
+        return []
+
+    def _frame(self, text: str) -> Frame:
+        """
+        Inputs: text (str) - one stripped "at ..." line.
+        Output: Frame - function, file, line and "file:line:col"; a line
+        without a location ("at async Promise.all (index 0)") gives a Frame
+        with only its text.
+        """
+        m = self.FRAME_RE.match(text)
+        if not m:
+            return Frame(text[3:].strip())
+        loc, line = m.group("loc"), m.group("line")
+        func = (m.group("func") or "<anonymous>").strip()
+        return Frame(func, self.resolve_path(loc), int(line),
+                     f"{loc}:{line}:{m.group('col')}")
+
+    def resolve_path(self, text: str) -> Path | None:
+        """
+        Inputs: text (str) - a frame location: a path or a file:// URL.
+        Output: Path|None - as TracebackHelper.resolve_path(); None for
+        node: built-ins.
+        """
+        text = (text or "").strip()
+        if text.startswith("node:"):
             return None
+        if text.startswith("file://"):
+            text = unquote(urlparse(text).path)
+            if re.match(r"^/[A-Za-z]:/", text):       # Windows: /C:/...
+                text = text[1:]
+        return super().resolve_path(text)
 
-    def _filter_frames(self, frames):
-        filtered = []
-
-        for frame in frames:
-            path = frame["path"]
-
-            # Preserve frames whose source cannot be classified.
-            if path is None:
-                filtered.append(frame)
-                continue
-
-            if self._is_excluded(path):
-                break
-
-            if not self._is_project_file(path):
-                break
-
-            filtered.append(frame)
-
-        return filtered
-
-    def _is_project_file(self, path):
-        try:
-            path.relative_to(self.project_root)
-            return True
-        except ValueError:
+    def is_project_file(self, path: Path | None) -> bool:
+        """
+        Inputs: path (Path|None).
+        Output: bool - under project_root, not excluded and not inside
+        node_modules.
+        """
+        if path is None or self.EXTERNAL_DIRS & set(path.parts):
             return False
-
-    def _is_excluded(self, path):
-        for excluded in self.exclude_paths:
-            try:
-                path.relative_to(excluded)
-                return True
-            except ValueError:
-                if path == excluded:
-                    return True
-
-        return False
+        return super().is_project_file(path)
     

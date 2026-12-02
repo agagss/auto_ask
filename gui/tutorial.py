@@ -76,10 +76,15 @@ folder, e.g. <code>~/projects/tiny_llm</code>, or press 📂 to pick one. A fold
 not exist yet is created empty - the LLM then creates every file itself. For an existing
 project, pick its folder instead: its file tree is sent with the task.</div>
 
-<div class="tut-step"><b class="num">Step 4 - Include / Ignore (optional).</b> Leave
-<b>Include</b> empty (the LLM may see every file). <b>Ignore</b> is filled in for you
-(<code>.git</code>, <code>__pycache__</code>, <code>.venv</code> ...); keep it. To add a
-pattern, type it and press Enter; × removes a chip, ↺ restores the defaults.</div>
+<div class="tut-step"><b class="num">Step 4 - Include / Ignore / Test files (optional).</b>
+Leave <b>Include</b> empty (the LLM may see every file). <b>Ignore</b> is filled in for you
+(<code>.git</code>, <code>__pycache__</code>, <code>.venv</code> ...); keep it. <b>Test
+files</b> (green) holds the usual program names (<code>main.py</code>,
+<code>index.html</code>, <code>Main.java</code> ...): after the LLM's own tests, every
+check runs the ones that exist, and each must run to the end without an error. Add
+<code>train.py</code> there: then the training script itself must run through on every
+check, not only the tests. To add a pattern, type it and press Enter; × removes a chip,
+↺ restores the defaults.</div>
 
 <div class="tut-step"><b class="num">Step 5 - Output folder and title.</b> Leave
 <b>Output folder</b> empty: the files are written into the root folder itself. (With an
@@ -169,11 +174,16 @@ languages and documents.</td></tr>
 file is still built and tested.</td></tr>
 <tr><td>↳ Ignore</td><td>Red chips: files and folders the run never copies, shows, sends or
 touches. Filled in from the languages found in the root.</td></tr>
+<tr><td>↳ Test files</td><td>Green chips: the project's own programs every check runs after
+the LLM's tests (by default <code>main.py</code>, <code>index.html</code>,
+<code>Main.java</code> ...). Each must run to the end without an error. A name matches at
+any depth, a path with <code>/</code> is relative to the root; ↺ restores the defaults. For
+a language with none of them, the check runs the program it finds by itself.</td></tr>
 <tr><td>Output folder</td><td>Empty = edit the root in place; else the root is copied there
 first (never overwriting) and only the copy is changed.</td></tr>
 <tr><td>Title</td><td>The chat's name; the same title later resumes the same chat.</td></tr>
 <tr><td>Agent prompt</td><td>The reply format the LLM gets at the start of a chat.</td></tr>
-<tr><td>Login to LLM</td><td>Use the LLM's saved Chrome profile (locked on for Claude and
+<tr><td>Login to LLM</td><td>Whether login into the LLM page, need manually type username and password for the first time (locked on for Claude and
 DeepSeek).</td></tr>
 <tr><td>Headless</td><td>No visible browser window - only once you are signed in.</td></tr>
 <tr><td>Delete chat when finished</td><td>Removes the chat on the site afterwards (the
@@ -193,7 +203,114 @@ pattern per line, e.g. <code>src/</code>, <code>*.md</code>, <code>!tests/</code
 uploaded first, then a new chat starts inside the project. Leave the task empty to only
 sync the files (the button becomes <b>🔄 Sync files</b>).</p>
 
-<h3>3. Tips</h3>
+<h3>3. What a run keeps: meta.json, the file history and ⏪ Restore</h3>
+<p>Every run has its own folder <code>log/&lt;start time&gt;_&lt;task&gt;/</code>:
+<code>history.jsonl</code> (every message and answer, one line each, numbered by
+<b>round</b>), <code>meta.json</code> (what the run is and how it went, below),
+<code>file_history/</code> (every version of every file the LLM changed, by round) and
+<code>checkpoints/</code> (the shadow git repository used to roll a worse attempt back).
+<b>🤖 Session records → 🔍 See detail</b> shows meta.json as a Key / Value table. For the
+example above it looks like this once the run is done:</p>
+<pre>{
+  "chat_start_time": "20261201_101530",
+  "chat_title": "[ChatGPTSession autobot]: tiny_llm",
+  "bot": "ChatGPTSession",
+  "round_idx": 7,
+  "url": "https://chatgpt.com/c/6754a1f0-...",
+  "chat_urls": ["https://chatgpt.com/c/6754a1f0-..."],
+  "started_at": "2026-12-01T10:15:31",
+  "folder": "/home/me/projects/tiny_llm",
+  "target": null,
+  "task": "Make a Python project on how to build and train a small LLM model.",
+  "pipeline": "multi",
+  "status": "success",
+  "phase": "check 3: pass",
+  "checkpoints": "log/20261201_101530_Make_a_Pyt_and_more/checkpoints/tiny_llm-1a2b3c4d.git",
+  "best_attempt": 3,
+  "tests": 5,
+  "tests_removed": [],
+  "attempt": 3,
+  "last_check": {"attempt": 3, "ok": true, "result": "everything passing",
+                 "rolled_back": false},
+  "finished_at": "2026-12-01T10:24:02",
+  "checklist": {"task_1: tokenizer": "done", "task_2: model": "done",
+                "task_3: train.py": "done"},
+  "checklist_history": [{"round": 1, "exchange": 2, "time": "2026-12-01T10:17:05",
+                         "added": {"task_1: tokenizer": "working", "...": "todo"},
+                         "removed": [], "changed": {}}, "..."]
+}</pre>
+<table>
+<tr><td>chat_start_time</td><td>When the session started (<code>YYYYMMDD_HHMMSS</code>); the run
+folder's name starts with it.</td></tr>
+<tr><td>chat_title</td><td>The name the chat is saved under: <code>[&lt;bot&gt; autobot]:
+</code> + the Title field (or the folder name). A run with the same title resumes this
+chat.</td></tr>
+<tr><td>bot</td><td>The session class: <code>ChatGPTSession</code>, <code>ClaudeSession</code>,
+<code>GeminiSession</code> or <code>DeepSeekSession</code> - which 🤖 Session records list
+shows the run.</td></tr>
+<tr><td>round_idx</td><td>How many replies the chat holds now (the <b>Rounds</b> column). A
+resumed chat goes on counting where it stopped.</td></tr>
+<tr><td>url</td><td>The chat's address at the last exchange.</td></tr>
+<tr><td>chat_urls</td><td>Every chat the run used (mainly for Chatgpt when a chat becomes too long
+and Chatgpt asks to spawn a new one), oldest first. Deleting the session deletes all of them.</td></tr>
+<tr><td>started_at / updated_at / finished_at</td><td>When the run started, last wrote its
+progress (only while it runs) and ended.</td></tr>
+<tr><td>folder / target / task</td><td>The folder the run worked in (the output folder), the
+target file (<code>null</code> = none) and the task text.</td></tr>
+<tr><td>pipeline</td><td><code>multi</code> for a normal run (every file is handled by the
+agent of its type), <code>sync</code> for a Claude project file sync.</td></tr>
+<tr><td>status</td><td><code>running</code>, then <code>success</code> or <code>fail</code>. A
+<code>running</code> left by an app that was closed is shown as <i>interrupted</i>.</td></tr>
+<tr><td>phase</td><td>What the run is doing, or did last: <code>starting the chat</code>,
+<code>sending the task to the LLM</code>, <code>check 2: running</code>, <code>round 3/6:
+waiting for the LLM</code>, <code>check 3: pass</code> ...</td></tr>
+<tr><td>attempt / last_check</td><td>The number of the last check, and its result:
+<code>ok</code>, <code>result</code> (<code>everything passing</code>, <code>2 failing
+check(s)</code>, <code>the entry point failed</code>) and <code>rolled_back</code> (the
+attempt was worse, so the folder went back to the best one).</td></tr>
+<tr><td>last_error / error</td><td>The output of the last failed check (dropped on success),
+and for a failed run why it failed.</td></tr>
+<tr><td>checkpoints / best_attempt</td><td>The shadow git repository of the folder, and the
+best attempt so far - a failed run ends with the folder put back to it.</td></tr>
+<tr><td>tests / tests_removed</td><td>How many tests are kept (the LLM's and your acceptance
+tests), and the tests the LLM dropped: <code>{"id", "path", "reason"}</code>.</td></tr>
+<tr><td>checklist</td><td>The LLM's task checklist as it is now: <code>{"item": "done" |
+"working" | "todo"}</code>. The run succeeds only when every item is done.</td></tr>
+<tr><td>checklist_history</td><td>Every update of the checklist: <code>round</code> (the
+check attempt), <code>exchange</code> (the round in history.jsonl), <code>time</code> and
+what was <code>added</code>, <code>removed</code> and <code>changed</code>
+(<code>[old, new]</code>).</td></tr>
+<tr><td>chat_delete</td><td>Only after a delete was tried: <code>url</code>,
+<code>deleted</code>, <code>verified</code>, <code>error</code>, <code>at</code> and one
+entry per chat in <code>chats</code>.</td></tr>
+<tr><td>sync_result ...</td><td>Project syncs only: <code>sync_result</code> (the files
+<code>updated</code>, <code>unchanged</code>, <code>missing</code>,
+<code>unsupported</code>, <code>upload_failed</code>, <code>skipped</code>,
+<code>deleted</code>, <code>delete_failed</code>), <code>project_url</code>,
+<code>dry_run</code>, <code>del_other_files_in_repo</code>, <code>exclude</code> and
+<code>skip_paths</code>.</td></tr>
+</table>
+<h4>The file history and ⏪ Restore</h4>
+<p><code>file_history/rounds/&lt;NNNN&gt;/</code> holds one folder per round that changed files
+(one LLM reply, or a restore): <code>manifest.json</code> (which files, <i>modified</i> /
+<i>new</i> / <i>deleted</i>, and the chat round), <code>before/</code> and
+<code>after/</code> (every changed file in full, before and after that round). A change is
+written there the moment the file is written, so the log always matches your folder.
+<code>file_history/index.json</code> lists every version of every file and which ones were
+sent to the chat.</p>
+<p>In <b>🤖 Session records</b>, the <b>⏪ Restore</b> cell of a row opens that session's
+rounds. Click a round: every script or text file that is not as that round left it is shown
+as a diff against the file now (red lines go, green lines come back), files deleted or
+created since included; data files and images (.csv, .png ...) are never compared.
+<b>⏪ Restore these files</b> asks first, then writes them back; the restore is a new round
+itself, so it can be undone. In a terminal: <code>python -m local.file_history
+log/&lt;run folder&gt; rounds</code> and <code>restore-round &lt;id&gt;</code>.</p>
+<p><b>Resuming a chat</b> (same title): the files you changed yourself since are sent to the
+LLM first as a diff, with the folder hierarchy; it answers <code>### This is a modified
+offline diff acknowledgement</code> and then goes on. Files you added or deleted are not
+sent: the hierarchy shows them. With no change it is told to keep doing its task.</p>
+
+<h3>4. Tips</h3>
 <ul>
 <li>Tell the LLM what to use and what not to ("numpy only", "no network"), how big the
 result should be and how it is tested - it follows the task literally.</li>
@@ -237,8 +354,11 @@ ChatGPT、Claude、Gemini 或 DeepSeek，把 LLM 回复的代码写入你的文�
 <code>~/projects/tiny_llm</code>，或点 📂 选择。不存在的文件夹会新建为空文件夹 - 然后由 LLM 自己创建所有文件。
 如果是已有项目，就选它的文件夹：它的文件树会随任务一起发送。</div>
 
-<div class="tut-step"><b class="num">第 4 步 - 包含 / 忽略（可选）。</b><b>包含</b>留空（LLM 可以看到所有文件）。
+<div class="tut-step"><b class="num">第 4 步 - 包含 / 忽略 / 测试文件（可选）。</b><b>包含</b>留空（LLM 可以看到所有文件）。
 <b>忽略</b>已自动填好（<code>.git</code>、<code>__pycache__</code>、<code>.venv</code> ……），保持不变即可。
+<b>测试文件</b>（绿色）里是常见的程序名（<code>main.py</code>、<code>index.html</code>、<code>Main.java</code> ……）：
+在 LLM 自己的测试之后，每次检查都会运行其中存在的文件，每个都必须无错误地运行结束。把 <code>train.py</code>
+加进去：这样每次检查不只是测试，训练脚本本身也必须完整运行结束。
 要添加模式，输入后按 Enter；× 删除标签，↺ 恢复默认。</div>
 
 <div class="tut-step"><b class="num">第 5 步 - 输出文件夹和标题。</b><b>输出文件夹</b>留空：文件直接写入根文件夹。
@@ -306,10 +426,13 @@ LLM 从上次停下的地方继续。</div>
 所以一个项目可以混合多种语言和文档。</td></tr>
 <tr><td>↳ 包含</td><td>蓝色标签：LLM 只看到这些文件（留空 = 全部）。所有文件仍会被构建和测试。</td></tr>
 <tr><td>↳ 忽略</td><td>红色标签：运行从不复制、显示、发送或改动的文件和文件夹。按根文件夹中发现的语言自动填写。</td></tr>
+<tr><td>↳ 测试文件</td><td>绿色标签：每次检查在 LLM 的测试之后运行的项目自身程序（默认 <code>main.py</code>、
+<code>index.html</code>、<code>Main.java</code> ……）。每个都必须无错误地运行结束。名称在任意深度匹配，含 <code>/</code>
+的路径相对于根文件夹；↺ 恢复默认。某种语言一个都没有时，检查会运行它自己找到的程序。</td></tr>
 <tr><td>输出文件夹</td><td>留空 = 原地修改根文件夹；否则先把根文件夹复制过去（不覆盖），只修改副本。</td></tr>
 <tr><td>标题</td><td>对话的名称；以后用同一标题会恢复同一个对话。</td></tr>
 <tr><td>智能体提示词</td><td>对话开始时发给 LLM 的回复格式。</td></tr>
-<tr><td>登录 LLM</td><td>使用该模型保存的 Chrome 配置（Claude 和 DeepSeek 强制开启）。</td></tr>
+<tr><td>登录 LLM</td><td>是否登录llm网页，第一次需要手动输入用户名密码等（Claude 和 DeepSeek 强制开启）。</td></tr>
 <tr><td>无头模式</td><td>不显示浏览器窗口 - 仅在已经登录后使用。</td></tr>
 <tr><td>完成后删除对话</td><td>结束后删除网站上的对话（本地日志保留）。</td></tr>
 <tr><td>在 Docker 中运行</td><td>构建、程序和测试都在由项目 <code>docker/</code> 文件夹构建的容器中运行。
@@ -323,7 +446,90 @@ LLM 从上次停下的地方继续。</div>
 先上传<b>同步到项目的文件</b>（每行一个模式，例如 <code>src/</code>、<code>*.md</code>、<code>!tests/</code>），
 然后在项目内新建对话。任务留空则只同步文件（按钮变为 <b>🔄 同步文件</b>）。</p>
 
-<h3>3. 小提示</h3>
+<h3>3. 一次运行保存了什么：meta.json、文件历史和 ⏪ 恢复</h3>
+<p>每次运行都有自己的文件夹 <code>log/&lt;开始时间&gt;_&lt;任务&gt;/</code>：<code>history.jsonl</code>
+（每条消息和回答，每行一条，按<b>轮次</b>编号）、<code>meta.json</code>（这次运行是什么、结果如何，见下文）、
+<code>file_history/</code>（LLM 修改过的每个文件的每个版本，按轮次保存）和 <code>checkpoints/</code>
+（用于回滚较差尝试的影子 git 仓库）。<b>🤖 会话记录 → 🔍 查看详情</b>以键 / 值表格显示 meta.json。
+上面的例子运行结束后大致如下：</p>
+<pre>{
+  "chat_start_time": "20261201_101530",
+  "chat_title": "[ChatGPTSession autobot]: tiny_llm",
+  "bot": "ChatGPTSession",
+  "round_idx": 7,
+  "url": "https://chatgpt.com/c/6754a1f0-...",
+  "chat_urls": ["https://chatgpt.com/c/6754a1f0-..."],
+  "started_at": "2026-12-01T10:15:31",
+  "folder": "/home/me/projects/tiny_llm",
+  "target": null,
+  "task": "Make a Python project on how to build and train a small LLM model.",
+  "pipeline": "multi",
+  "status": "success",
+  "phase": "check 3: pass",
+  "checkpoints": "log/20261201_101530_Make_a_Pyt_and_more/checkpoints/tiny_llm-1a2b3c4d.git",
+  "best_attempt": 3,
+  "tests": 5,
+  "tests_removed": [],
+  "attempt": 3,
+  "last_check": {"attempt": 3, "ok": true, "result": "everything passing",
+                 "rolled_back": false},
+  "finished_at": "2026-12-01T10:24:02",
+  "checklist": {"task_1: tokenizer": "done", "task_2: model": "done",
+                "task_3: train.py": "done"},
+  "checklist_history": [{"round": 1, "exchange": 2, "time": "2026-12-01T10:17:05",
+                         "added": {"task_1: tokenizer": "working", "...": "todo"},
+                         "removed": [], "changed": {}}, "..."]
+}</pre>
+<table>
+<tr><td>chat_start_time</td><td>会话开始的时间（<code>YYYYMMDD_HHMMSS</code>）；运行文件夹的名称以它开头。</td></tr>
+<tr><td>chat_title</td><td>对话保存时使用的名称：<code>[&lt;bot&gt; autobot]: </code> + 标题字段（或文件夹名）。
+用同一标题运行会恢复这个对话。</td></tr>
+<tr><td>bot</td><td>会话类：<code>ChatGPTSession</code>、<code>ClaudeSession</code>、<code>GeminiSession</code>
+或 <code>DeepSeekSession</code> - 决定这次运行显示在哪个 🤖 会话记录列表中。</td></tr>
+<tr><td>round_idx</td><td>对话目前包含的回复数（<b>Rounds</b> 列）。恢复的对话从停下的地方继续计数。</td></tr>
+<tr><td>url</td><td>最后一次交互时对话的地址。</td></tr>
+<tr><td>chat_urls</td><td>这次运行用过的所有对话（主要用于Chatgpt对话太长时会换成新对话），最早的在前。删除会话会删除全部这些对话。</td></tr>
+<tr><td>started_at / updated_at / finished_at</td><td>运行开始的时间、最近一次写入进度的时间（仅在运行中）和结束的时间。</td></tr>
+<tr><td>folder / target / task</td><td>运行所在的文件夹（输出文件夹）、目标文件（<code>null</code> = 没有）和任务文本。</td></tr>
+<tr><td>pipeline</td><td>普通运行为 <code>multi</code>（每个文件由其类型对应的智能体处理），Claude 项目文件同步为
+<code>sync</code>。</td></tr>
+<tr><td>status</td><td>先是 <code>running</code>，然后是 <code>success</code> 或 <code>fail</code>。应用被关闭时留下的
+<code>running</code> 显示为<i>已中断</i>。</td></tr>
+<tr><td>phase</td><td>运行正在做或最后做的事：<code>starting the chat</code>、<code>sending the task to the LLM</code>、
+<code>check 2: running</code>、<code>round 3/6: waiting for the LLM</code>、<code>check 3: pass</code> ……</td></tr>
+<tr><td>attempt / last_check</td><td>最后一次检查的编号及其结果：<code>ok</code>、<code>result</code>
+（<code>everything passing</code>、<code>2 failing check(s)</code>、<code>the entry point failed</code>）和
+<code>rolled_back</code>（这次尝试更差，文件夹已退回到最好的一次）。</td></tr>
+<tr><td>last_error / error</td><td>最后一次失败检查的输出（成功后删除），以及失败的运行失败的原因。</td></tr>
+<tr><td>checkpoints / best_attempt</td><td>文件夹的影子 git 仓库，以及目前最好的一次尝试 - 失败的运行结束时文件夹会退回到它。</td></tr>
+<tr><td>tests / tests_removed</td><td>保留的测试数量（LLM 的测试和你的验收测试），以及 LLM 删除的测试：
+<code>{"id", "path", "reason"}</code>。</td></tr>
+<tr><td>checklist</td><td>LLM 当前的任务清单：<code>{"项": "done" | "working" | "todo"}</code>。只有所有项都 done
+运行才算成功。</td></tr>
+<tr><td>checklist_history</td><td>清单的每次更新：<code>round</code>（检查的尝试编号）、<code>exchange</code>
+（history.jsonl 中的轮次）、<code>time</code>，以及 <code>added</code>、<code>removed</code> 和
+<code>changed</code>（<code>[旧, 新]</code>）的内容。</td></tr>
+<tr><td>chat_delete</td><td>仅在尝试删除对话后出现：<code>url</code>、<code>deleted</code>、<code>verified</code>、
+<code>error</code>、<code>at</code>，以及 <code>chats</code> 中每个对话一条记录。</td></tr>
+<tr><td>sync_result ……</td><td>仅项目同步：<code>sync_result</code>（<code>updated</code>、<code>unchanged</code>、
+<code>missing</code>、<code>unsupported</code>、<code>upload_failed</code>、<code>skipped</code>、
+<code>deleted</code>、<code>delete_failed</code> 的文件）、<code>project_url</code>、<code>dry_run</code>、
+<code>del_other_files_in_repo</code>、<code>exclude</code> 和 <code>skip_paths</code>。</td></tr>
+</table>
+<h4>文件历史和 ⏪ 恢复</h4>
+<p><code>file_history/rounds/&lt;NNNN&gt;/</code> 中每个修改过文件的轮次（一次 LLM 回复，或一次恢复）有一个文件夹：
+<code>manifest.json</code>（哪些文件、<i>modified</i> / <i>new</i> / <i>deleted</i>、对话轮次）、<code>before/</code> 和
+<code>after/</code>（每个被修改文件在该轮之前和之后的完整内容）。文件一写入，修改就记录到这里，所以日志总是与你的文件夹一致。
+<code>file_history/index.json</code> 列出每个文件的每个版本，以及哪些版本已发送给对话。</p>
+<p>在 <b>🤖 会话记录</b>中，点击一行的 <b>⏪ 恢复</b>单元格会打开该会话的轮次。点击一轮：与该轮结束时不同的每个脚本或文本文件
+都会以与现在文件的对比显示（红色的行会被删除，绿色的行会被恢复），之后删除或新建的文件也包括在内；数据文件和图片（.csv、.png ……）
+从不比较。<b>⏪ 恢复这些文件</b>会先确认，再把它们写回；恢复本身也是新的一轮，所以可以撤销。在终端中：
+<code>python -m local.file_history log/&lt;运行文件夹&gt; rounds</code> 和 <code>restore-round &lt;id&gt;</code>。</p>
+<p><b>恢复对话</b>（同一标题）时：你之后自己修改过的文件会先以 diff 形式连同文件夹层级发送给 LLM；它回复
+<code>### This is a modified offline diff acknowledgement</code>，然后继续。你新增或删除的文件不会发送：层级中能看到它们。
+没有修改时，LLM 会被告知继续它的任务。</p>
+
+<h3>4. 小提示</h3>
 <ul>
 <li>告诉 LLM 用什么、不用什么（"只用 numpy"、"不联网"）、结果要多大、如何测试 - 它会严格按任务执行。</li>
 <li>如果回复只描述了修改，运行以 "created or changed no files" 停止，说明 LLM 使用了它自己的工具（代码执行、Canvas、

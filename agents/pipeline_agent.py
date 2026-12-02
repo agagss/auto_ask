@@ -16,6 +16,8 @@ from llm.protocols.protocol_mixin import (APPLY_FIX_PROMPT, CHECKLIST_REMINDER, 
                                           EMPTY_FOLDER_NOTE, EMPTY_FOLDER_STRUCTURE,
                                           NO_CHANGES_PROMPT, UNCHANGED_PROMPT,
                                           reminder_prompt)
+from llm.protocols.resume_protocol import (OFFLINE_ACK_RE, RESUME_CONTINUE_PROMPT,
+                                           resume_prompt)
 
 
 class PipelineAgent(ReplyProtocol):
@@ -133,7 +135,9 @@ class PipelineAgent(ReplyProtocol):
 
     FILE_NOTE = ""     # nothing is added to an answer: only what was asked for
     NO_ENTRY_MESSAGE = ("No script to run was found in the target folder: add an "
-                        "entry point that runs the code, or a ### Test case window.")
+                        "entry point that runs the code, or a ### Test case window if "
+                        "you have finished modifying my code; otherwise keep sending "
+                        "your modifications.")
     ROLLBACK_NOTE = (
         "NOTE: your last change made the checks worse ({now} at attempt {attempt}, "
         "versus {best} at attempt {best_attempt}), so I reverted the whole folder to "
@@ -178,6 +182,9 @@ class PipelineAgent(ReplyProtocol):
         self.last_check: dict | None = None
         self.last_test_results: list[dict] = []
         self._round = 0
+        # The user's Test files of this agent's language, as existing paths: MultiAgent
+        # sets them before every check (see _entries); [] = none listed.
+        self.test_files: list[Path] = []
 
     # Settings live on the bot so changing them there takes effect here.
     @property
@@ -341,10 +348,15 @@ class PipelineAgent(ReplyProtocol):
         first window (parse_external_request), so file content never triggers it.
         A reply with code windows that have no header is not used: the LLM is
         told which windows were wrong and asked to resend, up to FORMAT_RETRIES
-        times ("stop" after that).
+        times ("stop" after that). A reply that only acknowledges the offline
+        changes of a resume notice (is_offline_ack) is answered with
+        RESUME_CONTINUE_PROMPT first, and that answer is used.
         """
         bot = self.bot
         solution = await bot.send_prompt(prompt)
+        if self.is_offline_ack(solution):
+            print("[Pipeline] The LLM acknowledged the offline changes; asking it to go on.")
+            solution = await bot.send_prompt(RESUME_CONTINUE_PROMPT)
         for attempt in range(self.FORMAT_RETRIES + 1):
             solution, still_requesting = await bot.resolve_file_requests(
                 solution, root, max_extra_rounds, self.FILE_NOTE,
@@ -435,10 +447,36 @@ class PipelineAgent(ReplyProtocol):
         Output: list[Path] - files written. self.apply_errors and
         self.unchanged_paths are reset first, so afterwards they hold only
         this reply's parts that were not applied / files it resent verbatim.
+        Every file the reply changes goes into one round group of the session's
+        file history (bot.file_history.begin_group, round = the chat exchange of
+        this reply), each part the moment it is written.
         """
         self.apply_errors = []
         self.unchanged_paths = []
-        return list(apply(solution) or [])
+        history = getattr(self.bot, "file_history", None)
+        if history is None:
+            return list(apply(solution) or [])
+        history.begin_group(getattr(self.bot, "_history_rounds", None), "LLM reply")
+        try:
+            return list(apply(solution) or [])
+        finally:
+            history.end_group()
+
+    @classmethod
+    def is_offline_ack(cls, text: str) -> bool:
+        """
+        Inputs: text (str) - raw LLM reply.
+        Output: bool - True when its first window (or, without windows, its first
+        line) is the acknowledgement of a resume notice's offline diff
+        (resume_protocol.OFFLINE_ACK) and no other window holds a code or test
+        header; the task checklist window is ignored.
+        """
+        rest = cls.split_checklist(text or "")[0]
+        windows = cls.extract_windows(rest)
+        first = windows[0] if windows else rest
+        if not OFFLINE_ACK_RE.match(cls.LEADING_BLANK_LINES_RE.sub("", first)):
+            return False
+        return not any(cls.ANY_HEADER_RE.search(w) for w in windows[1:])
 
     def _needs_nudge(self, written: list[Path]) -> bool:
         """
@@ -657,10 +695,9 @@ class PipelineAgent(ReplyProtocol):
         self.tests_updated is increased by the tests added or rewritten.
         """
         items, refused = self._docker_refused(self.parse_code_reply(solution))
-        skipped = [("", f"window: {line} can't be applied ({reason}), so it was "
-                        "skipped; the other windows were applied. Resend only this "
-                        "part, with its header copied exactly from HEADERS.")
-                   for line, reason in getattr(self, "skipped_windows", [])]
+        skipped = self.skipped_window_errors(
+            "the other windows were applied. Resend only this part, with its header "
+            "in the format below.")
         written = self.apply_items(items, root)           # resets self.apply_errors
         errors = skipped + refused + list(self.apply_errors)
 
@@ -749,12 +786,15 @@ class PipelineAgent(ReplyProtocol):
         Inputs: root (Path) - resolved working folder; with_outlines (bool) -
         put each OUTLINE_EXTS file's declarations under it.
         Output: str - the folder as one drawn tree, without the files and
-        folders of the Ignore list (ignore_rules).
+        folders of the Ignore list (ignore_rules). Its first line is the project
+        folder's own name, marked as the root that never goes into a path (LLMs copy
+        it into their headers: "ai/main.py" for the folder .../ai).
         """
         root_name = root.name or str(root)
         children = self._tree(root, Path("."), self.ignore_rules)
 
-        lines = [root_name]
+        lines = [f"{root_name}  (this is the root folder: never put it in your headers or "
+                 "paths, write only the path after it, e.g. src/main.py)"]
 
         def render(node: dict, prefix: str, rel_dir: Path) -> None:
             """
@@ -977,43 +1017,75 @@ class PipelineAgent(ReplyProtocol):
             label = f"Test program for {r['path']}"
         return f"{label} failed:\n{r['output'][-self.TEST_OUTPUT_CHARS:] or '(no output)'}"
 
+    def _entries(self, root: Path, target_path: Path | None,
+                 tests: dict[str, list[dict]]) -> list[Path]:
+        """
+        Inputs: root (Path); target_path (Path|None) - kept for the callers (MultiAgent
+        passes None: there is no target file any more); tests (dict) - known tests.
+        Output: list[Path] - the programs every check runs, in order: each of
+        self.test_files (the user's Test files of this language, set by MultiAgent)
+        that exists and that this language runs as a program (_find_entry gives that
+        very file back), without duplicates. When none of them can be run, the one
+        program this language finds by itself (_find_entry: main.py / Main.java / ...,
+        else the shallowest file with a main), as before. [] when there is none at all.
+        """
+        found: list[Path] = []
+        for path in self.test_files:
+            try:
+                if (path.is_file() and path not in found
+                        and self._find_entry(root, path, tests) == path):
+                    found.append(path)
+            except Exception as e:
+                print(f"[Pipeline] Test file {self._rel(path, root)} skipped: {e}")
+        if found:
+            return found
+        entry = self._find_entry(root, target_path, tests)
+        return [entry] if entry is not None else []
+
     def _check_project(self, root: Path, target_path: Path | None,
                        tests: dict[str, list[dict]], timeout: int):
         """
         Inputs: root (Path); target_path (Path|None); tests (dict) - known test
         programs; timeout (int, sec).
-        Output: (ok, error_text). The entry point (if any) must run cleanly,
-        then every test program must pass, then the project's own test suite
-        (if any, and unless bot.run_project_tests is False). With tests but no
-        entry point (a library), only the tests are run.
-        Side effect: self.last_check = {"entry_failed", "failed_ids",
-        "suite_failed"}, used to tell whether an attempt got better or worse.
+        Output: (ok, error_text). First every test program the LLM sent must pass,
+        then every Test file (_entries: the user's Test files of this language, or
+        the program it finds by itself) must run cleanly (exit code 0), then the
+        project's own test suite (if any, and unless bot.run_project_tests is False).
+        A failure does not stop the rest: everything is run and every failure is
+        reported, a Test file's error headed "Test file `<path>` failed:" (a single
+        failure is sent as it is). With tests but no Test file (a library), only the
+        tests are run.
+        Side effect: self.last_check = {"entry_failed" (a Test file failed),
+        "failed_ids", "suite_failed"}, used to tell whether an attempt got better or
+        worse.
         """
         check = {"entry_failed": False, "failed_ids": set(), "suite_failed": False}
         self.last_check = check
 
-        entry = self._find_entry(root, target_path, tests)
-        if entry is None and not tests:
+        entries = self._entries(root, target_path, tests)
+        if not entries and not tests:
             print(f"\n[Pipeline] {self.NO_ENTRY_MESSAGE}")
             check["entry_failed"] = True
             return False, self.NO_ENTRY_MESSAGE
 
         self._prepare(root)
-        if entry is not None:
-            print(f"\n[Pipeline] Running {self._rel(entry, root)} ...")
-            ok, _, error_text = self._execute(entry, root, timeout)
-            if not ok:
-                check["entry_failed"] = True
-                return False, error_text
-        else:
-            print("\n[Pipeline] No entry point; running the test programs only.")
-
         errors = []
         if tests:
             bad = [r for r in self.run_tests(tests, root, timeout) if not r["passed"]]
             check["failed_ids"] = {r["id"] for r in bad if r.get("id") is not None}
             if bad:
                 errors.append("\n\n".join(self._test_failure_text(r) for r in bad))
+
+        if not entries:
+            print("\n[Pipeline] No test file to run; the test programs were the check.")
+        entry_errors = []
+        for entry in entries:
+            rel = self._rel(entry, root)
+            print(f"\n[Pipeline] Running test file {rel} ...")
+            ok, _, error_text = self._execute(entry, root, timeout)
+            if not ok:
+                check["entry_failed"] = True
+                entry_errors.append((rel, error_text or "(no output)"))
 
         if getattr(self.bot, "run_project_tests", True):
             passed, output = self._run_project_suite(root, timeout)
@@ -1022,6 +1094,9 @@ class PipelineAgent(ReplyProtocol):
                 errors.append("The project's own test suite failed:\n"
                               + (output or "(no output)"))
 
+        if len(entry_errors) == 1 and not errors:
+            return False, entry_errors[0][1]      # one failure: its own text, unchanged
+        errors[:0] = [f"Test file `{rel}` failed:\n{text}" for rel, text in entry_errors]
         if errors:
             return False, "\n\n".join(errors)
         return True, ""
@@ -1109,7 +1184,7 @@ class PipelineAgent(ReplyProtocol):
     def _score_text(score: tuple[int, int]) -> str:
         """Inputs: score (tuple) from _score(). Output: str - e.g. "2 failing check(s)"."""
         if score[0]:
-            return "the entry point failed"
+            return "a test file (or the build) failed"
         return f"{score[1]} failing check(s)" if score[1] else "everything passing"
 
     # ------------------------------------------------------------------
@@ -1347,6 +1422,119 @@ class PipelineAgent(ReplyProtocol):
         bot.folder_hierarchy_provider = folder
         bot.task_list_provider = task_list
 
+    def _history(self, root: Path):
+        """
+        Inputs: root (Path) - the run's project folder.
+        Output: FileHistory|None - the session's file history (bot.file_history) with
+        its project folder set to root, so the copies of every round are kept by their
+        path inside it; None when the bot has none. Errors are printed, never raised.
+        """
+        history = getattr(self.bot, "file_history", None)
+        if history is not None:
+            try:
+                history.set_root(root)
+            except Exception as e:
+                print(f"[History] Could not set the project folder: {e}")
+        return history
+
+    def _visible_files(self, root: Path) -> list[Path]:
+        """
+        Inputs: root (Path) - the project folder.
+        Output: list[Path] - every file the LLM can see there (the Ignore and Include
+        lists applied: ignore_rules), sorted; [] when the folder does not exist.
+        """
+        if not root.is_dir():
+            return []
+        return sorted(root / rel for rel in self.ignore_rules.iter_files(root)
+                      if (root / rel).is_file())
+
+    @staticmethod
+    def _task_key(text: str | None) -> str:
+        """
+        Inputs: text (str|None) - a task text.
+        Output: str - the text with every run of whitespace made one space and the ends
+        trimmed, so line-ending or indentation changes alone do not count as a new task.
+        """
+        return " ".join((text or "").split())
+
+    def _previous_task(self, history) -> str:
+        """
+        Inputs: history (FileHistory|None) - the session's file history (it holds the
+        task adopted from the chat's earlier session, if any).
+        Output: str - the task text this resumed chat was last given: the file
+        history's session task, else bot.previous_task_text() (meta.json
+        "last_task_text" of the chat's earlier session, or the resume token's); "" when
+        neither knows it. Never raises.
+        """
+        old = (getattr(history, "session_task", None) or "").strip()
+        if old:
+            return old
+        lookup = getattr(self.bot, "previous_task_text", None)
+        try:
+            return ((lookup() if callable(lookup) else None) or "").strip()
+        except Exception as e:
+            print(f"[Pipeline] Could not read the chat's last task: {e}")
+            return ""
+
+    def _first_prompt(self, task: str, root: Path, task_prompt) -> str:
+        """
+        Inputs: task (str); root (Path) - the project folder; task_prompt (callable) -
+        () -> the usual first task message (make_prompt(first=True)).
+        Output: str - the run's first message. A new chat gets the task message. A
+        resumed chat (bot.resumed) gets the resume notice instead
+        (resume_protocol.resume_prompt): every script / text file changed since the chat
+        was left, as a diff against the baseline its earlier session kept
+        (FileHistory.offline_changes), the folder hierarchy and the acknowledgement to
+        reply with - or "no file has changed, keep doing your task"; plus the task when
+        it differs from the chat's earlier one (_previous_task; whitespace-only changes
+        do not count, _task_key). Files added or deleted offline are not sent (the
+        folder hierarchy shows them). Afterwards the baseline
+        (FileHistory.snapshot_tree) and the session task are set to now, and the task
+        is recorded as the chat's last task (bot.remember_task_text: meta.json
+        "last_task_text" and the resume token). History errors are printed and never
+        stop the run.
+        """
+        bot = self.bot
+        history = getattr(bot, "file_history", None)
+        if not getattr(bot, "resumed", False) or history is None:
+            prompt = task_prompt()
+        else:
+            try:
+                changes = history.offline_changes(root, self._visible_files(root))
+            except Exception as e:
+                print(f"[History] Could not compare the files with the last session: {e}")
+                changes = {}
+            old_task = self._previous_task(history)
+            changed = bool(old_task) and self._task_key(old_task) != self._task_key(task)
+            new_task = task if changed else None
+            if changed:
+                print("[Pipeline] The task text differs from this chat's last task; "
+                      "sending the new task with the resume notice.")
+            elif not old_task:
+                print("[Pipeline] This chat's last task is not known; the task is not "
+                      "compared.")
+            provider = getattr(bot, "folder_hierarchy_provider", None)
+            folder = provider() if callable(provider) else ""
+            prompt, needs_ack = resume_prompt(changes, folder, new_task)
+            print(f"[Pipeline] Resumed chat: {len(changes.get('modified') or [])} file(s) "
+                  f"changed offline, sent as a diff ({len(changes.get('binary') or [])} "
+                  f"other changed, {len(changes.get('new') or [])} new and "
+                  f"{len(changes.get('deleted') or [])} deleted file(s) not sent)"
+                  + ("; asking for the acknowledgement." if needs_ack else "."))
+        if history is not None:
+            try:
+                history.snapshot_tree(root, self._visible_files(root))
+                history.set_session_task(task)
+            except Exception as e:
+                print(f"[History] Could not record the files of this run: {e}")
+        remember = getattr(bot, "remember_task_text", None)
+        if callable(remember):
+            try:
+                remember(task)
+            except Exception as e:
+                print(f"[Log] Could not record the chat's task: {e}")
+        return prompt
+
     async def _run_check_loop(
         self,
         task: str,
@@ -1522,15 +1710,17 @@ class PipelineAgent(ReplyProtocol):
             ledger.add_acceptance(acceptance_tests if acceptance_tests is not None
                                   else getattr(bot, "acceptance_tests", None))
             self._install_need_providers(task, root)
+            self._history(root)
             progress("starting the chat")
             await self._start_session(root.name, resume_url)
             self.git = self._init_checkpoints(root)
 
-            # ---- step 1: task -> files -----------------------------------
+            # ---- step 1: task -> files (a resumed chat: the resume notice) ---
+            first_prompt = self._first_prompt(task, root, lambda: make_prompt(first=True))
             progress("sending the task to the LLM")
             print("\n[Pipeline] Sending the task to the LLM...")
             status, written = await self._ask_apply(
-                make_prompt(first=True), "Querying LLM...", root, max_extra_rounds, apply)
+                first_prompt, "Querying LLM...", root, max_extra_rounds, apply)
             last_status = status
             if status == "stop":
                 return finish(False, self.stop_reason or "The pipeline stopped "
@@ -1729,6 +1919,7 @@ class PipelineAgent(ReplyProtocol):
                 print(f"[Log] Could not record progress: {e}")
 
         try:
+            self._history(search_root)
             progress("starting the chat")
             await self._start_session(title, resume_url)
 
