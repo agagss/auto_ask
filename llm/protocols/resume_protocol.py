@@ -85,6 +85,26 @@ ACK_REQUEST = (
 
 TASK_CHANGED_NOTE = "The task of this chat has changed; this is the task now:"
 
+# Requests left unanswered when the chat was left (ChatSession.pending_requests): they
+# are answered right after the notice (or after the acknowledgement).
+PENDING_NOTE = (
+    "Before this chat was left you asked for files you never got: {names}. They follow "
+    "now, read from disk as they are now (a part that no longer exists is named).\n"
+)
+WHOLE_CHANGED_NOTE = (
+    "These files you had asked for were changed offline since your last reply: {names}. "
+    "They are sent in full below, as they are now; take them as their current content.\n"
+)
+
+
+def pending_note(pending) -> str:
+    """
+    Inputs: pending (Iterable[str]) - files asked for and never sent (relative paths).
+    Output: str - PENDING_NOTE naming them; "" for none.
+    """
+    names = ", ".join(f"`{p}`" for p in pending)
+    return PENDING_NOTE.format(names=names) if names else ""
+
 
 def offline_diff(rel: str, old: str, new: str) -> str:
     """
@@ -115,26 +135,46 @@ def _fence(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-def resume_prompt(changes: dict, folder: str, task: str | None = None) -> tuple[str, bool]:
+def resume_prompt(changes: dict, folder: str, task: str | None = None,
+                  pending=(), whole=(), replay: str = "") -> tuple[str, bool]:
     """
     Inputs: changes (dict) - FileHistory.offline_changes() result ({"modified": [{"rel",
     "old", "new"}], "binary", "new", "deleted"}); folder (str) - the folder tree now;
-    task (str|None) - the task, given only when it differs from the chat's earlier one.
-    Output: (prompt, needs_ack) - the resume notice. With modified script / text files:
+    task (str|None) - the task, given only when it differs from the chat's earlier one;
+    pending (Iterable[str]) - files the LLM asked for and never got (sent right after
+    this notice, or after the acknowledgement); whole (Iterable[str]) - those of them
+    that changed offline: the caller took them out of changes, they are sent in full;
+    replay (str) - what applying the chat's unapplied last reply did (PipelineAgent.
+    _replay_last_reply), put right after RESUME_NOTICE ("" = nothing).
+    Output: (prompt, needs_ack) - the resume notice. With modified, other changed or
+    deleted files:
     RESUME_NOTICE, CHANGED_NOTE, "### This is my offline diff:" with every diff in one
     ```diff window (a diff over DIFF_FILE_MAX_CHARS, or past DIFF_TOTAL_MAX_CHARS, is
-    replaced by a note naming the file), the other changed files by name, "### This is my
-    folder hierarchy:" and ACK_REQUEST - needs_ack True. Otherwise RESUME_NOTICE and
-    NO_CHANGE_NOTE - needs_ack False. A changed task is added as "### This is my session
-    task:" in both.
+    replaced by a note naming the file), the other changed and the deleted files by name
+    (the caller passes only files the LLM has seen; the whole ones
+    as "sent in full after your acknowledgement"), "### This is my folder hierarchy:" and
+    ACK_REQUEST - needs_ack True. Otherwise RESUME_NOTICE, then WHOLE_CHANGED_NOTE when
+    whole files changed, else NO_CHANGE_NOTE, and PENDING_NOTE when files are pending -
+    needs_ack False (the pending files follow in the same message). A changed task is
+    added as "### This is my session task:" in both.
     """
     task_block = (f"### This is my session task:\n{TASK_CHANGED_NOTE}\n{task.strip()}"
                   if task and task.strip() else "")
+    pending, whole = list(pending or []), list(whole or [])
     modified = list(changes.get("modified") or [])
-    if not modified:
-        parts = [RESUME_NOTICE, NO_CHANGE_NOTE.rstrip("\n")]
+    if not (modified or changes.get("binary") or changes.get("deleted")):
+        parts = [RESUME_NOTICE]
+        if replay:
+            parts.append(replay.rstrip("\n"))
         if task_block:
-            parts.insert(1, task_block)
+            parts.append(task_block)
+        if whole:
+            parts.append(WHOLE_CHANGED_NOTE.format(
+                names=", ".join(f"`{w}`" for w in whole)).rstrip("\n"))
+        else:
+            parts.append(NO_CHANGE_NOTE.rstrip("\n"))
+        if pending:
+            parts.append(pending_note(pending).rstrip("\n"))
         return "\n\n".join(parts) + "\n", False
 
     diffs, notes, used = [], [], 0
@@ -148,9 +188,15 @@ def resume_prompt(changes: dict, folder: str, task: str | None = None) -> tuple[
         used += len(diff)
     for rel in changes.get("binary") or []:
         notes.append(f"- {rel}: changed offline (not a text file, no diff)")
+    for rel in changes.get("deleted") or []:
+        notes.append(f"- {rel}: deleted offline")
+    for rel in whole:
+        notes.append(f"- {rel}: changed offline; you had asked for it, so it is sent in "
+                     "full after your acknowledgement")
 
     body = "".join(diffs)
-    parts = [RESUME_NOTICE, CHANGED_NOTE.rstrip("\n")]
+    parts = [RESUME_NOTICE, *([replay.rstrip("\n")] if replay else []),
+             CHANGED_NOTE.rstrip("\n")]
     if body:
         fence = _fence(body)
         parts.append(f"{OFFLINE_DIFF}\n{fence}diff\n{body}{fence}")

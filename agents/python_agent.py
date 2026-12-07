@@ -263,7 +263,9 @@ class PythonAgent(PipelineAgent):
         Inputs: root (Path); timeout (int, sec) - cap for the whole suite.
         Output: (passed, output). Runs `python -m pytest -q -x` in root when
         the project has test_*.py / *_test.py files (pytest is installed into
-        the venv first with the local venv; the Docker image always has it).
+        the venv first with the local venv; the Docker image always has it). With an
+        Include list, pytest is given only the included test files; without one it
+        finds the tests under root itself.
         passed is None - nothing to run - when there are no such files, pytest
         collects no tests, or pytest is not available (not installable / not
         allowlisted); output is the tail of pytest's report on failure.
@@ -279,7 +281,13 @@ class PythonAgent(PipelineAgent):
 
         print(f"\n[Pipeline] Running the project's test suite "
               f"({len(files)} file(s)) with pytest ...")
-        cmd = [self._python(root), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]
+        # pytest finds the tests itself, so the Ignore list is passed on to it. It
+        # knows nothing of the Include list: then the included test files are named,
+        # or it would search the whole root (other projects lying in it too).
+        only = ([self._rel(p, root) for p in files]
+                if self.ignore_rules.include is not None else [])
+        cmd = [self._python(root), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+               *(f"--ignore={rel}" for rel in self._ignored_paths(root)), *only]
         try:
             proc = subprocess.run(
                 cmd,

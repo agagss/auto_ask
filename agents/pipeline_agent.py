@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import os
 import re
 import shlex
@@ -9,7 +8,6 @@ from pathlib import Path
 
 from agents.test_ledger import TestLedger
 from local import docker_env, safe_run
-from local.checkpoints import ShadowGit
 from local.ignore_rules import IgnoreRules
 from local.reply_protocol import ReplyProtocol
 from llm.protocols.protocol_mixin import (APPLY_FIX_PROMPT, CHECKLIST_REMINDER, CODE_HEADER_RE,
@@ -17,7 +15,7 @@ from llm.protocols.protocol_mixin import (APPLY_FIX_PROMPT, CHECKLIST_REMINDER, 
                                           NO_CHANGES_PROMPT, UNCHANGED_PROMPT,
                                           reminder_prompt)
 from llm.protocols.resume_protocol import (OFFLINE_ACK_RE, RESUME_CONTINUE_PROMPT,
-                                           resume_prompt)
+                                           pending_note, resume_prompt)
 
 
 class PipelineAgent(ReplyProtocol):
@@ -35,7 +33,7 @@ class PipelineAgent(ReplyProtocol):
     or override _check_project(). The common flow is _run_check_loop():
 
         prompt -> apply reply -> (resend parts that were not applied)
-               -> check -> snapshot -> (roll back if worse) -> next prompt
+               -> check -> next prompt
 
     Applying: a part that cannot be applied (declaration not found, missing
     file, or an edit that would break the file's syntax) is reported back to
@@ -72,10 +70,9 @@ class PipelineAgent(ReplyProtocol):
     A project's own test suite is run too (_run_project_suite; Python: pytest)
     unless bot.run_project_tests is False.
 
-    Checkpoints: the folder is committed to a shadow git repo (see ShadowGit)
-    before the first change and after every check. An attempt that makes the
-    checks worse is rolled back to the best attempt so far; a failed run ends
-    on the best attempt.
+    Attempts: every round goes on from the folder as the last reply left it,
+    even when the checks got worse; nothing is ever rolled back (every version
+    of every changed file is in the session's file history).
 
     Done: the run succeeds only when the check passes AND every item of the
     LLM's task checklist (`### This is current task_checklist.json`, kept by
@@ -104,8 +101,6 @@ class PipelineAgent(ReplyProtocol):
     FORMAT_RETRIES = 3         # short protocol reminders for a reply that cannot be resolved
     APPLY_RETRIES = 2          # resend requests for parts that could not be applied
     EMPTY_RETRIES = 2          # ask again when a reply changed nothing (e.g. only the checklist)
-    CHECKPOINTS = True         # shadow-git snapshots + rollback (needs git on PATH)
-    RESTORE_BEST_ON_FAIL = True
     CHECKLIST_MARK = "task_checklist.json"   # prompts asking for the checklist contain this
     SKIP_DIRS = {".git", ".idea", ".vscode", "__pycache__", "node_modules", TEST_DIR}
 
@@ -123,8 +118,7 @@ class PipelineAgent(ReplyProtocol):
     # Output of a check that failed because the language's toolchain itself could not
     # start (no project code ran), e.g. the .NET CLI's NuGet-Migrations mutex: set per
     # agent (compiled regexes). Such a check stops the run with ENV_FAILURE_NOTE - the
-    # LLM cannot fix it (it can only ask for an external action) - and the folder is
-    # NOT rolled back, since the code was never checked.
+    # LLM cannot fix it (it can only ask for an external action).
     ENV_FAILURE_PATTERNS: tuple = ()
     ENV_FAILURE_NOTE = (
         "Environment problem: the {name} toolchain crashed before any project code ran, "
@@ -138,13 +132,6 @@ class PipelineAgent(ReplyProtocol):
                         "entry point that runs the code, or a ### Test case window if "
                         "you have finished modifying my code; otherwise keep sending "
                         "your modifications.")
-    ROLLBACK_NOTE = (
-        "NOTE: your last change made the checks worse ({now} at attempt {attempt}, "
-        "versus {best} at attempt {best_attempt}), so I reverted the whole folder to "
-        "its state after attempt {best_attempt}. The structure and code in this "
-        "message show that state, and the error at the top (if any) is from it. The reverted "
-        "attempt failed with:\n{reverted}\nTry a different fix."
-    )
 
     def __init_subclass__(cls, **kwargs):
         """
@@ -172,19 +159,30 @@ class PipelineAgent(ReplyProtocol):
         self.bot = bot
         self.base_dir = base_dir
         self.stop_reason = ""      # why the last _ask/_ask_apply returned "stop"
+        self.stop_final = False    # that "stop" was the user's own (skip): the run ends
         self.tests_updated = 0     # tests added/rewritten by the last _ask_apply
         self.apply_errors: list[tuple[str, str]] = []        # (file, reason) not applied
         self.unchanged_paths: list[str] = []                 # files the last reply resent verbatim
         self.pending_apply_notes: list[tuple[str, str]] = []  # still not applied after retries
         self.checklist = None      # the run's TaskChecklist (bot.new_checklist(), llm_session.py)
         self.checklist_note = ""   # reminder sent with the next prompt
-        self.git: ShadowGit | None = None
         self.last_check: dict | None = None
         self.last_test_results: list[dict] = []
         self._round = 0
         # The user's Test files of this agent's language, as existing paths: MultiAgent
         # sets them before every check (see _entries); [] = none listed.
         self.test_files: list[Path] = []
+        # The project folder of this agent's own run (None for MultiAgent's
+        # sub-agents, whose base_dir is that folder).
+        self.run_root: Path | None = None
+        # A resumed chat's requests left unanswered (_first_prompt), answered with the
+        # first prompt by _ask: (request, whole files, needs_ack) or None.
+        self._resume_pending: tuple | None = None
+        # While a resumed chat's unapplied last reply is applied again
+        # (_replay_last_reply): the project folder, so parse_code_reply leaves out the
+        # parts already in place (_unapplied_items); None otherwise.
+        self._replay_root: Path | None = None
+        self._replay_done = 0                  # parts left out that way
 
     # Settings live on the bot so changing them there takes effect here.
     @property
@@ -251,18 +249,87 @@ class PipelineAgent(ReplyProtocol):
         Output: IgnoreRules - what this run never lists, scans or checkpoints:
         bot.context_exclude (the GUI's Ignore list, set by
         bot.run(exclude=...)) when it is not None, else SKIP_DIRS. The test
-        folder TEST_DIR is always in it. bot.context_include (the GUI's Include
-        list, set by bot.run(include=...)) narrows what is listed and scanned
-        (file tree, project files); checkpoints use only the Ignore part. Read
-        again on every call, so a change on the bot takes effect at once.
+        folder TEST_DIR and the run logs inside the project (_log_entries) are
+        always in it. bot.context_include (the GUI's Include list, set by
+        bot.run(include=...)) narrows what is listed and scanned (file tree,
+        project files). Read again on every call, so a change on the bot takes
+        effect at once.
         """
         custom = getattr(self.bot, "context_exclude", None)
         entries = self.SKIP_DIRS if custom is None else custom
-        return IgnoreRules([*entries, self.TEST_DIR],
+        return IgnoreRules([*entries, self.TEST_DIR, *self._log_entries()],
                            include=getattr(self.bot, "context_include", None) or ())
 
+    def _log_entries(self) -> list[str]:
+        """
+        Inputs: none.
+        Output: list[str] - Ignore entries ("/<path>", relative to the project
+        folder) for run logs lying inside it: this console's log folder
+        (bot.log_root), and a top-level log/ holding run folders - chat title folders
+        log/<title>/ (meta.json + history.jsonl, or <YYYYMMDD_HHMMSS>.../
+        session_meta.json in them) or older ones (log/<YYYYMMDD_HHMMSS>.../meta.json or
+        file_history/). Those hold copies of project files, which must never be
+        listed, scanned or tested. [] when there are none; any other log folder is
+        left alone.
+        """
+        root = Path(self.run_root or self.base_dir).resolve()
+        found = []
+        log_root = getattr(self.bot, "log_root", None)
+        if log_root:
+            try:
+                rel = Path(log_root).resolve().relative_to(root).as_posix()
+            except ValueError:
+                rel = "."
+            if rel != ".":
+                found.append("/" + rel)
+        def is_run(folder: Path) -> bool:
+            """Inputs: folder (Path). Output: bool - it is a session's log folder."""
+            return bool(re.match(r"\d{8}_\d{6}", folder.name)) and (
+                (folder / "meta.json").is_file() or (folder / "session_meta.json").is_file()
+                or (folder / "file_history").is_dir())
+
+        def is_title(folder: Path) -> bool:
+            """Inputs: folder (Path). Output: bool - it is a chat title's log folder."""
+            if (folder / "meta.json").is_file() and (folder / "history.jsonl").is_file():
+                return True
+            return folder.is_dir() and any(sub.is_dir() and is_run(sub)
+                                           for sub in folder.iterdir())
+
+        try:
+            if any(is_run(run) or is_title(run) for run in (root / "log").iterdir()):
+                found.append("/log")
+        except OSError:
+            pass
+        return list(dict.fromkeys(found))
+
+    def _ignored_paths(self, root: Path) -> list[str]:
+        """
+        Inputs: root (Path) - resolved working folder.
+        Output: list[str] - the existing folders and .py files under root that the
+        Ignore list (ignore_rules) matches, relative to root, for tools that do
+        their own file discovery (pytest). Ignored folders are not entered.
+        """
+        rules = self.ignore_rules
+        out = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel_dir = Path(dirpath).relative_to(root)
+            keep = []
+            for name in sorted(dirnames):
+                if not rules.match_rel(rel_dir / name):
+                    keep.append(name)
+                elif name != "__pycache__":
+                    out.append((rel_dir / name).as_posix())
+            dirnames[:] = keep
+            out += [(rel_dir / name).as_posix() for name in sorted(filenames)
+                    if name.endswith(".py") and rules.match_rel(rel_dir / name)]
+        return out
+
     def _session_dir(self) -> Path:
-        """Inputs: none. Output: Path - log/<chat_start_time>/ (where meta.json lives)."""
+        """
+        Inputs: none.
+        Output: Path - the session's log folder, log/<chat title>/<time>_<task>/ (where
+        session_meta.json lives).
+        """
         return Path(getattr(self.bot, "session_dir", None) or self.bot.log_dir)
 
     # ------------------------------------------------------------------
@@ -351,12 +418,34 @@ class PipelineAgent(ReplyProtocol):
         times ("stop" after that). A reply that only acknowledges the offline
         changes of a resume notice (is_offline_ack) is answered with
         RESUME_CONTINUE_PROMPT first, and that answer is used.
+        A resumed chat's requests left unanswered (self._resume_pending, set by
+        _first_prompt) are answered once, with the files read now
+        (bot.send_pending_files): in the same message as a notice that needs no
+        acknowledgement, else together with RESUME_CONTINUE_PROMPT after the
+        acknowledgement. A reply that does not acknowledge leaves them unsent (they stay
+        "asked"; the LLM can ask again).
         """
         bot = self.bot
-        solution = await bot.send_prompt(prompt)
+        pending, self._resume_pending = self._resume_pending, None
+        if pending and not pending[2]:
+            print(f"[Pipeline] Sending {len(pending[0])} file(s) asked for before the chat "
+                  "was left, with the resume notice.")
+            solution = await bot.send_pending_files(pending[0], root, prompt, pending[1])
+        else:
+            solution = await bot.send_prompt(prompt)
         if self.is_offline_ack(solution):
             print("[Pipeline] The LLM acknowledged the offline changes; asking it to go on.")
-            solution = await bot.send_prompt(RESUME_CONTINUE_PROMPT)
+            if pending:
+                print(f"[Pipeline] Sending {len(pending[0])} file(s) asked for before the "
+                      "chat was left.")
+                solution = await bot.send_pending_files(
+                    pending[0], root, RESUME_CONTINUE_PROMPT + "\n" + pending_note(pending[0]),
+                    pending[1])
+            else:
+                solution = await bot.send_prompt(RESUME_CONTINUE_PROMPT)
+        elif pending and pending[2]:
+            print("[Pipeline] The resume notice was not acknowledged; the files asked for "
+                  "before the chat was left are not sent (the LLM can ask again).")
         for attempt in range(self.FORMAT_RETRIES + 1):
             solution, still_requesting = await bot.resolve_file_requests(
                 solution, root, max_extra_rounds, self.FILE_NOTE,
@@ -367,8 +456,11 @@ class PipelineAgent(ReplyProtocol):
                 return solution, "finished"
             if still_requesting:
                 print("[Pipeline] Additional-file request limit reached. Stopping.")
-                self.stop_reason = (f"Additional-file request limit reached "
-                                    f"({max_extra_rounds} rounds).")
+                self.stop_reason = (
+                    "Additional-file request limit reached (safety cap in a row: "
+                    f"{bot.MAX_FILE_REQUEST_ROUNDS} file requests, "
+                    f"{bot.MAX_PARTIAL_ROUNDS} follow-ups after partial answers or "
+                    f"{bot.MAX_TABLE_QUERIES} table queries).")
                 return solution, "stop"
 
             # A reply that cannot be resolved (no usable header, an unknown ### I need
@@ -395,6 +487,7 @@ class PipelineAgent(ReplyProtocol):
                 print("[Pipeline] External action skipped; stopping.")
                 self.stop_reason = (f"External action skipped by the user.\n"
                                     f"Problem: {problem}\nAction: {action}")
+                self.stop_final = True
                 return solution, "stop"
             print("[Pipeline] External action done.")
             return solution, "rerun"
@@ -440,27 +533,65 @@ class PipelineAgent(ReplyProtocol):
             print(f"\n{'=' * 20} LLM Solution ({label}) {'=' * 20}\n"
                   f"{solution}\n{'=' * 65}")
 
-    def _apply_reply(self, apply, solution: str) -> list[Path]:
+    def _apply_reply(self, apply, solution: str, merge: bool = True) -> list[Path]:
         """
         Inputs: apply (callable) - takes the reply text, returns files written;
-        solution (str).
+        solution (str); merge (bool) - add what the code windows sent during this
+        round's file transfer wrote / could not apply (_apply_part_reply).
         Output: list[Path] - files written. self.apply_errors and
         self.unchanged_paths are reset first, so afterwards they hold only
-        this reply's parts that were not applied / files it resent verbatim.
+        this reply's parts that were not applied / files it resent verbatim
+        (with merge, the transfer's parts that were not applied first).
         Every file the reply changes goes into one round group of the session's
         file history (bot.file_history.begin_group, round = the chat exchange of
-        this reply), each part the moment it is written.
+        this reply), each part the moment it is written; then the session's send
+        records follow the change (bot.note_files_changed), so a changed hierarchy or
+        part is sent anew when the LLM asks for it again.
         """
         self.apply_errors = []
         self.unchanged_paths = []
         history = getattr(self.bot, "file_history", None)
-        if history is None:
-            return list(apply(solution) or [])
-        history.begin_group(getattr(self.bot, "_history_rounds", None), "LLM reply")
+        written: list[Path] = []
+        if history is not None:
+            history.begin_group(getattr(self.bot, "_history_rounds", None), "LLM reply")
         try:
-            return list(apply(solution) or [])
+            written = list(apply(solution) or [])
+            mark = getattr(self.bot, "mark_reply_applied", None)
+            if callable(mark):                 # a resumed chat does not apply it again
+                mark()
         finally:
-            history.end_group()
+            if history is not None:
+                history.end_group()
+            note = getattr(self.bot, "note_files_changed", None)
+            if callable(note) and written:
+                note(written)
+        if merge:
+            early = list(getattr(self, "_part_written", None) or [])
+            written = early + [p for p in written if p not in early]
+            self.apply_errors = list(getattr(self, "_part_errors", None) or []) + self.apply_errors
+            self._part_written, self._part_errors = [], []
+        return written
+
+    def _apply_part_reply(self, apply, reply: str) -> list[Path]:
+        """
+        Inputs: apply (callable) - as _apply_reply; reply (str) - the LLM's answer to
+        a message that said more files follow, which holds code windows anyway.
+        Output: list[Path] - files it wrote. Its task checklist (if any) is taken and
+        its code windows are applied now (_apply_reply without merge); what it wrote
+        and what could not be applied are kept (self._part_written /
+        self._part_errors) and added to this round's reply when that is applied.
+        Called by the session (bot.part_reply_handler, set in _ask_apply).
+        """
+        if self.split_checklist(reply or "")[1] is not None:
+            self._take_checklist(reply)
+        self._print_solution("sent while files were still coming", reply)
+        written = self._apply_reply(apply, reply, merge=False)
+        done = list(getattr(self, "_part_written", None) or [])
+        self._part_written = done + [p for p in written if p not in done]
+        self._part_errors = list(getattr(self, "_part_errors", None) or []) + list(self.apply_errors)
+        print(f"[Pipeline] Applied a reply sent during the file transfer: "
+              f"{len(written)} file(s) written, {len(self.apply_errors)} part(s) not applied.")
+        return written
 
     @classmethod
     def is_offline_ack(cls, text: str) -> bool:
@@ -477,6 +608,154 @@ class PipelineAgent(ReplyProtocol):
         if not OFFLINE_ACK_RE.match(cls.LEADING_BLANK_LINES_RE.sub("", first)):
             return False
         return not any(cls.ANY_HEADER_RE.search(w) for w in windows[1:])
+
+    # ------------------------------------------------------------------
+    # Resume: the last reply that was never applied
+    # ------------------------------------------------------------------
+    REPLAY_NOTE = (
+        "Your last reply before this chat was left had not been applied yet; it was "
+        "applied now: {written} file(s) changed, {done} part(s) were already in place "
+        "(left out)."
+    )
+    REPLAY_ERRORS_NOTE = (
+        "These parts of that reply could NOT be applied (the files may have been "
+        "changed, moved or deleted meanwhile); send them again if they are still needed:"
+    )
+
+    def parse_code_reply(self, text: str) -> list[dict]:
+        """
+        Inputs: text (str) - an LLM reply.
+        Output: list[dict] - ReplyProtocol.parse_code_reply's items; while a resumed
+        chat's last reply is applied again (self._replay_root set), without the parts
+        already in place (_unapplied_items).
+        """
+        items = super().parse_code_reply(text)
+        if self._replay_root is not None:
+            items = self._unapplied_items(items, self._replay_root)
+        return items
+
+    @staticmethod
+    def _norm_text(text: str) -> str:
+        """
+        Inputs: text (str).
+        Output: str - its non-blank lines, each stripped, joined by newlines (so a part
+        is found in a file whatever its indentation).
+        """
+        return "\n".join(l.strip() for l in (text or "").splitlines() if l.strip())
+
+    def _unapplied_items(self, items: list[dict], root: Path) -> list[dict]:
+        """
+        Inputs: items (list[dict]) - parse_code_reply items of a reply applied again;
+        root (Path) - the project folder.
+        Output: list[dict] - the items still to apply; the others (counted in
+        self._replay_done) are already in place:
+          * a whole file (newfile / modified without %%%) whose file already holds it;
+          * an added part whose text is already in its file;
+          * a deleted part whose declaration is no longer there;
+          * a modified part whose declaration is not found but whose new text is
+            already in the file (it renamed the declaration);
+          * a file / folder deletion of something that no longer exists;
+          * a move whose old file is gone and whose new one exists.
+        Everything else is kept, so it is applied, or reported when it cannot be (a
+        file changed, moved or deleted by hand meanwhile). Tests are always kept (each
+        run starts a new test ledger).
+        """
+        keep = []
+        for it in items:
+            try:
+                done = self._item_in_place(it, root)
+            except Exception as e:             # cannot tell: apply it (errors are reported)
+                print(f"[Resume] Could not check a part of the last reply: {e}")
+                done = False
+            if done:
+                self._replay_done += 1
+                label = it.get("path") or f"{it.get('src')} -> {it.get('dst')}"
+                print(f"[Resume] Already in place, left out: {it.get('kind')} "
+                      f"{it.get('op') or ''} {label}".replace("  ", " "))
+            else:
+                keep.append(it)
+        return keep
+
+    def _item_in_place(self, it: dict, root: Path) -> bool:
+        """
+        Inputs: it (dict) - one parse_code_reply item; root (Path) - the project folder.
+        Output: bool - its change is already in the folder (see _unapplied_items).
+        Raises ValueError for a path outside the folder.
+        """
+        kind = it.get("kind")
+        if kind in ("delete", "delete_folder"):
+            return not self._resolve(it["path"], root).exists()
+        if kind == "move":
+            return (not self._resolve(it["src"], root).exists()
+                    and self._resolve(it["dst"], root).exists())
+        if kind != "code":
+            return False
+        path = self._resolve(it["path"], root)
+        if not path.is_file():
+            return it.get("op") == "deleted"
+        text = path.read_text(encoding="utf-8", errors="replace")
+        op, hier = it.get("op"), it.get("hier")
+        if op == "newfile" or (op == "modified" and hier is None):
+            return "".join(self.as_lines(it["body"])) == text
+        body = self._norm_text(it.get("body", ""))
+        if op == "added":
+            return bool(body) and body in self._norm_text(text)
+        node = self.locate_node(path, text.splitlines(keepends=True), hier or [])
+        if op == "deleted":
+            return node is None
+        return node is None and bool(body) and body in self._norm_text(text)
+
+    def _replay_last_reply(self, apply, root: Path) -> str:
+        """
+        Inputs: apply (callable) - the run's reply applier (as _apply_reply); root (Path)
+        - the project folder.
+        Output: str - a note for the resume notice ("" when there was nothing to do).
+        A resumed chat whose last reply was never applied (bot.unapplied_last_reply:
+        the chat was left between receiving it and applying it, or while applying it)
+        gets it applied now, in a round of its own, leaving out every part already in
+        place (_unapplied_items). The note says how many files changed and how many
+        parts were already there, and lists the parts that could not be applied (the
+        files were changed, moved or deleted meanwhile). The reply is then marked
+        applied (bot.mark_reply_applied). A reply without code (a request, a finish
+        signal) gives "". Errors are printed, never raised.
+        """
+        bot = self.bot
+        lookup = getattr(bot, "unapplied_last_reply", None)
+        last = lookup() if callable(lookup) else None
+        if not last or not str(last.get("answer") or "").strip():
+            return ""
+        reply = str(last["answer"])
+        if any(self.control_match(rx, reply) for rx in
+               (self.EXTRA_SCRIPT_RE, self.EXTERNAL_ACTION_RE, self.TABLE_SQL_RE,
+                self.TABLE_QUERY_RE, self.FINISHED_RE)):
+            mark = getattr(bot, "mark_reply_applied", None)
+            if callable(mark):
+                mark(last.get("session"), last.get("round"))
+            return ""
+        self._replay_root, self._replay_done = root, 0
+        try:
+            print(f"[Resume] The last reply (session {last.get('session')}, round "
+                  f"{last.get('round')}) was never applied; applying it now.")
+            written = self._apply_reply(apply, reply, merge=False)
+        except Exception as e:
+            print(f"[Resume] Could not apply the last reply: {e}")
+            return ""
+        finally:
+            self._replay_root = None
+        errors = list(self.apply_errors)
+        self.apply_errors = []
+        mark = getattr(bot, "mark_reply_applied", None)
+        if callable(mark):
+            mark(last.get("session"), last.get("round"))
+        if not written and not errors and not self._replay_done:
+            return ""
+        print(f"[Resume] Last reply applied: {len(written)} file(s) changed, "
+              f"{self._replay_done} part(s) already in place, {len(errors)} not applied.")
+        note = self.REPLAY_NOTE.format(written=len(written), done=self._replay_done)
+        if errors:
+            note += "\n" + self.REPLAY_ERRORS_NOTE + "\n" + "\n".join(
+                self._problem_line(rel, msg) for rel, msg in errors)
+        return note
 
     def _needs_nudge(self, written: list[Path]) -> bool:
         """
@@ -558,9 +837,15 @@ class PipelineAgent(ReplyProtocol):
         """
         bot = self.bot
         self.stop_reason = ""
+        self.stop_final = False
         self.pending_apply_notes = []
         self.tests_updated = 0
         self._round += 1
+        # Code windows the LLM sends while files are still being sent to it (in a reply
+        # to a message that said more follows) are applied at once (ChatSession.
+        # send_waiting); what they wrote and could not apply joins this reply's.
+        self._part_written, self._part_errors = [], []
+        bot.part_reply_handler = lambda reply: self._apply_part_reply(apply, reply)
         await bot.update_overlay(label)
         solution, status = await self._ask(prompt, root, max_extra_rounds)
 
@@ -745,6 +1030,14 @@ class PipelineAgent(ReplyProtocol):
                 walk(child, depth + 1)
 
         walk(tree, 0)
+        try:                                   # the start section first, as in every hierarchy
+            head = self.start_node(
+                path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True),
+                tree)
+            if head["end"] >= 1 and tree.get("children"):
+                lines.insert(0, f"|_ [[start]]  (lines 1-{head['end']})")
+        except Exception:
+            pass
         return lines
 
     def _tree(self, folder: Path, rel: Path, rules: IgnoreRules) -> dict:
@@ -1056,8 +1349,8 @@ class PipelineAgent(ReplyProtocol):
         failure is sent as it is). With tests but no Test file (a library), only the
         tests are run.
         Side effect: self.last_check = {"entry_failed" (a Test file failed),
-        "failed_ids", "suite_failed"}, used to tell whether an attempt got better or
-        worse.
+        "failed_ids", "suite_failed"}, what the check's result text is made from
+        (_result_text, meta.json "last_check").
         """
         check = {"entry_failed": False, "failed_ids": set(), "suite_failed": False}
         self.last_check = check
@@ -1161,61 +1454,20 @@ class PipelineAgent(ReplyProtocol):
         return ok, error_text, info
 
     @staticmethod
-    def _score(ok: bool, info: dict, ref_ids: set[int] | None) -> tuple[int, int]:
+    def _result_text(ok: bool, info: dict) -> str:
         """
-        Inputs: ok (bool); info (dict) - _run_check()'s info; ref_ids
-        (set[int]|None) - ids of the tests the best attempt had (None: all).
-        Output: (entry_failed, failures) - lower is better: an entry/build
-        failure is worse than any number of failing tests; failures counts
-        failing tests among ref_ids (so newly added tests, which fail until
-        their code exists, never make an attempt look worse) plus 1 for a
-        failing project suite.
+        Inputs: ok (bool) - the check passed; info (dict) - _run_check()'s info.
+        Output: str - the check's result for meta.json's "last_check": "everything
+        passing", "a test file (or the build) failed", "N failing check(s)" (failing
+        tests plus 1 for a failing project suite) or, with none of those counted,
+        "the check failed".
         """
         if ok:
-            return (0, 0)
+            return "everything passing"
         if info.get("entry_failed"):
-            return (1, 0)
-        failed = set(info.get("failed_ids") or ())
-        if ref_ids is not None:
-            failed &= ref_ids
-        return (0, len(failed) + int(bool(info.get("suite_failed"))))
-
-    @staticmethod
-    def _score_text(score: tuple[int, int]) -> str:
-        """Inputs: score (tuple) from _score(). Output: str - e.g. "2 failing check(s)"."""
-        if score[0]:
             return "a test file (or the build) failed"
-        return f"{score[1]} failing check(s)" if score[1] else "everything passing"
-
-    # ------------------------------------------------------------------
-    # Checkpoints
-    # ------------------------------------------------------------------
-    def _init_checkpoints(self, root: Path) -> ShadowGit | None:
-        """
-        Inputs: root (Path) - the project folder.
-        Output: ShadowGit|None - a shadow repo for root in
-        log/<time>/checkpoints/<folder>-<hash>.git holding a baseline snapshot
-        of the folder before any change; None when CHECKPOINTS is off or git
-        is unavailable (the run goes on without rollback). Never committed:
-        the Ignore list (ignore_rules), plus SKIP_DIRS and SEARCH_SKIP_DIRS
-        even when the Ignore list leaves them out (build output, venvs and
-        dependencies are never worth a rollback).
-        """
-        if not self.CHECKPOINTS:
-            return None
-        digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:8]
-        git_dir = self._session_dir() / "checkpoints" / f"{root.name or 'root'}-{digest}.git"
-        exclude = self.ignore_rules.gitignore_lines() + [
-            f"{name}/" for name in sorted(self.SKIP_DIRS | self.SEARCH_SKIP_DIRS)]
-        git = ShadowGit(root, git_dir, exclude=exclude)
-        if not git.init():
-            print(f"[Checkpoint] Checkpoints off: {git.error}")
-            return None
-        sha = git.snapshot("baseline: the folder before the agent changed anything")
-        if sha is None:
-            return None
-        print(f"[Checkpoint] Baseline {sha[:8]} saved in {git.git_dir}")
-        return git
+        failures = len(info.get("failed_ids") or ()) + int(bool(info.get("suite_failed")))
+        return f"{failures} failing check(s)" if failures else "the check failed"
 
     # ------------------------------------------------------------------
     # The shared code pipeline
@@ -1476,10 +1728,12 @@ class PipelineAgent(ReplyProtocol):
             print(f"[Pipeline] Could not read the chat's last task: {e}")
             return ""
 
-    def _first_prompt(self, task: str, root: Path, task_prompt) -> str:
+    def _first_prompt(self, task: str, root: Path, task_prompt, apply=None) -> str:
         """
         Inputs: task (str); root (Path) - the project folder; task_prompt (callable) -
-        () -> the usual first task message (make_prompt(first=True)).
+        () -> the usual first task message (make_prompt(first=True)); apply (callable|
+        None) - the run's reply applier, used to apply a resumed chat's last reply that
+        was never applied (None = not done).
         Output: str - the run's first message. A new chat gets the task message. A
         resumed chat (bot.resumed) gets the resume notice instead
         (resume_protocol.resume_prompt): every script / text file changed since the chat
@@ -1488,7 +1742,18 @@ class PipelineAgent(ReplyProtocol):
         reply with - or "no file has changed, keep doing your task"; plus the task when
         it differs from the chat's earlier one (_previous_task; whitespace-only changes
         do not count, _task_key). Files added or deleted offline are not sent (the
-        folder hierarchy shows them). Afterwards the baseline
+        folder hierarchy shows them). What the LLM asked for before the chat was left
+        and never got (bot.pending_requests: send records still "asked") is kept in
+        self._resume_pending and answered by _ask with this message (or after the
+        acknowledgement); such a file changed offline is taken out of the diff and sent
+        in full instead. Only files the LLM has seen (bot.seen_files: sent to it, in
+        part or whole, or written by it) are compared: one changed offline gets its
+        unified diff, one deleted offline a line; files it never saw, and new files,
+        are not mentioned (the folder hierarchy shows them). Nothing of that changed:
+        the short "no file has changed" notice. When the chat's last reply was never applied (the chat was
+        left before or while applying it, bot.unapplied_last_reply), it is applied now,
+        after the offline changes were read, leaving out what is already in place
+        (_replay_last_reply), and the notice says so. Afterwards the baseline
         (FileHistory.snapshot_tree) and the session task are set to now, and the task
         is recorded as the chat's last task (bot.remember_task_text: meta.json
         "last_task_text" and the resume token). History errors are printed and never
@@ -1515,16 +1780,44 @@ class PipelineAgent(ReplyProtocol):
                       "compared.")
             provider = getattr(bot, "folder_hierarchy_provider", None)
             folder = provider() if callable(provider) else ""
-            prompt, needs_ack = resume_prompt(changes, folder, new_task)
+            seen_of = getattr(bot, "seen_files", None)
+            if callable(seen_of):              # only files the LLM has seen get a diff
+                seen = seen_of(root)
+                changes = {**changes,
+                           "modified": [it for it in changes.get("modified") or []
+                                        if it["rel"] in seen],
+                           "binary": [r for r in changes.get("binary") or [] if r in seen],
+                           "deleted": [r for r in changes.get("deleted") or [] if r in seen],
+                           "new": []}
+            lookup = getattr(bot, "pending_requests", None)
+            pending = lookup(root) if callable(lookup) else {}
+            changed = ({it["rel"] for it in changes.get("modified") or []}
+                       | set(changes.get("binary") or []))
+            whole = [rel for rel in pending if rel in changed]
+            if whole:                          # sent in full instead of as a diff
+                changes = {**changes,
+                           "modified": [it for it in changes.get("modified") or []
+                                        if it["rel"] not in whole],
+                           "binary": [r for r in changes.get("binary") or []
+                                      if r not in whole]}
+            replay = self._replay_last_reply(apply, root) if apply is not None else ""
+            prompt, needs_ack = resume_prompt(changes, folder, new_task, list(pending), whole,
+                                              replay=replay)
+            self._resume_pending = (pending, whole, needs_ack) if pending else None
             print(f"[Pipeline] Resumed chat: {len(changes.get('modified') or [])} file(s) "
                   f"changed offline, sent as a diff ({len(changes.get('binary') or [])} "
                   f"other changed, {len(changes.get('new') or [])} new and "
                   f"{len(changes.get('deleted') or [])} deleted file(s) not sent)"
+                  + (f"; {len(pending)} file(s) asked for before the chat was left are sent "
+                     f"({len(whole)} of them changed offline, sent in full)" if pending else "")
                   + ("; asking for the acknowledgement." if needs_ack else "."))
         if history is not None:
             try:
                 history.snapshot_tree(root, self._visible_files(root))
                 history.set_session_task(task)
+                register = getattr(bot, "register_send_files", None)
+                if callable(register):         # every visible file starts as "unsent"
+                    register(self._visible_files(root))
             except Exception as e:
                 print(f"[History] Could not record the files of this run: {e}")
         remember = getattr(bot, "remember_task_text", None)
@@ -1558,25 +1851,33 @@ class PipelineAgent(ReplyProtocol):
         resume_url (str|None); acceptance_tests (list|None) - user test
         program files (default: bot.acceptance_tests, if set).
         Output: bool - True when the check passes and every task-checklist
-        item is done (just the check for prompts without a checklist). False
-        if the pipeline stopped early or bot.max_retries follow-up rounds
-        were used up; the folder is then restored to the best attempt.
+        item is done (prompts without a checklist: the check passes after a
+        reply changed something or said the task is finished). False when
+        bot.max_retries follow-up rounds were used up; the folder keeps the
+        last attempt. A reply that changes nothing, or cannot
+        be used (format, file-request or external-action limit), does not end
+        the run: it costs its round and the next prompt says so. Only the
+        user skipping an external action, an environment failure or an
+        exception (including Stop) ends it earlier.
         A "### task finished" reply is never taken on trust: the project is
         checked first. A check that fails because the toolchain itself could not
         start (ENV_FAILURE_PATTERNS, e.g. dotnet's NuGet-Migrations mutex) ends
         the run at once with ENV_FAILURE_NOTE: nothing is sent to the LLM (it
-        could only ask for an external action) and the folder is not rolled back. Follow-up prompts repeat the task text unless
+        could only ask for an external action). A check that is worse than an
+        earlier one changes nothing: the next round goes on from the folder as it
+        is. Follow-up prompts repeat the task text unless
         bot.resend_task is False (default True).
         Side effect: while it runs, bot.record_run_progress() keeps
         log/<time>/meta.json at "status": "running" with "phase", "attempt",
-        "last_check", "last_error", "checklist", "checkpoints",
-        "best_attempt", "tests" and "tests_removed", updated at the start,
+        "last_check", "last_error", "checklist", "tests" and "tests_removed",
+        updated at the start,
         before and after every check and before every LLM round. At the end
         bot.record_run_result() sets "status" ("success"/"fail") and, on
         failure, "error" (the reason, with the last check error when there is
         one), keeping those fields. Exceptions (including a Stop / cancel)
         are recorded as "fail", then re-raised.
         """
+        self.run_root = Path(root)
         bot = self.bot
         name = self.pipeline_name
         rounds = bot.max_retries
@@ -1585,15 +1886,13 @@ class PipelineAgent(ReplyProtocol):
         self.checklist_note = ""
         self.pending_apply_notes = []
         self._round = 0
-        self.git = None
         need_checklist = self.requires_checklist
-        best: dict | None = None      # {"attempt", "sha", "score", "ids", "ok", "error"}
 
         def make_prompt(error_text: str = "", notes=(), status_text: str = "",
                         first: bool = False) -> str:
             """
             Inputs: error_text (str) - latest failure output; notes (Iterable[str])
-            - short notes (rollback, parts not applied, checklist reminder);
+            - short notes (parts not applied, checklist reminder);
             status_text (str) - body for a round whose checks pass; first (bool)
             - the opening prompt.
             Output: str - the prompt. The FIRST one holds the extra prompt, "### This
@@ -1627,30 +1926,29 @@ class PipelineAgent(ReplyProtocol):
             parts += [n.strip() for n in notes if n and n.strip()]
             return "\n\n".join(parts)
 
+        changed: list[bool] = []      # non-empty once a reply wrote a file or a test
+
         def apply(solution: str) -> list[Path]:
             """Inputs: solution (str). Output: list[Path] - files the reply wrote."""
-            return self._apply_solution(solution, root, ledger)
+            files = self._apply_solution(solution, root, ledger)
+            if files or self.tests_updated:
+                changed.append(True)
+            return files
 
-        def restore_best() -> str:
+        def unused_reply(status: str, written: list[Path]) -> str:
             """
-            Inputs: none.
-            Output: str - note for the failure reason when the folder was put
-            back to the best attempt ("" when nothing changed). The final
-            state is kept as refs/attempts/final.
+            Inputs: status (str), written (list[Path]) - what _ask_apply returned.
+            Output: str - note for the next prompt when that reply could not be
+            used ("stop": why) or changed nothing (_nudge_prompt()); "" otherwise.
             """
-            if not (self.RESTORE_BEST_ON_FAIL and self.git and best and best["sha"]):
-                return ""
-            final = self.git.snapshot("final state at the end of the run")
-            if not final or not self.git.differs(final, best["sha"]):
-                return ""
-            self.git.keep("final", final)
-            if not self.git.restore(best["sha"]):
-                return ""
-            print(f"[Checkpoint] Restored the folder to attempt {best['attempt']}, "
-                  f"the best one.")
-            return (f"\n\nThe folder was restored to attempt {best['attempt']}, the best "
-                    f"one ({self._score_text(best['score'])}). The final state is kept "
-                    f"in {self.git.git_dir} as refs/attempts/final.")
+            if status == "stop":
+                print(f"[Pipeline] {self.stop_reason} Going on with the next round.")
+                return f"Your last reply was not used: {self.stop_reason}"
+            if status == "ok" and not (written or self.tests_updated
+                                       or self.pending_apply_notes):
+                print("[Pipeline] The reply changed no files; going on.")
+                return self._nudge_prompt()
+            return ""
 
         def removed_tests() -> list[dict]:
             """Inputs: none. Output: list[dict] - {"id", "path", "reason"} per test the LLM removed."""
@@ -1661,37 +1959,29 @@ class PipelineAgent(ReplyProtocol):
             """
             Inputs: phase (str) - what the run is doing now; fields - extra
             progress fields (attempt, last_check, last_error, ...).
-            Output: None. Writes the run's current state (folder, checklist,
-            checkpoints, best attempt, test count, removed tests) to meta.json
-            with "status": "running" (bot.record_run_progress), so it is there
-            even when the run is killed before finish(). Never raises.
+            Output: None. Writes the run's current state (folder, checklist, test
+            count, removed tests) to meta.json with "status": "running"
+            (bot.record_run_progress), so it is there even when the run is killed
+            before finish(). Never raises.
             """
             record = getattr(bot, "record_run_progress", None)
             if record is None:
                 return
             try:
                 record(name, phase, folder=str(root),
-                       checkpoints=str(self.git.git_dir) if self.git else None,
-                       best_attempt=best["attempt"] if best else None,
                        tests=len(ledger.ids()),
                        tests_removed=removed_tests(), **fields)
             except Exception as e:
                 print(f"[Log] Could not record progress: {e}")
 
-        def finish(ok: bool, error: str | None = None, restore: bool = True) -> bool:
+        def finish(ok: bool, error: str | None = None) -> bool:
             """
-            Inputs: ok (bool); error (str|None) - failure reason; restore (bool) -
-            on failure, put the folder back to the best attempt (False for an
-            environment problem: the last attempt was never checked).
-            Output: bool - ok, after (on failure) restoring the best attempt
-            and recording the result in meta.json (over the progress fields).
+            Inputs: ok (bool); error (str|None) - failure reason.
+            Output: bool - ok, after recording the result in meta.json (over the
+            progress fields). The folder is left as the last attempt made it.
             """
-            if not ok and restore:
-                error = (error or "") + restore_best()
             bot.record_run_result(
                 name, ok, error, folder=str(root),
-                checkpoints=str(self.git.git_dir) if self.git else None,
-                best_attempt=best["attempt"] if best else None,
                 tests=len(ledger.ids()),
                 tests_removed=removed_tests(),
             )
@@ -1713,29 +2003,26 @@ class PipelineAgent(ReplyProtocol):
             self._history(root)
             progress("starting the chat")
             await self._start_session(root.name, resume_url)
-            self.git = self._init_checkpoints(root)
 
             # ---- step 1: task -> files (a resumed chat: the resume notice) ---
-            first_prompt = self._first_prompt(task, root, lambda: make_prompt(first=True))
+            first_prompt = self._first_prompt(task, root, lambda: make_prompt(first=True),
+                                              apply=apply)
             progress("sending the task to the LLM")
             print("\n[Pipeline] Sending the task to the LLM...")
             status, written = await self._ask_apply(
                 first_prompt, "Querying LLM...", root, max_extra_rounds, apply)
             last_status = status
-            if status == "stop":
-                return finish(False, self.stop_reason or "The pipeline stopped "
-                                                         "before the first reply was applied.")
+            if status == "stop" and self.stop_final:
+                return finish(False, self.stop_reason)
+            reply_note = unused_reply(status, written)
             if status == "finished":
                 print("[Pipeline] Finish signal on the first reply; checking the "
                       "project before accepting it.")
-            elif not written and not self.tests_updated and not self.pending_apply_notes:
-                print("[Pipeline] The reply created or changed no files; stopping.")
-                return finish(False, "The first reply created or changed no files.")
-            else:
+            elif written or self.tests_updated:
                 print(f"[Pipeline] Task applied to: {[self._rel(p, root) for p in written]} "
                       f"(+{self.tests_updated} test program(s))")
 
-            # ---- steps 2-3: check / snapshot / continue or repair ----------
+            # ---- steps 2-3: check / continue or repair ----------------------
             ok, error_text = False, ""
             for attempt in range(1, rounds + 2):
                 print(f"\n[Pipeline] Check {attempt}")
@@ -1757,56 +2044,37 @@ class PipelineAgent(ReplyProtocol):
                         and self.checklist.all_done() else "")
                     return finish(False, self.ENV_FAILURE_NOTE.format(
                         name=self.pipeline_name, finished=finished_note,
-                        error=error_text[-3000:]), restore=False)
-                attempt_ok, attempt_error = ok, error_text   # this attempt, before any rollback
-                sha = (self.git.snapshot(f"attempt {attempt}: {'pass' if ok else 'fail'}")
-                       if self.git else None)
-                score = self._score(ok, info, best["ids"] if best else None)
+                        error=error_text[-3000:]))
 
-                rollback_note = ""
-                worse = best is not None and score > best["score"]
-                if worse and sha and best["sha"] and self.git.restore(best["sha"]):
-                    self.git.keep(f"attempt-{attempt}", sha)
-                    print(f"[Checkpoint] Attempt {attempt} is worse "
-                          f"({self._score_text(score)} vs {self._score_text(best['score'])}); "
-                          f"rolled back to attempt {best['attempt']}.")
-                    rollback_note = self.ROLLBACK_NOTE.format(
-                        now=self._score_text(score), attempt=attempt,
-                        best=self._score_text(best["score"]),
-                        best_attempt=best["attempt"],
-                        reverted=(error_text or "(no error text)")[-1200:])
-                    ok, error_text = best["ok"], best["error"]
-                elif not worse:
-                    best = {"attempt": attempt, "sha": sha, "score": score,
-                            "ids": ledger.ids(), "ok": ok, "error": error_text}
-
-                progress(f"check {attempt}: {'pass' if attempt_ok else 'fail'}"
-                         + (f", rolled back to attempt {best['attempt']}" if rollback_note else ""),
+                progress(f"check {attempt}: {'pass' if ok else 'fail'}",
                          attempt=attempt,
-                         last_check={"attempt": attempt, "ok": attempt_ok,
-                                     "result": self._score_text(score),
-                                     "rolled_back": bool(rollback_note)},
-                         last_error=attempt_error or None)
+                         last_check={"attempt": attempt, "ok": ok,
+                                     "result": self._result_text(ok, info)},
+                         last_error=error_text or None)
 
                 if ok:
-                    if (not need_checklist or self.checklist.all_done()) and not rollback_note:
+                    done = (self.checklist.all_done() if need_checklist
+                            else bool(changed) or last_status == "finished")
+                    if done:
                         print("\n[Pipeline] Success! The project ran cleanly"
                               + (" and every checklist item is done." if need_checklist
                                  else "."))
                         return finish(True)
-                    print(f"\n[Pipeline] Checks pass; checklist "
-                          f"{self.checklist.counts() if self.checklist.received else 'not sent yet'}.")
+                    state = (f"checklist {self.checklist.counts() if self.checklist.received else 'not sent yet'}"
+                             if need_checklist else "the task is not confirmed done yet")
+                    print(f"\n[Pipeline] Checks pass; {state}.")
                 else:
                     print(f"\n[Pipeline] Failure detected on check {attempt}!")
                     print(f"\n--- Error ---\n{error_text}")
                 if attempt > rounds:
                     break
 
-                notes = [rollback_note, self._pending_text(), self.checklist_note]
+                notes = [reply_note, self._pending_text(), self.checklist_note]
                 if ok:
-                    print("\n[Pipeline] Asking the LLM to continue with the checklist...")
-                    prompt = make_prompt(notes=notes, status_text=self._continue_text())
-                    label = f"Round {attempt}/{rounds}: continuing the checklist..."
+                    print("\n[Pipeline] Asking the LLM to continue the task...")
+                    prompt = make_prompt(notes=notes, status_text=(
+                        self._continue_text() if need_checklist else "The checks pass."))
+                    label = f"Round {attempt}/{rounds}: continuing the task..."
                 else:
                     print("\n[Pipeline] Sending the project state and error to the LLM...")
                     prompt = make_prompt(error_text, notes)
@@ -1816,23 +2084,21 @@ class PipelineAgent(ReplyProtocol):
                 status, written = await self._ask_apply(prompt, label, root,
                                                         max_extra_rounds, apply)
                 last_status = status
-                if status == "stop":
-                    return finish(False, with_last_error(
-                        self.stop_reason or "The pipeline stopped.", error_text))
+                if status == "stop" and self.stop_final:
+                    return finish(False, with_last_error(self.stop_reason, error_text))
+                reply_note = unused_reply(status, written)
                 if status == "finished":
                     print("[Pipeline] Finish signal received; checking again.")
-                    continue
-                if not written and not self.tests_updated:
-                    if ok or rollback_note or self.pending_apply_notes:
-                        print("[Pipeline] The reply changed no files; checking again.")
-                        continue
-                    print("[Pipeline] Response could not be applied; stopping.")
-                    return finish(False, with_last_error(
-                        "The repair reply created or changed no files.", error_text))
-                print(f"[Pipeline] Applied changes to: "
-                      f"{[self._rel(p, root) for p in written]} "
-                      f"(+{self.tests_updated} test program(s)).")
+                elif written or self.tests_updated:
+                    print(f"[Pipeline] Applied changes to: "
+                          f"{[self._rel(p, root) for p in written]} "
+                          f"(+{self.tests_updated} test program(s)).")
 
+            if ok and not need_checklist:
+                print(f"\n[Pipeline] Reached the round limit ({rounds}); the checks pass "
+                      "but the task was not confirmed done.")
+                return finish(False, f"Reached the round limit ({rounds}): the checks pass "
+                                     "but no reply changed a file or finished the task.")
             if ok:
                 left = self.checklist.not_done() if self.checklist.received else []
                 print(f"\n[Pipeline] Reached the round limit ({rounds}); the checks pass "
@@ -1890,6 +2156,7 @@ class PipelineAgent(ReplyProtocol):
         bot = self.bot
         name = self.pipeline_name
         search_root = Path(search_root)
+        self.run_root = search_root
         self.checklist = bot.new_checklist()
         self.checklist_note = ""
         self._round = 0

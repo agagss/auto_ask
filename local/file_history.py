@@ -2,7 +2,7 @@
 file_history.py - every version of the files a chat session asks for or changes,
 grouped by round.
 
-Each session keeps, under log/<time>/file_history/:
+Each session keeps, under log/<chat title>/<time>_<task>/file_history/:
     blobs/<aa>/<sha256>   the content of every version (stored once per content)
     index.json            "files": per file (absolute path) its versions, oldest first,
                           each {"version", "hash", "status", "source", "time"} (a
@@ -35,18 +35,22 @@ differs from the newest one:
     * right after the LLM changes it (source "llm change"),
     * a restore (source "restored from vN" / "restored to round N").
 Status (for files the LLM asked for):
-    "asked for"      requested, not sent yet (or held back by the message limit)
+    "asked"          asked for, not sent yet (or held back by the message limit)
     "sent"           pasted into / attached to the chat
-    "not asked yet"  a newer version (e.g. after an LLM change) that was never sent
+    "unasked"        a newer version (e.g. after an LLM change) that was never sent
+The send records the session keeps per file ("send": its hierarchy and each part, see
+ChatSession) use the same three words. Older logs ("asked for", "not asked yet",
+"unsent", "requested") are read with the new words (_normalize_states).
 
 Only script and text files are compared and restored by round (is_text_path: data
 files and images such as .csv or .png never are).
 
-From the command line (paths as printed by "list"):
-    python -m local.file_history log/<time> list [file]
-    python -m local.file_history log/<time> restore <file> <version>
-    python -m local.file_history log/<time> rounds
-    python -m local.file_history log/<time> restore-round <group id>
+From the command line (paths as printed by "list"; <session> = log/<chat title>/
+<time>_<task>):
+    python -m local.file_history <session> list [file]
+    python -m local.file_history <session> restore <file> <version>
+    python -m local.file_history <session> rounds
+    python -m local.file_history <session> restore-round <group id>
 """
 import hashlib
 import json
@@ -55,8 +59,12 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-ASKED, SENT, NOT_ASKED = "asked for", "sent", "not asked yet"
+ASKED, SENT, NOT_ASKED = "asked", "sent", "unasked"
 MODIFIED, NEW, DELETED = "modified", "new", "deleted"
+
+# States of older logs -> the words above (versions' "status", send records' "state").
+OLD_STATES = {"asked for": ASKED, "not asked yet": NOT_ASKED,
+              "requested": ASKED, "unsent": NOT_ASKED}
 
 # Script and text files: the only ones compared and restored by round, and the only
 # ones whose content is kept for the resume check (tree). Data files and images (.csv
@@ -115,7 +123,8 @@ class FileHistory:
 
     def __init__(self, session_dir: str | Path):
         """
-        Inputs: session_dir (str|Path) - the session's log folder (log/<time>/).
+        Inputs: session_dir (str|Path) - the session's log folder
+        (log/<chat title>/<time>_<task>/).
         Output: None. Loads file_history/index.json when it exists; nothing is
         written until the first version is recorded.
         """
@@ -135,6 +144,29 @@ class FileHistory:
             self.groups = [g for g in data.get("groups") or [] if isinstance(g, dict)]
             self.tree = data.get("tree") or {}
             self.session_task = data.get("session_task")
+        self._normalize_states()
+
+    def _normalize_states(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Every version "status" and send-record "state" written by an older
+        version ("asked for", "not asked yet", "unsent", "requested") gets its current
+        word (OLD_STATES: asked / sent / unasked). Only in memory; saved with the next
+        change.
+        """
+        for rec in self.files.values():
+            if not isinstance(rec, dict):
+                continue
+            for v in rec.get("versions") or []:
+                if isinstance(v, dict) and v.get("status") in OLD_STATES:
+                    v["status"] = OLD_STATES[v["status"]]
+            send = rec.get("send")
+            if not isinstance(send, dict):
+                continue
+            entries = [send.get("hierarchy"), *((send.get("parts") or {}).values())]
+            for e in entries:
+                if isinstance(e, dict) and e.get("state") in OLD_STATES:
+                    e["state"] = OLD_STATES[e["state"]]
 
     # ------------------------------------------------------------------
     # storage
@@ -276,7 +308,7 @@ class FileHistory:
         (a new version when it changed). When that version was already sent in this
         chat, the answer is "already sent" (the LLM is told to look in the chat
         history) - at most REMIND_LIMIT times per version: asked again after that, it
-        is sent again. Otherwise the version becomes "asked for" and is sent.
+        is sent again. Otherwise the version becomes "asked" and is sent.
         """
         entry = self.record(path, "asked", status=ASKED)
         if entry is None:
@@ -436,7 +468,7 @@ class FileHistory:
         Output: None. Its new content is copied into the open group (rounds/<id>/after/;
         none for a deleted file), the group's entry gets its status ("modified", "new"
         or "deleted"; an entry back at its old content is dropped) and the new content
-        becomes version + 1 with status "not asked yet". The resume baseline (tree)
+        becomes version + 1 with status "unasked". The resume baseline (tree)
         follows the change. The manifest and index.json are rewritten at once, so the
         log matches the file on disk.
         """

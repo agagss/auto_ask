@@ -492,7 +492,7 @@ class WebAgent(PipelineAgent):
         except Exception as e:
             raise RuntimeError(
                 f"Could not launch {self.browser_name}: {e}\n"
-                f"Install it for this Python (the one running Agent Console):\n"
+                f"Install it for this Python (the one running Cadence):\n"
                 f"    {sys.executable} -m playwright install {self.browser_name}\n"
                 "(needed again after every Playwright update), or tick \"Run in Docker\" "
                 "to use the Playwright image instead.") from e

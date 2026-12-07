@@ -1,4 +1,4 @@
-# setup.ps1 - Windows version of setup.sh: runs Agent Console straight from this project
+# setup.ps1 - Windows version of setup.sh: runs Cadence straight from this project
 # folder (nothing is copied or packed) and gives it Start-menu and desktop shortcuts.
 #
 #   powershell -ExecutionPolicy Bypass -File setup.ps1                  set up / repair (safe to run again)
@@ -12,20 +12,22 @@
 #      <project>\requirements.txt - only again when that file changed
 #   2. downloads Playwright's Chromium
 #   3. finds Google Chrome (else Chromium, else Playwright's Chromium) and saves its path in
-#      .venv\chrome-path.txt; run.ps1 hands it to the app as AGENT_CONSOLE_CHROME
+#      .venv\chrome-path.txt, where the sessions read it (setup.sh makes a google-chrome shim)
 #   4. on a fresh install (no gui\presets.json yet) writes the default presets from
 #      gui\presets.default.json; then gives every preset without a group one: "test" for
 #      the test presets (names starting with test_), "misc" for all others
-#   5. adds "Agent Console" to the Start menu (plus "Stop" and "log" entries) and the
-#      desktop, and the `agent-console` command, all running run.ps1 in this folder
+#   5. adds "Cadence" to the Start menu (plus "Stop" and "log" entries) and the
+#      desktop, and the `cadence` command, all running run.ps1 in this folder
 #      (icon: local\media\img\icon.ico, or icon.png wrapped into an .ico)
 # The shortcuts store this folder's path: after moving the project, run setup.ps1 again.
 # This file is ASCII only on purpose: Windows PowerShell 5.1 misreads UTF-8 without a BOM.
 
 $ErrorActionPreference = 'Stop'
 
-$AppId          = 'agent-console'
-$AppName        = 'Agent Console'
+$AppId          = 'cadence'
+$AppName        = 'Cadence'
+$OldAppId       = 'agent-console'                                # the names before the rename to Cadence
+$OldAppName     = 'Agent Console'
 $MinPyMinor     = 10
 $Root           = $PSScriptRoot                                  # setup.ps1 lives in the project root
 $Venv           = Join-Path $Root '.venv'
@@ -145,7 +147,7 @@ function Initialize-Venv {
   }
   if (Test-Path $Venv) {
     try { Remove-Item -Recurse -Force $Venv }
-    catch { Die "could not delete the old $Venv (is Agent Console still running? stop it first)." }
+    catch { Die "could not delete the old $Venv (is Cadence still running? stop it first)." }
   }
   if (-not (Invoke-Native $py @('-m', 'venv', $Venv))) { Die "could not create $Venv." }
   Ok "Created the venv ($(Get-NativeOutput $VenvPy @('-V')))"
@@ -270,7 +272,7 @@ function Update-Presets($mode) {
     $py = Find-Python
     if (-not $py) { Die "Python 3.$MinPyMinor or newer is needed to update the presets." }
   }
-  $tmp = Join-Path ([IO.Path]::GetTempPath()) "agent-console-presets-$PID.py"
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) "$AppId-presets-$PID.py"
   [IO.File]::WriteAllText($tmp, $PresetsPy, (New-Object Text.UTF8Encoding $false))
   try { $done = Invoke-Native $py @($tmp, $Presets, $DefaultPresets, $mode, $DefaultGroup, $TestGroup) }
   finally { Remove-Item -Force $tmp -ErrorAction SilentlyContinue }
@@ -327,7 +329,7 @@ function ConvertTo-Ico($png, $ico) {
 
 function Get-Icon {
   # Inputs: none. Output: path of the shortcuts' .ico - local\media\img\icon.ico or
-  # logo.ico, else icon.png / logo.png wrapped into .venv\agent-console.ico - or $null
+  # logo.ico, else icon.png / logo.png wrapped into .venv\cadence.ico - or $null
   # when there is none (Windows shortcuts cannot use the .svg).
   $img = Join-Path $Root 'local\media\img'
   foreach ($name in 'icon.ico', 'logo.ico') {
@@ -362,8 +364,9 @@ function New-Shortcut($path, $runArgs, $icon, $desc) {
 
 function Install-Shortcuts {
   # Inputs: none. Output: none; adds the Start-menu folder (app, Stop, log), the desktop
-  # icon and the agent-console command.
+  # icon and the cadence command; the old Agent Console ones go (Remove-OldShortcuts).
   Step 'Shortcuts and icon'
+  Remove-OldShortcuts
   if (-not (Test-Path (Join-Path $Root 'run.ps1'))) { Die 'run.ps1 not found - put it next to setup.ps1 in the project root.' }
   $icon = Get-Icon
   if ($icon) { Ok "Icon: $icon" }
@@ -387,16 +390,31 @@ function Install-Shortcuts {
   Set-Content -Path $BinCmd -Encoding ASCII -Value @(
     '@echo off',
     'setlocal',
-    'set AGENT_CONSOLE_NO_POPUP=1',
+    'set CADENCE_NO_POPUP=1',
     "powershell -NoProfile -ExecutionPolicy Bypass -File `"$Root\run.ps1`" %*"
   )
   if (($env:Path -split ';') -contains $BinDir) { Ok "Terminal command: $AppId" }
   else { Warn "wrote $BinCmd, but that folder is not on your PATH; add it to use the $AppId command." }
 }
 
+function Remove-OldShortcuts {
+  # Inputs: none. Output: none; deletes the Start-menu folder, desktop icon and command
+  # left by a setup from before the rename to Cadence (Agent Console / agent-console).
+  $found = $false
+  $oldMenu = Join-Path ([Environment]::GetFolderPath('Programs')) $OldAppName
+  if (Test-Path $oldMenu) { Remove-Item -Recurse -Force $oldMenu; $found = $true }
+  $desk = [Environment]::GetFolderPath('Desktop')
+  $oldLnk = if ($desk) { Join-Path $desk "$OldAppName.lnk" } else { $null }
+  if ($oldLnk -and (Test-Path $oldLnk)) { Remove-Item -Force $oldLnk; $found = $true }
+  $oldCmd = Join-Path $BinDir "$OldAppId.cmd"
+  if (Test-Path $oldCmd) { Remove-Item -Force $oldCmd; $found = $true }
+  if ($found) { Ok "Removed the old $OldAppName shortcuts and command (now: $AppId)." }
+}
+
 function Remove-Shortcuts {
   # Inputs: none. Output: none; deletes the Start-menu folder, the desktop icon and the
-  # agent-console command (the project and .venv are not touched).
+  # cadence command, and the old Agent Console ones (the project and .venv are not touched).
+  Remove-OldShortcuts
   if (Test-Path $MenuDir) { Remove-Item -Recurse -Force $MenuDir }
   $desk = [Environment]::GetFolderPath('Desktop')
   if ($desk) { Remove-Item -Force (Join-Path $desk "$AppName.lnk") -ErrorAction SilentlyContinue }
@@ -408,7 +426,7 @@ function Remove-Shortcuts {
 # Main
 # ---------------------------------------------------------------------------
 $Help = @'
-setup.ps1 - set up Agent Console on Windows (run from the project root).
+setup.ps1 - set up Cadence on Windows (run from the project root).
   powershell -ExecutionPolicy Bypass -File setup.ps1                  set up / repair (safe to run again)
   powershell -ExecutionPolicy Bypass -File setup.ps1 --remove         remove the shortcuts
   powershell -ExecutionPolicy Bypass -File setup.ps1 --reset-presets  add the default (test) presets again

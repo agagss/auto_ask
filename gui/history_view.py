@@ -1,5 +1,5 @@
 """
-gui/history_view.py - the ⏪ Restore page of Agent Console (gui/gui.py).
+gui/history_view.py - the ⏪ Restore page of Cadence (gui/gui.py).
 
 Opened from the "⏪ Restore" cell of a session row in 🤖 Session records. On the left,
 every round of that session that changed files (local/file_history.py: one group per
@@ -317,8 +317,9 @@ def wire(ui: dict, *, hist_df, sessions_state, llm_state, lang_in, page_outputs,
             return none
         row = getattr(evt, "row_value", None)
         session = None
-        if row and len(row) >= 5:
-            session = next((s for s in sessions or [] if Path(s["dir"]).name == row[4]), None)
+        if row and len(row) >= 5:               # the row's session key, "<title>/<session>"
+            session = next((s for s in sessions or []
+                            if s.get("key", Path(s["dir"]).name) == row[4]), None)
         if session is None or session.get("kind") == "sync":
             return none
         return (*show_page(), session, *page_state(session, None, lang), "")

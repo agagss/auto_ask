@@ -44,6 +44,8 @@ class DeepSeekSession(ChatSession):
                             ":not(:has(svg path[d^='M2 4.88']))")
     SEND_BUTTON_SELECTORS = [SEND_BUTTON_SELECTOR]    # used by ChatSession.submit_prompt
     TOGGLE_SELECTOR = "div.ds-toggle-button"          # "DeepThink", "Search"
+    TOGGLE_TRIES = 3                  # the first try and 2 more (as ChatGPT's Think)
+    TOGGLE_CHECK_SEC = 5              # per try: wait for the toggle, then for its new state
 
     # Verified from the message-list HTML. Every message (user or assistant)
     # is one virtual-list item; the reply text is in the main-content block
@@ -147,21 +149,38 @@ class DeepSeekSession(ChatSession):
         """
         Inputs: label (str) - toggle text, "DeepThink" or "Search";
         on (bool|None) - wanted state; None = leave it.
-        Output: None. Clicks the toggle when aria-pressed differs. Problems
-        are printed, never raised.
+        Output: None. Up to TOGGLE_TRIES tries, each: wait up to TOGGLE_CHECK_SEC for
+        the toggle, click it when aria-pressed differs, then wait up to
+        TOGGLE_CHECK_SEC for aria-pressed to show the wanted state. Problems are
+        printed, never raised (the prompt is sent anyway).
         """
         if on is None:
             return
+        want = "true" if on else "false"
+        state = "on" if on else "off"
         button = self.page.locator(self.TOGGLE_SELECTOR, has_text=label).first
-        try:
-            await button.wait_for(state="visible", timeout=5000)
-            pressed = await button.get_attribute("aria-pressed") == "true"
-            if pressed != on:
+        for attempt in range(1, self.TOGGLE_TRIES + 1):
+            self.ensure_running()
+            try:
+                await button.wait_for(state="visible", timeout=self.TOGGLE_CHECK_SEC * 1000)
+                if await button.get_attribute("aria-pressed") == want:
+                    if attempt > 1:
+                        print(f"[DeepSeek] {label}: {state}")
+                    return
                 await button.click()
-                await self.page.wait_for_timeout(300)
-                print(f"[DeepSeek] {label}: {'on' if on else 'off'}")
-        except Exception as exc:
-            print(f"[DeepSeek] Could not set {label} to {on}: {exc}")
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + self.TOGGLE_CHECK_SEC
+                while loop.time() < deadline:
+                    if await button.get_attribute("aria-pressed") == want:
+                        print(f"[DeepSeek] {label}: {state}")
+                        return
+                    await asyncio.sleep(0.25)
+                print(f"[DeepSeek] {label} did not turn {state} "
+                      f"(try {attempt}/{self.TOGGLE_TRIES}).")
+            except Exception as exc:
+                print(f"[DeepSeek] Could not set {label} to {state} "
+                      f"(try {attempt}/{self.TOGGLE_TRIES}): {exc}")
+        print(f"[DeepSeek] Gave up setting {label} to {state}; sending anyway.")
 
     async def _button_ready(self, button) -> bool:
         """

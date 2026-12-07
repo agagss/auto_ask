@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# setup.sh - runs Agent Console straight from this project folder (nothing is copied
+# setup.sh - runs Cadence straight from this project folder (nothing is copied
 # or packed) and gives it a desktop shortcut with an icon.
 #
 #   bash setup.sh                  set up / repair (safe to run again)
@@ -17,13 +17,14 @@
 #      gui/presets.default.json (one per test in test/), so 📂 Load preset is not empty;
 #      then gives every preset without a group one: "test" for the test presets
 #      (names starting with test_), "misc" for all others (groups you set are kept)
-#   5. adds "Agent Console" to the app menu and the desktop, plus the `agent-console`
+#   5. adds "Cadence" to the app menu and the desktop, plus the `cadence`
 #      command, all pointing at run.sh in this folder (icon: local/media/img/icon.svg)
 # The shortcut stores this folder's path: after moving the project, run setup.sh again.
 set -euo pipefail
 
-APP_ID="agent-console"
-APP_NAME="Agent Console"
+APP_ID="cadence"
+APP_NAME="Cadence"
+OLD_APP_ID="agent-console"                       # the name before the rename to Cadence
 MIN_PY_MINOR=10
 ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)   # setup.sh lives in the project root
 VENV="$ROOT/.venv"
@@ -70,7 +71,22 @@ remove_shortcuts() {
   desk=$(desktop_dir)
   if [[ -n $desk ]]; then rm -f "$desk/$APP_ID.desktop"; fi
   if [[ -L $BIN_LINK ]]; then rm -f "$BIN_LINK"; fi
+  remove_old_shortcuts
   ok "Removed the $APP_NAME shortcuts (the project folder and .venv are unchanged)."
+}
+
+remove_old_shortcuts() {
+  # Inputs: none. Output: none; deletes the menu entry, desktop icon and command left by
+  # a setup from before the rename to Cadence (agent-console), so only Cadence's remain.
+  local desk found=""
+  if [[ -e $APPS/$OLD_APP_ID.desktop ]]; then rm -f "$APPS/$OLD_APP_ID.desktop"; found=1; fi
+  desk=$(desktop_dir)
+  if [[ -n $desk && -e $desk/$OLD_APP_ID.desktop ]]; then rm -f "$desk/$OLD_APP_ID.desktop"; found=1; fi
+  if [[ -L $HOME/.local/bin/$OLD_APP_ID ]]; then rm -f "$HOME/.local/bin/$OLD_APP_ID"; found=1; fi
+  if [[ -n $found ]]; then
+    update-desktop-database "$APPS" >/dev/null 2>&1 || true
+    ok "Removed the old Agent Console shortcuts and command (now: $APP_ID)."
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -285,7 +301,7 @@ write_desktop_file() {
 Type=Application
 Version=1.0
 Name=$APP_NAME
-GenericName=LLM Agent Console
+GenericName=LLM Coding Agents
 Comment=Run LLM coding agents (ChatGPT, Claude, Gemini) from a local web UI
 Exec="$exe"
 Path=$ROOT
@@ -308,9 +324,10 @@ EOF
 
 install_shortcuts() {
   # Inputs: none. Output: none; adds the app-menu entry, the desktop icon and the
-  # ~/.local/bin/agent-console command.
+  # ~/.local/bin/cadence command; the old Agent Console ones go (remove_old_shortcuts).
   step "Shortcut and icon"
   local icon desk
+  remove_old_shortcuts
   icon=$(pick_icon)
   chmod 755 "$ROOT/run.sh"
   mkdir -p "$APPS"

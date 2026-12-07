@@ -22,6 +22,11 @@ import re
 from pathlib import Path
 
 HIERARCHY = "hierarchy"                 # the request word for "only the hierarchy"
+# The start section [[start]] of every outline: everything before the first
+# declaration / section / heading (imports, constants, a preamble), the same in every
+# file type. A request asks for it with [[start]] (or [start]).
+START = "start"
+START_TITLE = "[[start]]"
 TEX_EXTS = (".tex",)
 MD_EXTS = (".md", ".markdown")
 MD_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
@@ -118,7 +123,34 @@ def build(path: Path, text: str, script_helper=None) -> dict | None:
     except Exception as e:                       # unknown type, missing grammar, bad source
         print(f"[Outline] No hierarchy for {path.name}: {e}")
         return None
-    return root if root.get("children") else None
+    if not root.get("children"):
+        return None
+    _add_start_node(root, text)
+    return root
+
+
+def _add_start_node(root: dict, text: str) -> None:
+    """
+    Inputs: root (dict) - an outline with at least one child; text (str) - the file.
+    Output: None. Puts the start section first among root's children: {"title":
+    "[[start]]", "start": 1, "end": n, "special": "start"} - lines 1..n, everything
+    before the first declaration / section / heading (blank lines right before it not
+    counted). Nothing is added when that is empty or already there.
+    """
+    children = root.get("children", [])
+    if any(c.get("special") == START for c in children):
+        return
+    firsts = [c["start"] for c in children if isinstance(c.get("start"), int) and c["start"] >= 1]
+    if not firsts:
+        return
+    lines = text.splitlines()
+    end = min(min(firsts) - 1, len(lines))
+    while end > 0 and not lines[end - 1].strip():
+        end -= 1
+    if end < 1:
+        return
+    children.insert(0, {"title": START_TITLE, "start": 1, "end": end, "children": [],
+                        "special": START})
 
 
 def size(text_lines: list[str], node: dict) -> int:
@@ -160,6 +192,11 @@ def find(root: dict, titles: list[str]) -> dict | None:
     """
     current = root
     for title in titles:
+        if current is root and title.strip("[] \t").casefold() == START:
+            current = next((c for c in root["children"] if c.get("special") == START), None)
+            if current is None:
+                return None
+            continue
         want = _norm(title)
         prefix = want[:-1] if want.endswith("]") else want
         children = current["children"]

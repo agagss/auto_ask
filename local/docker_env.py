@@ -36,7 +36,7 @@ With "Run in Docker" (bot.run_in_docker) a code agent's check works like this:
     build / program / test / test-suite run of the agent becomes one `docker run --rm`:
     the project folder is mounted at the SAME path (every host path the agents pass stays
     valid), the container runs as the host user (files it writes stay yours), HOME is a
-    per-language cache folder (~/.cache/agent-console/docker/<kind>, kept between runs:
+    per-language cache folder (~/.cache/cadence/docker/<kind>, kept between runs:
     npm, Maven, NuGet, Go caches) and the memory limit is the agent's RUN_MAX_MEMORY_MB.
     Some kinds get extra variables (KIND_ENV), tmpfs mounts (KIND_TMPFS) and files
     (KIND_FILES): C# runs with DOTNET_CLI_HOME in that cache folder (with NuGet's
@@ -102,7 +102,7 @@ DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 PULL_TIMEOUT = 1800
 BUILD_TAIL_CHARS = 3000
 CACHE_ROOT = (Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-              / "agent-console" / "docker")
+              / "cadence" / "docker")
 PLAYWRIGHT_IMAGE = "mcr.microsoft.com/playwright:v{v}-noble"
 PLAYWRIGHT_START_SEC = 120          # how long the Playwright server may take to listen
 
@@ -449,7 +449,7 @@ def ensure_image(kind: str, root: str | Path, work_dir: str | Path,
     None) - {kind: version} set in the GUI, used instead of docker/<lang>-version.txt.
     Output: (tag, problem) - the image to run in and "", or (None, text for the LLM)
     when docker/ has unusable lines or the build failed; (None, "") for kinds without an
-    image. The image is tagged agent-console-<kind>:<hash of the build files> (the
+    image. The image is tagged cadence-<kind>:<hash of the build files> (the
     version and the apt packages, never the Python / Node package lists) and only built
     when that tag is missing. Raises DockerUnavailable when Docker cannot be used.
     """
@@ -471,7 +471,7 @@ def ensure_image(kind: str, root: str | Path, work_dir: str | Path,
     for name in sorted(files):
         digest.update(f"\0{name}\0{files[name]}".encode("utf-8"))
     short = digest.hexdigest()[:12]
-    tag = f"agent-console-{kind}:{short}"
+    tag = f"cadence-{kind}:{short}"
     if _image_exists(tag):
         return tag, ""
 
@@ -534,7 +534,7 @@ class DockerRunner:
         Inputs: image (str) - the image tag (ensure_image); root (str | Path) - the
         project folder (mounted at the same path); kind (str) - its docker kind (picks
         the cache folder).
-        Output: None. Creates the cache folder ~/.cache/agent-console/docker/<kind>/home,
+        Output: None. Creates the cache folder ~/.cache/cadence/docker/<kind>/home,
         the kind's KIND_DIRS next to it and its KIND_FILES (C#: the NuGet migration
         marker in home/.local/share).
         """
@@ -671,7 +671,7 @@ class DockerRunner:
         # Docker allows only [a-zA-Z0-9][a-zA-Z0-9_.-] in a container name; a combined
         # image's kind ("javascript+python") has a "+", so every other character becomes "_".
         safe_kind = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self.kind).strip("_.-") or "run"
-        name = f"agent-console-{safe_kind}-{os.getpid()}-{next(self._counter)}"
+        name = f"cadence-{safe_kind}-{os.getpid()}-{next(self._counter)}"
         docker = ["docker", "run", "--rm", "--init", "--name", name, "--pids-limit", "1024",
                   "-w", str(workdir)]
         for m in mounts:
@@ -798,7 +798,7 @@ class PlaywrightServer:
                 raise RuntimeError(f"Could not pull {self.image}: "
                                    + (proc.stderr or proc.stdout).strip()[-500:])
         port = _free_port()
-        self.name = f"agent-console-playwright-{os.getpid()}-{port}"
+        self.name = f"cadence-playwright-{os.getpid()}-{port}"
         proc = _run(["docker", "run", "-d", "--init", "--ipc=host", "--network", "host",
                      "--name", self.name, self.image, "npx", "-y",
                      f"playwright@{self.version}", "run-server", "--port", str(port),

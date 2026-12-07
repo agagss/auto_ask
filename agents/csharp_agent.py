@@ -255,22 +255,22 @@ internal static class AutoTestEntry
         """
         Inputs: name (str) - sub-folder name ("home", "tmp" or "data").
         Output: list[Path] - candidate private folders, in order of preference:
-        /dev/shm/agent-console-dotnet-<uid>/<name> (tmpfs: shared mmap and flock
-        always work; only for "tmp"), <system temp>/agent-console-dotnet-<uid>/<name>,
-        <XDG_CACHE_HOME or ~/.cache>/agent-console/dotnet/<name>,
-        /var/tmp/agent-console-dotnet-<uid>/<name>. Nothing is created here.
+        /dev/shm/cadence-dotnet-<uid>/<name> (tmpfs: shared mmap and flock
+        always work; only for "tmp"), <system temp>/cadence-dotnet-<uid>/<name>,
+        <XDG_CACHE_HOME or ~/.cache>/cadence/dotnet/<name>,
+        /var/tmp/cadence-dotnet-<uid>/<name>. Nothing is created here.
         """
         uid = os.getuid() if hasattr(os, "getuid") else "user"
         out: list[Path] = []
         if name == "tmp" and os.path.isdir("/dev/shm"):
-            out.append(Path("/dev/shm") / f"agent-console-dotnet-{uid}" / name)
-        out.append(Path(tempfile.gettempdir()) / f"agent-console-dotnet-{uid}" / name)
+            out.append(Path("/dev/shm") / f"cadence-dotnet-{uid}" / name)
+        out.append(Path(tempfile.gettempdir()) / f"cadence-dotnet-{uid}" / name)
         cache = os.environ.get("XDG_CACHE_HOME")
         if not cache and os.environ.get("HOME"):
             cache = os.path.join(os.environ["HOME"], ".cache")
         if cache:
-            out.append(Path(cache) / "agent-console" / "dotnet" / name)
-        out.append(Path("/var/tmp") / f"agent-console-dotnet-{uid}" / name)
+            out.append(Path(cache) / "cadence" / "dotnet" / name)
+        out.append(Path("/var/tmp") / f"cadence-dotnet-{uid}" / name)
         return out
 
     @classmethod
@@ -319,7 +319,7 @@ internal static class AutoTestEntry
                 return False
             if not cls._writable_dir(folder):
                 return False
-            probe = folder / f".agent-console-probe-{os.getpid()}"
+            probe = folder / f".cadence-probe-{os.getpid()}"
             try:
                 fd = os.open(probe, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:

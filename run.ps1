@@ -1,13 +1,13 @@
-# run.ps1 - starts Agent Console on Windows (the counterpart of run.sh; setup.ps1's
-# shortcuts and the agent-console command run this).
+# run.ps1 - starts Cadence on Windows (the counterpart of run.sh; setup.ps1's
+# shortcuts and the cadence command run this).
 #
 #   run.ps1           start it, or re-open its page when it is already running
 #   run.ps1 --stop    stop it, together with the bots' Chrome windows it started
 #   run.ps1 --status  is it running, and on which address
 #   run.ps1 --log     open log\gui.log
 #
-# The app listens on http://127.0.0.1:7860/ (set AGENT_CONSOLE_PORT for another port).
-# Its pid is kept in %LOCALAPPDATA%\agent-console\app.pid.
+# The app listens on http://127.0.0.1:7860/ (set CADENCE_PORT for another port;
+# the old AGENT_CONSOLE_PORT is still read). Its pid is kept in %LOCALAPPDATA%\cadence\app.pid.
 # This file is ASCII only on purpose: Windows PowerShell 5.1 misreads UTF-8 without a BOM.
 
 $ErrorActionPreference = 'Stop'
@@ -18,19 +18,19 @@ $Py      = Join-Path $Venv 'Scripts\python.exe'
 $Gui     = Join-Path $Root 'gui\gui.py'
 $LogDir  = Join-Path $Root 'log'
 $Log     = Join-Path $LogDir 'gui.log'
-$State   = Join-Path $env:LOCALAPPDATA 'agent-console'
+$State   = Join-Path $env:LOCALAPPDATA 'cadence'
 $PidFile = Join-Path $State 'app.pid'
-$Port    = if ($env:AGENT_CONSOLE_PORT) { $env:AGENT_CONSOLE_PORT } else { '7860' }
+$Port    = if ($env:CADENCE_PORT) { $env:CADENCE_PORT } elseif ($env:AGENT_CONSOLE_PORT) { $env:AGENT_CONSOLE_PORT } else { '7860' }
 $Url     = "http://127.0.0.1:$Port/"
 
 function Show-Message($text, $isError) {
   # Inputs: $text - message; $isError - $true for an error. Output: none; prints it and,
-  # unless AGENT_CONSOLE_NO_POPUP is set (the agent-console command sets it, since it
+  # unless CADENCE_NO_POPUP is set (the cadence command sets it, since it
   # runs in a terminal), also shows a message box - shortcuts have no visible window.
   Write-Host $text
-  if (-not $env:AGENT_CONSOLE_NO_POPUP) {
+  if (-not $env:CADENCE_NO_POPUP) {
     $icon = if ($isError) { 16 } else { 64 }
-    try { (New-Object -ComObject WScript.Shell).Popup($text, 0, 'Agent Console', $icon) | Out-Null } catch { }
+    try { (New-Object -ComObject WScript.Shell).Popup($text, 0, 'Cadence', $icon) | Out-Null } catch { }
   }
 }
 
@@ -57,20 +57,20 @@ switch ($option) {
       # /T also ends python and the Chrome windows it started.
       & taskkill.exe /PID $app.Id /T /F | Out-Null
       Remove-Item -Force $PidFile -ErrorAction SilentlyContinue
-      Show-Message 'Agent Console was stopped.' $false
+      Show-Message 'Cadence was stopped.' $false
     } else {
-      Show-Message 'Agent Console is not running.' $false
+      Show-Message 'Cadence is not running.' $false
     }
     exit 0
   }
   '--status' {
-    if ($app) { Write-Host "Agent Console is running (pid $($app.Id)) on $Url" }
-    else { Write-Host 'Agent Console is not running.' }
+    if ($app) { Write-Host "Cadence is running (pid $($app.Id)) on $Url" }
+    else { Write-Host 'Cadence is not running.' }
     exit 0
   }
   '--log' {
     if (Test-Path $Log) { Start-Process notepad.exe -ArgumentList "`"$Log`"" }
-    else { Show-Message "There is no log yet ($Log); start Agent Console first." $false }
+    else { Show-Message "There is no log yet ($Log); start Cadence first." $false }
     exit 0
   }
   default { Show-Message "Unknown option: $option (use --stop, --status or --log)." $true; exit 1 }
@@ -82,8 +82,6 @@ if (-not (Test-Path $Py)) { Show-Message "No .venv in $Root - run setup.ps1 firs
 if (-not (Test-Path $Gui)) { Show-Message "$Gui not found." $true; exit 1 }
 New-Item -ItemType Directory -Force -Path $State, $LogDir | Out-Null
 
-$chromeFile = Join-Path $Venv 'chrome-path.txt'
-if (Test-Path $chromeFile) { $env:AGENT_CONSOLE_CHROME = (Get-Content $chromeFile -Raw).Trim() }
 $env:VIRTUAL_ENV         = $Venv
 $env:PATH                = "$(Join-Path $Venv 'Scripts');$env:PATH"
 $env:GRADIO_SERVER_PORT  = $Port
@@ -95,4 +93,4 @@ $cmdLine = '/d /c ""' + $Py + '" "' + $Gui + '" > "' + $Log + '" 2>&1"'
 $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WorkingDirectory $Root `
                       -WindowStyle Hidden -PassThru
 Set-Content -Path $PidFile -Value $proc.Id -Encoding ASCII
-Write-Host "Agent Console is starting on $Url (log: $Log); it opens in your browser."
+Write-Host "Cadence is starting on $Url (log: $Log); it opens in your browser."

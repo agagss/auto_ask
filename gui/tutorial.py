@@ -1,5 +1,5 @@
 """
-gui/tutorial.py - the "📖 Tutorial" page of Agent Console (gui/gui.py).
+gui/tutorial.py - the "📖 Tutorial" page of Cadence (gui/gui.py).
 
 tutorial_html(lang, font_size, font_style) returns the whole page as HTML, text only (no
 pictures): one real example run from start to finish (ChatGPT builds a small Python
@@ -45,7 +45,7 @@ TUTORIAL_CSS = """
 TEXT = {
     "en": """
 <h2>📖 Tutorial</h2>
-<p>Agent Console runs an LLM coding agent in a real browser window. You describe a task;
+<p>Cadence runs an LLM coding agent in a real browser window. You describe a task;
 it sends the task and your project's file tree to ChatGPT, Claude, Gemini or DeepSeek,
 writes the code the LLM answers with into your folder, builds and tests it, and sends the
 results back - round after round, until the task is done.</p>
@@ -70,6 +70,18 @@ That is enough to start. The more precise the task, the better the result, e.g.:
 - train.py runs the whole thing and prints the loss every 100 steps
 - README.md explains each part step by step for a beginner
 - add a test for every module</pre></div>
+
+<div class="tut-step"><b class="num">Long task? Split it (optional).</b> Press
+<b>＋ Add task</b> under <b>Task</b> for each further part; ✕ removes a box. <b>Run</b>
+does Task 1 first. Only when it ends with success, Task 2 starts and resumes the
+<b>same chat</b> (same URL), then Task 3, and so on. The first task that does not succeed
+(or <b>Stop</b>, or an error) ends the chain; the later ones are not run. For example:
+<pre>Task 1: write the character tokenizer and its tests
+Task 2: add the tiny transformer model and its tests
+Task 3: write train.py and README.md</pre>
+Parts that build on each other in this way work best. It needs <b>Login to LLM</b> (a
+signed-out chat cannot be reopened). Output folder, title, Include / Ignore, Test files
+and options are the same for every task; Retries counts for each task on its own.</div>
 
 <div class="tut-step"><b class="num">Step 3 - Choose the input root folder.</b> Type a
 folder, e.g. <code>~/projects/tiny_llm</code>, or press 📂 to pick one. A folder that does
@@ -99,7 +111,7 @@ it back if you changed it.</div>
 <div class="tut-step"><b class="num">Step 7 - Options.</b> For this example:
 <b>Login to LLM</b> on, <b>Headless</b> off (you want to see the browser), <b>Delete chat
 when finished</b> off (so you can read the chat on chatgpt.com later), <b>Run in Docker</b>
-off, <b>Max rounds</b> 5, <b>Retries</b> 6.</div>
+off, <b>Retries</b> 6.</div>
 
 <div class="tut-step"><b class="num">Step 8 - Press Run.</b> A Chrome window opens on
 chatgpt.com. The first time, log in there - the run waits for you and goes on by itself
@@ -126,7 +138,7 @@ folder holds the project, for example <code>tokenizer.py</code>, <code>model.py<
 <code>train.py</code>, <code>data/tiny.txt</code> and <code>README.md</code> (the exact
 files are the LLM's choice). Run <code>python train.py</code> in that folder to train the
 model yourself. Every version of every changed file is kept:
-<code>python -m local.file_history log/&lt;run folder&gt; list</code> and
+<code>python -m local.file_history log/&lt;chat title&gt;/&lt;run folder&gt; list</code> and
 <code>restore &lt;file&gt; &lt;version&gt;</code>.</div>
 
 <div class="tut-step"><b class="num">Step 11 - Afterwards.</b> <b>📜 Show log</b> lists the
@@ -148,9 +160,10 @@ free fonts to download.</li>
 <tr><td>＋ New run</td><td>The run form: set up and start runs; their live logs appear
 under it.</td></tr>
 <tr><td>🤖 AI records</td><td>One button per LLM (ChatGPT, Claude, Gemini, DeepSeek). Each
-lists every saved conversation and project sync of that LLM: title, start time, rounds,
-type and status. Click a title to read the chat; click its ☐ cell (or ☑ Select all) and
-🗑 Delete selected to delete the chat on the site and its local log.</td></tr>
+lists every saved run (session) and project sync of that LLM: title, start time, rounds,
+type and status. Click a row to read the whole chat of its title, shown from where that run
+starts; click its ☐ cell (or ☑ Select all) and 🗑 Delete selected to delete its whole
+title: every chat of it on the site and every local log of all its runs.</td></tr>
 <tr><td>📜 Show log</td><td>Every run started from the GUI, newest first: start time,
 LLM, task, result and duration. Click a row to read that run's full console output;
 🗑 Delete this log removes it (not while it is running).</td></tr>
@@ -164,14 +177,21 @@ asks first).</td></tr>
 <code>misc</code>).</td></tr>
 <tr><td>📂 Load preset</td><td>Lists the presets by group (click a group to open it);
 picking one fills in the form. 🗑 Delete removes presets.</td></tr>
-<tr><td>LLM</td><td>Which site does the work. With Claude a <b>Normal / Project</b> switch
-appears (see below).</td></tr>
+<tr><td>LLM</td><td>Which site does the work, or <b>Local</b> for a model on your own
+computer (see below). With Claude a <b>Normal / Project</b> switch appears (see below).</td></tr>
+<tr><td>Local server URL / Model name</td><td>Shown only for <b>Local</b>: the model
+server's API address and model (see <i>A local LLM</i> below).</td></tr>
 <tr><td>Task</td><td>What to create or change. Enter starts a new line.</td></tr>
+<tr><td>＋ Add task</td><td>Adds a further task box (✕ removes it). The tasks run one after
+the other in the first task's chat, each only after the one before succeeded; the chain
+stops at the first failure or when all are done. Needs Login to LLM. Each task gets its
+own session record and rounds; the run has one live log, which marks them
+<code>Task 2/3</code>. Empty boxes are skipped. Presets save the added tasks too.</td></tr>
 <tr><td>Input root folder</td><td>The project (required). Include / Ignore are matched
 inside it. The agent for each file is picked from its type, so a project may mix
 languages and documents.</td></tr>
 <tr><td>↳ Include</td><td>Blue chips: the only files the LLM sees (empty = all). Every
-file is still built and tested.</td></tr>
+file is still copied; Python's pytest suite runs only the included test files.</td></tr>
 <tr><td>↳ Ignore</td><td>Red chips: files and folders the run never copies, shows, sends or
 touches. Filled in from the languages found in the root.</td></tr>
 <tr><td>↳ Test files</td><td>Green chips: the project's own programs every check runs after
@@ -187,11 +207,12 @@ first (never overwriting) and only the copy is changed.</td></tr>
 DeepSeek).</td></tr>
 <tr><td>Headless</td><td>No visible browser window - only once you are signed in.</td></tr>
 <tr><td>Delete chat when finished</td><td>Removes the chat on the site afterwards (the
-local log stays).</td></tr>
+local log stays). With added tasks it is removed once, when the last task ends or a task
+is not resolved; after Stop or an error in an earlier task the chat is kept.</td></tr>
 <tr><td>Run in Docker</td><td>Builds, programs and tests run in a container made from the
 project's <code>docker/</code> folder. Needs a working <code>docker</code>.</td></tr>
-<tr><td>Max rounds / Retries</td><td>Working rounds per run / retries of a failing browser
-action.</td></tr>
+<tr><td>Retries</td><td>Follow-up rounds after the first reply, for each task, to fix
+failing checks or unapplied parts.</td></tr>
 <tr><td>Run / Stop</td><td>Run starts a run in the background (several can run at once:
 each needs its own output folder and title). Stop stops every run; each live log also
 has its own Stop. Press Stop again to force it.</td></tr>
@@ -202,20 +223,77 @@ name</b> (opened, or created when it does not exist). The <b>Files to sync</b> (
 pattern per line, e.g. <code>src/</code>, <code>*.md</code>, <code>!tests/</code>) are
 uploaded first, then a new chat starts inside the project. Leave the task empty to only
 sync the files (the button becomes <b>🔄 Sync files</b>).</p>
+<h4>A local LLM (Local)</h4>
+<p>Pick <b>Local</b> in <b>LLM</b> to use a model running on your own computer instead of a
+website. No browser opens and there is no login: Cadence talks straight to the model
+server's API. Any server with an OpenAI-compatible API works: llama.cpp's
+<code>llama-server</code>, Ollama, LM Studio, vLLM.</p>
+<ol>
+<li><b>Start the model server first</b> and leave it running. With the llama.cpp chat GUI
+(<code>python3 gui.py</code>, opens at <code>http://127.0.0.1:7861</code>): set the model,
+context size and memory, press <b>▶ Start Server</b> and wait for "🟢 Server ready". Give it a
+large context (65536 or more if it fits): the agent prompt and the files are long.</li>
+<li>In Cadence, <b>LLM</b>: <b>Local</b>. Two fields appear under it:
+<b>Local server URL</b> - the model server's API, e.g.
+<code>http://127.0.0.1:8080/v1</code> for llama-server; and <b>Model name</b> - leave it empty
+(the server's first model is used).</li>
+<li>Give the run a <b>Title</b>, fill in the rest as usual and press <b>Run</b>.</li>
+</ol>
+<div class="tut-step"><b class="num">Example - the tiny_llm run with a local model.</b>
+In the llama GUI: Model path empty (the first <code>*UD-Q3_K_XL*.gguf</code> in
+<code>~/models</code>), Context size <code>65536</code>, GPU memory limit <code>max</code>,
+CPU RAM limit <code>max</code>, llama-server port <code>8080</code> → <b>▶ Start Server</b>.
+Then in Cadence:
+<pre>LLM               Local
+Local server URL  http://127.0.0.1:8080/v1
+Model name        (empty)
+Task              Make a Python project on how to build and train a small LLM model.
+Input root folder ~/projects/tiny_llm_local
+Title             tiny_llm_local
+Retries           6</pre>
+Press <b>Run</b>. The live log starts with
+<pre>[Local] Using Qwen3.6-35B-A3B-UD-Q3_K_XL.gguf at http://127.0.0.1:8080/v1.
+[Local] Prompt length: 9,214 (1 messages).</pre>
+and then goes on like any other run. The chat is in
+<code>log/local_chats/&lt;id&gt;.json</code>; run again with the title
+<code>tiny_llm_local</code> to continue it. When you are done, press <b>■ Stop Server</b> in
+the llama GUI.</div>
+<p><b>Two ports, two programs:</b> <code>7861</code> is the llama GUI's web page (for you, in
+the browser); <code>8080</code> is <code>llama-server</code>, which runs the model (for
+programs). Cadence must talk to the model, so its URL uses 8080 plus <code>/v1</code>.
+If you change "llama-server port" in the llama GUI, change the URL to match.</p>
+<table>
+<tr><td>Local server URL</td><td>Empty = the <code>LOCAL_LLM_URL</code> environment variable,
+else <code>http://localhost:11434/v1</code> (Ollama). LM Studio:
+<code>http://localhost:1234/v1</code>.</td></tr>
+<tr><td>Model name</td><td>Only needed when the server has several models. Empty =
+<code>LOCAL_LLM_MODEL</code>, else the server's first model. The names are listed at
+<code>&lt;URL&gt;/models</code>.</td></tr>
+</table>
+<p class="tut-note">Each chat is saved in <code>log/local_chats/</code>, so the same title
+resumes it and ＋ Add task chains work (no login needed). The server has one slot: don't chat
+in the llama GUI while a run is going. After the server was restarted, a resumed chat is read
+again in full once, which takes a while for a long chat. Login to LLM, Headless and the
+pause hotkeys do nothing for Local; an external action is asked in the terminal the app was
+started from.</p>
 
 <h3>3. What a run keeps: meta.json, the file history and ⏪ Restore</h3>
-<p>Every run has its own folder <code>log/&lt;start time&gt;_&lt;task&gt;/</code>:
-<code>history.jsonl</code> (every message and answer, one line each, numbered by
-<b>round</b>), <code>meta.json</code> (what the run is and how it went, below),
-<code>file_history/</code> (every version of every file the LLM changed, by round) and
-<code>checkpoints/</code> (the shadow git repository used to roll a worse attempt back).
-<b>🤖 Session records → 🔍 See detail</b> shows meta.json as a Key / Value table. For the
-example above it looks like this once the run is done:</p>
+<p>Every chat title has one folder <code>log/&lt;chat title&gt;/</code>, shared by all its
+runs: <code>meta.json</code> (what they share: the title, the LLM, every chat address and
+the resume token) and <code>history.jsonl</code> (every message and answer of every run, one
+line each; a line marks where each run starts). In it, every run has its own folder
+<code>&lt;start time&gt;_&lt;task&gt;/</code>: <code>session_meta.json</code> (what the run
+is and how it went, below) and <code>file_history/</code> (every version of every file the
+LLM changed, by round). <b>🤖 Session records</b> lists one row per run; clicking a row shows
+the title's whole conversation, scrolled to where that run starts. A title is only deleted
+as a whole, with all its runs. <b>🔍 See detail</b> shows session_meta.json and the title's
+meta.json as a Key / Value table. For the example above, session_meta.json looks like this
+once the run is done:</p>
 <pre>{
   "chat_start_time": "20261201_101530",
-  "chat_title": "[ChatGPTSession autobot]: tiny_llm",
-  "bot": "ChatGPTSession",
+  "session": "20261201_101530_Make_a_Pyt_and_more",
   "round_idx": 7,
+  "exchanges": 7,
   "url": "https://chatgpt.com/c/6754a1f0-...",
   "chat_urls": ["https://chatgpt.com/c/6754a1f0-..."],
   "started_at": "2026-12-01T10:15:31",
@@ -225,13 +303,10 @@ example above it looks like this once the run is done:</p>
   "pipeline": "multi",
   "status": "success",
   "phase": "check 3: pass",
-  "checkpoints": "log/20261201_101530_Make_a_Pyt_and_more/checkpoints/tiny_llm-1a2b3c4d.git",
-  "best_attempt": 3,
   "tests": 5,
   "tests_removed": [],
   "attempt": 3,
-  "last_check": {"attempt": 3, "ok": true, "result": "everything passing",
-                 "rolled_back": false},
+  "last_check": {"attempt": 3, "ok": true, "result": "everything passing"},
   "finished_at": "2026-12-01T10:24:02",
   "checklist": {"task_1: tokenizer": "done", "task_2: model": "done",
                 "task_3: train.py": "done"},
@@ -242,12 +317,13 @@ example above it looks like this once the run is done:</p>
 <table>
 <tr><td>chat_start_time</td><td>When the session started (<code>YYYYMMDD_HHMMSS</code>); the run
 folder's name starts with it.</td></tr>
-<tr><td>chat_title</td><td>The name the chat is saved under: <code>[&lt;bot&gt; autobot]:
-</code> + the Title field (or the folder name). A run with the same title resumes this
-chat.</td></tr>
-<tr><td>bot</td><td>The session class: <code>ChatGPTSession</code>, <code>ClaudeSession</code>,
-<code>GeminiSession</code> or <code>DeepSeekSession</code> - which 🤖 Session records list
-shows the run.</td></tr>
+<tr><td>session</td><td>The run's folder in <code>log/&lt;chat title&gt;/</code>. The title
+(<code>[&lt;bot&gt; autobot]: </code> + the Title field, or the folder name), the session
+class (<code>bot</code>: which 🤖 Session records list shows the run), every chat address of
+all its runs and the resume token are in that folder's <code>meta.json</code>. A run with
+the same title resumes the chat.</td></tr>
+<tr><td>exchanges</td><td>How many messages this run sent (its lines in the title's
+<code>history.jsonl</code>).</td></tr>
 <tr><td>round_idx</td><td>How many replies the chat holds now (the <b>Rounds</b> column). A
 resumed chat goes on counting where it stopped.</td></tr>
 <tr><td>url</td><td>The chat's address at the last exchange.</td></tr>
@@ -265,13 +341,10 @@ agent of its type), <code>sync</code> for a Claude project file sync.</td></tr>
 <code>sending the task to the LLM</code>, <code>check 2: running</code>, <code>round 3/6:
 waiting for the LLM</code>, <code>check 3: pass</code> ...</td></tr>
 <tr><td>attempt / last_check</td><td>The number of the last check, and its result:
-<code>ok</code>, <code>result</code> (<code>everything passing</code>, <code>2 failing
-check(s)</code>, <code>the entry point failed</code>) and <code>rolled_back</code> (the
-attempt was worse, so the folder went back to the best one).</td></tr>
+<code>ok</code> and <code>result</code> (<code>everything passing</code>, <code>2 failing
+check(s)</code>, <code>a test file (or the build) failed</code>).</td></tr>
 <tr><td>last_error / error</td><td>The output of the last failed check (dropped on success),
 and for a failed run why it failed.</td></tr>
-<tr><td>checkpoints / best_attempt</td><td>The shadow git repository of the folder, and the
-best attempt so far - a failed run ends with the folder put back to it.</td></tr>
 <tr><td>tests / tests_removed</td><td>How many tests are kept (the LLM's and your acceptance
 tests), and the tests the LLM dropped: <code>{"id", "path", "reason"}</code>.</td></tr>
 <tr><td>checklist</td><td>The LLM's task checklist as it is now: <code>{"item": "done" |
@@ -304,7 +377,7 @@ as a diff against the file now (red lines go, green lines come back), files dele
 created since included; data files and images (.csv, .png ...) are never compared.
 <b>⏪ Restore these files</b> asks first, then writes them back; the restore is a new round
 itself, so it can be undone. In a terminal: <code>python -m local.file_history
-log/&lt;run folder&gt; rounds</code> and <code>restore-round &lt;id&gt;</code>.</p>
+log/&lt;chat title&gt;/&lt;run folder&gt; rounds</code> and <code>restore-round &lt;id&gt;</code>.</p>
 <p><b>Resuming a chat</b> (same title): the files you changed yourself since are sent to the
 LLM first as a diff, with the folder hierarchy; it answers <code>### This is a modified
 offline diff acknowledgement</code> and then goes on. Files you added or deleted are not
@@ -314,20 +387,23 @@ sent: the hierarchy shows them. With no change it is told to keep doing its task
 <ul>
 <li>Tell the LLM what to use and what not to ("numpy only", "no network"), how big the
 result should be and how it is tested - it follows the task literally.</li>
+<li>A long job with separable parts: give each part its own box with <b>＋ Add task</b>.
+Each is checked before the next starts. If the chain stops, remove the finished boxes
+(move the unfinished one into <b>Task</b>) and run again with the same title.</li>
 <li>If a reply only describes changes and the run stops with "created or changed no
 files", the LLM used its own tools (code execution, Canvas, file downloads): turn those
 off on the site and run again with the same title.</li>
 <li>Closing the bot's browser window stops its run at once.</li>
 <li>▾ / ▸ fold the folder fields, the input group, the prompt and each live log away.</li>
-<li>All logs are in <code>log/</code> inside the Agent Console folder.</li>
-<li>Moved or copied the Agent Console folder? Run <code>setup.sh</code> /
+<li>All logs are in <code>log/</code> inside the Cadence folder.</li>
+<li>Moved or copied the Cadence folder? Run <code>setup.sh</code> /
 <code>setup.ps1</code> again in the new place: it points the shortcuts there and rebuilds
 <code>.venv</code>, whose scripts still name the old folder.</li>
 </ul>
 """,
     "zh": """
 <h2>📖 教程</h2>
-<p>智能体控制台在真实的浏览器窗口中运行 LLM 编程智能体。你描述一个任务；它把任务和项目的文件树发送给
+<p>Cadence 在真实的浏览器窗口中运行 LLM 编程智能体。你描述一个任务；它把任务和项目的文件树发送给
 ChatGPT、Claude、Gemini 或 DeepSeek，把 LLM 回复的代码写入你的文件夹，构建并测试，再把结果发回去 -
 一轮接一轮，直到任务完成。</p>
 <p class="tut-note">整个界面（包括本页）的字号和字体在右上角的 <b>⚙️ 设置</b>中调整，下次打开时仍会记住。</p>
@@ -350,6 +426,16 @@ ChatGPT、Claude、Gemini 或 DeepSeek，把 LLM 回复的代码写入你的文�
 - README.md 面向初学者一步一步解释每个部分
 - 每个模块都写测试</pre></div>
 
+<div class="tut-step"><b class="num">任务很长？拆开来做（可选）。</b>每多一部分，就点<b>任务</b>下方的
+<b>＋ 添加任务</b>；✕ 删除一个输入框。点<b>运行</b>后先做任务 1。只有它成功结束，任务 2 才开始，并恢复
+<b>同一个对话</b>（同一地址），然后是任务 3，依此类推。第一个没有成功的任务（或点<b>停止</b>、或出错）会结束整个链，
+之后的任务不再运行。例如：
+<pre>任务 1：编写字符级分词器及其测试
+任务 2：添加微型 transformer 模型及其测试
+任务 3：编写 train.py 和 README.md</pre>
+这样层层递进的部分效果最好。需要勾选<b>登录 LLM</b>（未登录的对话无法重新打开）。输出文件夹、标题、包含 / 忽略、
+测试文件和选项对每个任务都相同；重试次数按每个任务单独计算。</div>
+
 <div class="tut-step"><b class="num">第 3 步 - 选择输入根文件夹。</b>输入一个文件夹，例如
 <code>~/projects/tiny_llm</code>，或点 📂 选择。不存在的文件夹会新建为空文件夹 - 然后由 LLM 自己创建所有文件。
 如果是已有项目，就选它的文件夹：它的文件树会随任务一起发送。</div>
@@ -370,7 +456,7 @@ ChatGPT、Claude、Gemini 或 DeepSeek，把 LLM 回复的代码写入你的文�
 
 <div class="tut-step"><b class="num">第 7 步 - 选项。</b>本例中：<b>登录 LLM</b> 打开，<b>无头模式</b>关闭
 （你要看到浏览器），<b>完成后删除对话</b>关闭（之后还能在 chatgpt.com 上查看对话），<b>在 Docker 中运行</b>关闭，
-<b>最大轮数</b> 5，<b>重试次数</b> 6。</div>
+<b>重试次数</b> 6。</div>
 
 <div class="tut-step"><b class="num">第 8 步 - 点击运行。</b>会打开一个 Chrome 窗口进入 chatgpt.com。
 第一次需要在其中登录 - 运行会等待，登录后自动继续。之后可以把窗口放到后台：不需要焦点也能正常工作。</div>
@@ -391,7 +477,7 @@ ChatGPT、Claude、Gemini 或 DeepSeek，把 LLM 回复的代码写入你的文�
 <div class="tut-step"><b class="num">第 10 步 - 结果。</b>运行结束后，文件夹中就是这个项目，例如
 <code>tokenizer.py</code>、<code>model.py</code>、<code>train.py</code>、<code>data/tiny.txt</code> 和
 <code>README.md</code>（具体文件由 LLM 决定）。在该文件夹中运行 <code>python train.py</code> 即可自己训练模型。
-每个被修改文件的每个版本都会保留：<code>python -m local.file_history log/&lt;运行文件夹&gt; list</code> 和
+每个被修改文件的每个版本都会保留：<code>python -m local.file_history log/&lt;对话标题&gt;/&lt;运行文件夹&gt; list</code> 和
 <code>restore &lt;file&gt; &lt;version&gt;</code>。</div>
 
 <div class="tut-step"><b class="num">第 11 步 - 之后。</b><b>📜 查看日志</b>列出这次运行及其完整的控制台输出；
@@ -408,9 +494,9 @@ LLM 从上次停下的地方继续。</div>
 <h4>左侧栏</h4>
 <table>
 <tr><td>＋ 新建运行</td><td>运行表单：设置并启动运行；实时日志显示在它下方。</td></tr>
-<tr><td>🤖 AI 记录</td><td>每个模型一个按钮（ChatGPT、Claude、Gemini、DeepSeek）。列出该模型保存的所有对话和项目同步：
-标题、开始时间、轮数、类型和状态。点击标题查看对话；勾选 ☐ 单元格（或 ☑ 全选）后点 🗑 删除所选，
-可删除网站上的对话及其本地日志。</td></tr>
+<tr><td>🤖 AI 记录</td><td>每个模型一个按钮（ChatGPT、Claude、Gemini、DeepSeek）。列出该模型保存的每次运行（会话）和项目同步：
+标题、开始时间、轮数、类型和状态。点击一行查看其标题的完整对话，并定位到这次运行开始的地方；勾选 ☐ 单元格（或 ☑ 全选）后点
+🗑 删除所选，会删除整个标题：网站上该标题的所有对话及其所有运行的本地日志。</td></tr>
 <tr><td>📜 查看日志</td><td>从本界面启动的每次运行，最新在前：开始时间、模型、任务、结果和用时。点击一行查看完整的控制台输出；
 🗑 删除此日志可删除它（运行中不可删除）。</td></tr>
 <tr><td>📖 教程</td><td>本页面（字体：⚙️ 设置）。</td></tr>
@@ -420,11 +506,15 @@ LLM 从上次停下的地方继续。</div>
 <table>
 <tr><td>💾 保存预设</td><td>把整个表单以一个名称和一个分组保存（默认 <code>misc</code>）。</td></tr>
 <tr><td>📂 加载预设</td><td>按分组列出预设（点击分组展开）；选择一个即填入表单。🗑 删除可删除预设。</td></tr>
-<tr><td>模型</td><td>由哪个网站完成工作。选择 Claude 时会出现<b>普通 / 项目</b>切换（见下文）。</td></tr>
+<tr><td>模型</td><td>由哪个网站完成工作，或选 <b>Local</b> 使用自己电脑上的模型（见下文）。选择 Claude 时会出现<b>普通 / 项目</b>切换（见下文）。</td></tr>
+<tr><td>本地服务器地址 / 模型名称</td><td>仅在选择 <b>Local</b> 时显示：模型服务器的 API 地址和模型（见下文<i>本地 LLM</i>）。</td></tr>
 <tr><td>任务</td><td>要创建或修改什么。按 Enter 换行。</td></tr>
+<tr><td>＋ 添加任务</td><td>增加一个任务输入框（✕ 删除）。这些任务在第一个任务的对话中依次运行，前一个成功后
+才运行下一个；遇到第一个失败或全部完成时停止。需要登录 LLM。每个任务有自己的会话记录和轮数；整个运行只有一个
+实时日志，其中用 <code>Task 2/3</code> 标记。空输入框会被跳过。预设也会保存添加的任务。</td></tr>
 <tr><td>输入根文件夹</td><td>项目本身（必填）。包含 / 忽略在其中匹配。每个文件的智能体按文件类型选择，
 所以一个项目可以混合多种语言和文档。</td></tr>
-<tr><td>↳ 包含</td><td>蓝色标签：LLM 只看到这些文件（留空 = 全部）。所有文件仍会被构建和测试。</td></tr>
+<tr><td>↳ 包含</td><td>蓝色标签：LLM 只看到这些文件（留空 = 全部）。所有文件仍会被复制；Python 的 pytest 测试套件只运行包含的测试文件。</td></tr>
 <tr><td>↳ 忽略</td><td>红色标签：运行从不复制、显示、发送或改动的文件和文件夹。按根文件夹中发现的语言自动填写。</td></tr>
 <tr><td>↳ 测试文件</td><td>绿色标签：每次检查在 LLM 的测试之后运行的项目自身程序（默认 <code>main.py</code>、
 <code>index.html</code>、<code>Main.java</code> ……）。每个都必须无错误地运行结束。名称在任意深度匹配，含 <code>/</code>
@@ -434,10 +524,11 @@ LLM 从上次停下的地方继续。</div>
 <tr><td>智能体提示词</td><td>对话开始时发给 LLM 的回复格式。</td></tr>
 <tr><td>登录 LLM</td><td>是否登录llm网页，第一次需要手动输入用户名密码等（Claude 和 DeepSeek 强制开启）。</td></tr>
 <tr><td>无头模式</td><td>不显示浏览器窗口 - 仅在已经登录后使用。</td></tr>
-<tr><td>完成后删除对话</td><td>结束后删除网站上的对话（本地日志保留）。</td></tr>
+<tr><td>完成后删除对话</td><td>结束后删除网站上的对话（本地日志保留）。有添加的任务时只删除一次：最后一个任务结束时，
+或某个任务未解决时；较早的任务中点停止或出错时，对话会保留。</td></tr>
 <tr><td>在 Docker 中运行</td><td>构建、程序和测试都在由项目 <code>docker/</code> 文件夹构建的容器中运行。
 需要可用的 <code>docker</code>。</td></tr>
-<tr><td>最大轮数 / 重试次数</td><td>每次运行的工作轮数 / 浏览器操作失败时的重试次数。</td></tr>
+<tr><td>重试次数</td><td>每个任务在第一次回复之后的后续轮数，用于修复失败的检查或未应用的部分。</td></tr>
 <tr><td>运行 / 停止</td><td>运行会在后台启动一次运行（可以同时运行多个：每个需要自己的输出文件夹和标题）。
 停止会停止所有运行；每个实时日志也有自己的停止按钮。再按一次停止会强制停止。</td></tr>
 </table>
@@ -445,18 +536,60 @@ LLM 从上次停下的地方继续。</div>
 <p>选择 <b>Claude</b> 和<b>项目</b>后，标题变为 claude.ai 的<b>项目名称</b>（存在则打开，否则新建）。
 先上传<b>同步到项目的文件</b>（每行一个模式，例如 <code>src/</code>、<code>*.md</code>、<code>!tests/</code>），
 然后在项目内新建对话。任务留空则只同步文件（按钮变为 <b>🔄 同步文件</b>）。</p>
+<h4>本地 LLM（Local）</h4>
+<p>在<b>模型</b>中选择 <b>Local</b>，就用你自己电脑上运行的模型代替网站。不会打开浏览器，也不需要登录：
+Cadence 直接调用模型服务器的 API。任何兼容 OpenAI API 的服务器都可以：llama.cpp 的
+<code>llama-server</code>、Ollama、LM Studio、vLLM。</p>
+<ol>
+<li><b>先启动模型服务器</b>并保持运行。使用 llama.cpp 聊天界面（<code>python3 gui.py</code>，打开
+<code>http://127.0.0.1:7861</code>）：设置模型、上下文大小和内存，点击 <b>▶ Start Server</b>，等待
+“🟢 Server ready”。上下文尽量大（放得下的话 65536 或更多）：智能体提示词和文件都很长。</li>
+<li>在 Cadence 中，<b>模型</b>选 <b>Local</b>，下方会出现两个字段：<b>本地服务器地址</b> - 模型服务器的 API，
+llama-server 例如 <code>http://127.0.0.1:8080/v1</code>；<b>模型名称</b> - 留空（使用服务器的第一个模型）。</li>
+<li>给这次运行填一个<b>标题</b>，其余照常填写，然后点击<b>运行</b>。</li>
+</ol>
+<div class="tut-step"><b class="num">例子 - 用本地模型完成 tiny_llm 运行。</b>
+在 llama 界面中：模型路径留空（使用 <code>~/models</code> 中第一个 <code>*UD-Q3_K_XL*.gguf</code>），上下文大小
+<code>65536</code>，GPU 内存上限 <code>max</code>，CPU 内存上限 <code>max</code>，llama-server 端口 <code>8080</code>
+→ <b>▶ Start Server</b>。然后在 Cadence 中：
+<pre>模型          Local
+本地服务器地址  http://127.0.0.1:8080/v1
+模型名称       （留空）
+任务          做一个 Python 项目，演示如何搭建并训练一个小型 LLM 模型。
+输入根文件夹    ~/projects/tiny_llm_local
+标题          tiny_llm_local
+重试次数       6</pre>
+点击<b>运行</b>。实时日志开头是
+<pre>[Local] Using Qwen3.6-35B-A3B-UD-Q3_K_XL.gguf at http://127.0.0.1:8080/v1.
+[Local] Prompt length: 9,214 (1 messages).</pre>
+之后和其他运行一样。对话保存在 <code>log/local_chats/&lt;id&gt;.json</code>；用标题 <code>tiny_llm_local</code>
+再运行即可继续。用完后在 llama 界面点击 <b>■ Stop Server</b>。</div>
+<p><b>两个端口，两个程序：</b><code>7861</code> 是 llama 聊天界面的网页（给你在浏览器中用）；<code>8080</code> 是
+<code>llama-server</code>，真正运行模型的程序（给其他程序用）。Cadence 要直接和模型通信，所以地址用 8080 加
+<code>/v1</code>。如果在 llama 界面中改了 “llama-server port”，地址里的端口也要一起改。</p>
+<table>
+<tr><td>本地服务器地址</td><td>留空 = 环境变量 <code>LOCAL_LLM_URL</code>，否则
+<code>http://localhost:11434/v1</code>（Ollama）。LM Studio：<code>http://localhost:1234/v1</code>。</td></tr>
+<tr><td>模型名称</td><td>只有服务器有多个模型时才需要。留空 = <code>LOCAL_LLM_MODEL</code>，否则使用服务器的第一个模型。
+模型名列在 <code>&lt;地址&gt;/models</code>。</td></tr>
+</table>
+<p class="tut-note">每个对话保存在 <code>log/local_chats/</code> 中，所以同一标题会恢复它，＋ 添加任务的任务链也能用（不需要登录）。
+服务器只有一个槽位：运行进行时不要在 llama 界面中聊天。服务器重启后，恢复的对话需要完整重新读一遍，对话很长时会花一些时间。
+登录 LLM、无头模式和暂停热键对 Local 无效；外部操作会在启动应用的终端中询问。</p>
 
 <h3>3. 一次运行保存了什么：meta.json、文件历史和 ⏪ 恢复</h3>
-<p>每次运行都有自己的文件夹 <code>log/&lt;开始时间&gt;_&lt;任务&gt;/</code>：<code>history.jsonl</code>
-（每条消息和回答，每行一条，按<b>轮次</b>编号）、<code>meta.json</code>（这次运行是什么、结果如何，见下文）、
-<code>file_history/</code>（LLM 修改过的每个文件的每个版本，按轮次保存）和 <code>checkpoints/</code>
-（用于回滚较差尝试的影子 git 仓库）。<b>🤖 会话记录 → 🔍 查看详情</b>以键 / 值表格显示 meta.json。
-上面的例子运行结束后大致如下：</p>
+<p>每个对话标题有一个文件夹 <code>log/&lt;对话标题&gt;/</code>，由它的所有运行共享：<code>meta.json</code>
+（它们共享的内容：标题、模型、所有对话地址和恢复标记）和 <code>history.jsonl</code>（所有运行的每条消息和回答，每行一条；
+每次运行开始处有一行标记）。其中每次运行有自己的文件夹 <code>&lt;开始时间&gt;_&lt;任务&gt;/</code>：
+<code>session_meta.json</code>（这次运行是什么、结果如何，见下文）和 <code>file_history/</code>（LLM 修改过的每个文件的每个版本，
+按轮次保存）。<b>🤖 会话记录</b>每次运行一行；点击一行会显示该标题的完整对话，并滚动到这次运行开始的地方。标题只能整体删除，
+连同它的所有运行。<b>🔍 查看详情</b>以键 / 值表格显示 session_meta.json 和标题的 meta.json。
+上面的例子运行结束后，session_meta.json 大致如下：</p>
 <pre>{
   "chat_start_time": "20261201_101530",
-  "chat_title": "[ChatGPTSession autobot]: tiny_llm",
-  "bot": "ChatGPTSession",
+  "session": "20261201_101530_Make_a_Pyt_and_more",
   "round_idx": 7,
+  "exchanges": 7,
   "url": "https://chatgpt.com/c/6754a1f0-...",
   "chat_urls": ["https://chatgpt.com/c/6754a1f0-..."],
   "started_at": "2026-12-01T10:15:31",
@@ -466,13 +599,10 @@ LLM 从上次停下的地方继续。</div>
   "pipeline": "multi",
   "status": "success",
   "phase": "check 3: pass",
-  "checkpoints": "log/20261201_101530_Make_a_Pyt_and_more/checkpoints/tiny_llm-1a2b3c4d.git",
-  "best_attempt": 3,
   "tests": 5,
   "tests_removed": [],
   "attempt": 3,
-  "last_check": {"attempt": 3, "ok": true, "result": "everything passing",
-                 "rolled_back": false},
+  "last_check": {"attempt": 3, "ok": true, "result": "everything passing"},
   "finished_at": "2026-12-01T10:24:02",
   "checklist": {"task_1: tokenizer": "done", "task_2: model": "done",
                 "task_3: train.py": "done"},
@@ -482,10 +612,10 @@ LLM 从上次停下的地方继续。</div>
 }</pre>
 <table>
 <tr><td>chat_start_time</td><td>会话开始的时间（<code>YYYYMMDD_HHMMSS</code>）；运行文件夹的名称以它开头。</td></tr>
-<tr><td>chat_title</td><td>对话保存时使用的名称：<code>[&lt;bot&gt; autobot]: </code> + 标题字段（或文件夹名）。
-用同一标题运行会恢复这个对话。</td></tr>
-<tr><td>bot</td><td>会话类：<code>ChatGPTSession</code>、<code>ClaudeSession</code>、<code>GeminiSession</code>
-或 <code>DeepSeekSession</code> - 决定这次运行显示在哪个 🤖 会话记录列表中。</td></tr>
+<tr><td>session</td><td>这次运行在 <code>log/&lt;对话标题&gt;/</code> 中的文件夹。标题（<code>[&lt;bot&gt; autobot]: </code>
++ 标题字段，或文件夹名）、会话类（<code>bot</code>：决定这次运行显示在哪个 🤖 会话记录列表中）、所有运行的对话地址和恢复标记都在该文件夹的
+<code>meta.json</code> 中。用同一标题运行会恢复这个对话。</td></tr>
+<tr><td>exchanges</td><td>这次运行发送的消息数（它在标题的 <code>history.jsonl</code> 中的行数）。</td></tr>
 <tr><td>round_idx</td><td>对话目前包含的回复数（<b>Rounds</b> 列）。恢复的对话从停下的地方继续计数。</td></tr>
 <tr><td>url</td><td>最后一次交互时对话的地址。</td></tr>
 <tr><td>chat_urls</td><td>这次运行用过的所有对话（主要用于Chatgpt对话太长时会换成新对话），最早的在前。删除会话会删除全部这些对话。</td></tr>
@@ -497,11 +627,9 @@ LLM 从上次停下的地方继续。</div>
 <code>running</code> 显示为<i>已中断</i>。</td></tr>
 <tr><td>phase</td><td>运行正在做或最后做的事：<code>starting the chat</code>、<code>sending the task to the LLM</code>、
 <code>check 2: running</code>、<code>round 3/6: waiting for the LLM</code>、<code>check 3: pass</code> ……</td></tr>
-<tr><td>attempt / last_check</td><td>最后一次检查的编号及其结果：<code>ok</code>、<code>result</code>
-（<code>everything passing</code>、<code>2 failing check(s)</code>、<code>the entry point failed</code>）和
-<code>rolled_back</code>（这次尝试更差，文件夹已退回到最好的一次）。</td></tr>
+<tr><td>attempt / last_check</td><td>最后一次检查的编号及其结果：<code>ok</code> 和 <code>result</code>
+（<code>everything passing</code>、<code>2 failing check(s)</code>、<code>a test file (or the build) failed</code>）。</td></tr>
 <tr><td>last_error / error</td><td>最后一次失败检查的输出（成功后删除），以及失败的运行失败的原因。</td></tr>
-<tr><td>checkpoints / best_attempt</td><td>文件夹的影子 git 仓库，以及目前最好的一次尝试 - 失败的运行结束时文件夹会退回到它。</td></tr>
 <tr><td>tests / tests_removed</td><td>保留的测试数量（LLM 的测试和你的验收测试），以及 LLM 删除的测试：
 <code>{"id", "path", "reason"}</code>。</td></tr>
 <tr><td>checklist</td><td>LLM 当前的任务清单：<code>{"项": "done" | "working" | "todo"}</code>。只有所有项都 done
@@ -524,7 +652,7 @@ LLM 从上次停下的地方继续。</div>
 <p>在 <b>🤖 会话记录</b>中，点击一行的 <b>⏪ 恢复</b>单元格会打开该会话的轮次。点击一轮：与该轮结束时不同的每个脚本或文本文件
 都会以与现在文件的对比显示（红色的行会被删除，绿色的行会被恢复），之后删除或新建的文件也包括在内；数据文件和图片（.csv、.png ……）
 从不比较。<b>⏪ 恢复这些文件</b>会先确认，再把它们写回；恢复本身也是新的一轮，所以可以撤销。在终端中：
-<code>python -m local.file_history log/&lt;运行文件夹&gt; rounds</code> 和 <code>restore-round &lt;id&gt;</code>。</p>
+<code>python -m local.file_history log/&lt;对话标题&gt;/&lt;运行文件夹&gt; rounds</code> 和 <code>restore-round &lt;id&gt;</code>。</p>
 <p><b>恢复对话</b>（同一标题）时：你之后自己修改过的文件会先以 diff 形式连同文件夹层级发送给 LLM；它回复
 <code>### This is a modified offline diff acknowledgement</code>，然后继续。你新增或删除的文件不会发送：层级中能看到它们。
 没有修改时，LLM 会被告知继续它的任务。</p>
@@ -532,12 +660,14 @@ LLM 从上次停下的地方继续。</div>
 <h3>4. 小提示</h3>
 <ul>
 <li>告诉 LLM 用什么、不用什么（"只用 numpy"、"不联网"）、结果要多大、如何测试 - 它会严格按任务执行。</li>
+<li>可以分开做的长任务：用<b>＋ 添加任务</b>给每部分一个输入框，每部分检查通过后才开始下一部分。链中断时，删除已完成的
+输入框（把未完成的移到<b>任务</b>中），再用同一标题运行。</li>
 <li>如果回复只描述了修改，运行以 "created or changed no files" 停止，说明 LLM 使用了它自己的工具（代码执行、Canvas、
 文件下载）：在网站上关闭这些功能，再用同一标题运行。</li>
 <li>关闭机器人的浏览器窗口会立即停止它的运行。</li>
 <li>▾ / ▸ 可折叠文件夹字段、输入组、提示词和每个实时日志。</li>
-<li>所有日志都在智能体控制台文件夹的 <code>log/</code> 中。</li>
-<li>移动或复制了智能体控制台文件夹？在新位置再运行一次 <code>setup.sh</code> /
+<li>所有日志都在 Cadence 文件夹的 <code>log/</code> 中。</li>
+<li>移动或复制了 Cadence 文件夹？在新位置再运行一次 <code>setup.sh</code> /
 <code>setup.ps1</code>：快捷方式会指向新位置，仍指向旧文件夹的 <code>.venv</code> 会被重建。</li>
 </ul>
 """,

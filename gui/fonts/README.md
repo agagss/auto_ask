@@ -1,4 +1,4 @@
-# gui/fonts/ - your own fonts for Agent Console
+# gui/fonts/ - your own fonts for Cadence
 
 Drop font files here (subfolders are fine): `.woff2`, `.woff`, `.ttf` or `.otf`.
 Open **⚙️ Settings** (top right) and they show up in **Font style** as `📁 <name>`.
@@ -13,7 +13,7 @@ Your choice is saved in `gui/settings.json`.
   browser downloads a font once and then keeps it in its cache.
 - **`.ttc` collections don't work.** Browsers can't load them, so use the single `.ttf`
   or `.otf` files instead.
-- **Restart after adding the folder for the first time.** Agent Console serves this
+- **Restart after adding the folder for the first time.** Cadence serves this
   folder to the page through `launch(allowed_paths=...)`. Files added to it later need no
   restart: they appear the next time you open Settings.
 - **Chinese text always displays.** If the font you pick has no Chinese letters, the

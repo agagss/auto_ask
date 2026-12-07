@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 
 from local.reply_protocol import ReplyProtocol
-from local.file_history import FileHistory
+from local.file_history import ASKED, SENT, FileHistory
 from local import file_outline, table_helper
 from llm.protocols.protocol_mixin import (BASE_AGENT_PROMPT, LAST_PART_NOTE, SKILL_SETUP_NOTE,
                                           WAIT_SIGNAL, reminder_prompt)
@@ -484,17 +484,21 @@ class ChatSession(ReplyProtocol, ABC):
         self._coding_agent: PythonAgent | None = None
         self._latex_agent: LatexAgent | None = None
 
-        # Per-session log folder: log/<chat_start_time>/ until the first run() names
-        # it after its task: log/<chat_start_time>_<task>/ (_name_session_dir).
+        # Logs (see "Chat-history logging"): every chat title has one folder
+        # log/<chat title>/ holding what all its sessions share (meta.json, the whole
+        # history.jsonl) and one folder per session, <chat_start_time>_<task>/
+        # (session_meta.json, file_history/, ...). Until the first run() places it there
+        # (_name_session_dir) the session folder is log/<chat_start_time>/.
         self.chat_start_time = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.log_root = Path(log_dir)
         # Reserved (created) at once, so two sessions started in the same second never
         # share a folder: the second gets log/<time>_2/ (_reserve_session_dir).
         self.session_dir = self._reserve_session_dir(self.log_root, self.chat_start_time)
         self.log_dir = str(self.session_dir)   # the agents' log_dir (same folder)
-        # Exchanges logged so far (lines in history.jsonl). Only the count is kept:
-        # each exchange is appended to the file once and not held in memory.
+        # Exchanges this session logged so far (its lines in the title's history.jsonl).
+        # Only the count is kept: each exchange is appended once and not held in memory.
         self._history_rounds = 0
+        self._history_marked = False           # this session's start line is in history.jsonl
         self.run_status: dict = {}             # current/last pipeline state, merged into meta.json
         # Result of the last delete_current_chat (meta.json "chat_delete"); None = no
         # delete was tried in this session.
@@ -507,11 +511,14 @@ class ChatSession(ReplyProtocol, ABC):
         # The run's input files (relative to the working folder): sent in full with every prompt.
         self.context_files: list[str] = []
         # Every version of the files the LLM asks for or changes, and which versions were
-        # sent to the chat (log/<time>/file_history/index.json).
+        # sent to the chat (<session>/file_history/index.json).
         self.file_history = FileHistory(self.session_dir)
         # initialize() continued an earlier chat (its URL or the title's saved chat), so
         # the first message is a resume notice (agents/pipeline_agent.py _first_prompt).
         self.resumed = False
+        # initialize(resume_url=...) must end up in that chat: it raises instead of going
+        # on in another one (a later task of a GUI task chain).
+        self.resume_required = False
         self._session_named = False            # run() gave the log folder its task name
         self._last_chat_url: str | None = None # chat URL at the last exchange
         # Replies the chat holds (see "Reply rounds"); read from the resume token the
@@ -522,7 +529,7 @@ class ChatSession(ReplyProtocol, ABC):
         self.last_insert_method: str | None = None   # "chunked paste"
         # Every chat URL this run used, oldest first (remember_chat_url): a chat that
         # was full is replaced by a new one, and delete_current_chat deletes them all.
-        # Also written to log/<time>/meta.json as "chat_urls".
+        # Also written to <session>/session_meta.json as "chat_urls".
         self.chat_urls: list[str] = []
         # What "### I need: session task / current task list / folder hierarchy" is
         # answered with (_need_blocks); set by the agent that runs the task.
@@ -555,19 +562,79 @@ class ChatSession(ReplyProtocol, ABC):
     # Chat-history logging
     # ------------------------------------------------------------------
 
+    # Layout of log/ (one folder per chat title):
+    #   log/<chat title>/meta.json         what every session of the title shares: the
+    #                                      resume token (urlid, urlids, round_idx,
+    #                                      last_task_text, last_task_urlid), chat_title,
+    #                                      bot, url, chat_urls, sessions, updated_at
+    #   log/<chat title>/history.jsonl     every exchange of every session, oldest first:
+    #                                      {"type": "session", "session", "time", "task"}
+    #                                      opens each session, then one {"session",
+    #                                      "round", "ask", "answer"} per exchange
+    #   log/<chat title>/<time>_<task>/    one folder per session: session_meta.json,
+    #                                      file_history/, docker/, console.log, run.json
+    # The title folder is deleted as a whole, never one session of it.
+    TITLE_META_NAME = "meta.json"
+    SESSION_META_NAME = "session_meta.json"
+    HISTORY_NAME = "history.jsonl"
+    UNTITLED_PREFIX = "untitled_"
+
+    @classmethod
+    def title_folder_name(cls, title: str | None) -> str:
+        """
+        Inputs: title (str|None) - a chat title.
+        Output: str - its folder name under log/: the title with every character a
+        folder name cannot hold on Linux / Windows (<>:"/\\|?* and control characters)
+        made "_", trailing dots / spaces dropped; "" for no title.
+        """
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (title or "").strip())
+        return name.rstrip(". ")
+
+    def title_dir_for(self, title: str | None = None) -> Path:
+        """
+        Inputs: title (str|None) - a chat title (None = self.chat_title).
+        Output: Path - log/<title folder>/ (title_folder_name); a session without any
+        title gets log/untitled_<chat_start_time>/ of its own.
+        """
+        name = self.title_folder_name(title if title is not None else self.chat_title)
+        return self.log_root / (name or f"{self.UNTITLED_PREFIX}{self.chat_start_time}")
+
+    @property
+    def title_dir(self) -> Path:
+        """Inputs: none. Output: Path - log/<chat title>/ of this session (title_dir_for)."""
+        return self.title_dir_for()
+
     @property
     def history_path(self) -> Path:
         """
         Inputs: none.
-        Output: Path - log/<chat_start_time>/history.jsonl: one JSON object
-        {"round", "ask", "answer"} per line, one line per exchange (JSON Lines).
+        Output: Path - log/<chat title>/history.jsonl, shared by every session of the
+        title: one JSON object per line (JSON Lines), a {"type": "session"} line where
+        each session starts, then {"session", "round", "ask", "answer"} per exchange.
         """
-        return self.session_dir / "history.jsonl"
+        return self.title_dir / self.HISTORY_NAME
 
     @property
     def session_meta_path(self) -> Path:
-        """Inputs: none. Output: Path - log/<chat_start_time>/meta.json."""
-        return self.session_dir / "meta.json"
+        """Inputs: none. Output: Path - log/<chat title>/<time>_<task>/session_meta.json."""
+        return self.session_dir / self.SESSION_META_NAME
+
+    @property
+    def title_meta_path(self) -> Path:
+        """Inputs: none. Output: Path - log/<chat title>/meta.json (shared by the title)."""
+        return self.title_dir / self.TITLE_META_NAME
+
+    def default_chat_title(self, folder: str | Path | None) -> str | None:
+        """
+        Inputs: folder (str|Path|None) - the run's project folder.
+        Output: str|None - "[<class> autobot]: <folder name>", the title a run without
+        one gets (the same one PipelineAgent._start_session gives); None without a folder.
+        """
+        try:
+            name = Path(folder).expanduser().resolve().name if folder else ""
+        except OSError:
+            name = Path(str(folder)).name
+        return f"[{self.__class__.__name__} autobot]: {name}" if name else None
 
     # Characters of the task kept in a run's log folder name (log_folder_name).
     LOG_NAME_TASK_CHARS = 10
@@ -613,27 +680,30 @@ class ChatSession(ReplyProtocol, ABC):
     def _name_session_dir(self, task: str | None) -> None:
         """
         Inputs: task (str | None) - the run's task.
-        Output: None. Once per session (its first run): moves the log folder from
-        log/<time>/ to log/<time>_<task>/ (log_folder_name; "_2", "_3" ... added when
-        that name is taken) and points session_dir, log_dir and the file history at
-        it. Nothing changes when the name stays the same or the folder cannot be
-        renamed (the error is printed, never raised).
+        Output: None. Once per session (its first run, or the first meta write of a
+        session that has none, e.g. a project sync): moves the log folder from
+        log/<time>/ into its title folder, log/<chat title>/<time>_<task>/
+        (title_dir, log_folder_name; "_2", "_3" ... added when that name is taken) and
+        points session_dir, log_dir and the file history at it. Nothing changes when the
+        folder cannot be moved (the error is printed, never raised).
         """
         if self._session_named:
             return
         self._session_named = True
         name = self.log_folder_name(self.chat_start_time, task)
-        old, new = self.session_dir, self.log_root / name
+        parent = self.title_dir
+        old, new = self.session_dir, parent / name
         if new == old:
             return
         n = 2
         while new.exists():
-            new, n = self.log_root / f"{name}_{n}", n + 1
+            new, n = parent / f"{name}_{n}", n + 1
         try:
+            new.parent.mkdir(parents=True, exist_ok=True)
             if old.exists():
                 old.rename(new)
         except OSError as e:
-            print(f"[Log] Could not rename {old} to {new}: {e}; keeping {old}.")
+            print(f"[Log] Could not move {old} to {new}: {e}; keeping {old}.")
             return
         self.session_dir = new
         self.log_dir = str(new)
@@ -680,13 +750,16 @@ class ChatSession(ReplyProtocol, ABC):
     def _session_meta(self) -> dict:
         """
         Inputs: none.
-        Output: dict - the content of log/<time>/meta.json: session fields
-        (start time, title, bot, round_idx, chat URL) plus the pipeline
+        Output: dict - the content of log/<chat title>/<time>_<task>/session_meta.json:
+        session fields (start time, session folder, round_idx, this session's chat URLs
+        and "exchanges", its lines in the title's history.jsonl) plus the pipeline
         state from run_status ("pipeline", "status" - "running" while a run is
         going, then "success"/"fail" - "error" on failure, ...), and "chat_delete" (the
         last delete_current_chat result: url, deleted, verified, error, at) once a
         delete was tried. The files the LLM asked for or changed, and which versions
-        were sent, are in log/<time>/file_history/index.json (local/file_history.py).
+        were sent, are in <session>/file_history/index.json (local/file_history.py).
+        What every session of the title shares (resume token, title, bot, every chat
+        URL) is in log/<chat title>/meta.json (_write_title_meta).
         Once a pipeline started a task checklist (new_checklist): "checklist" (the
         current {task: status}) and "checklist_history" (every update, as a diff).
         "last_task_text": the task text the chat was last given (remember_task_text),
@@ -700,9 +773,9 @@ class ChatSession(ReplyProtocol, ABC):
 
         meta = {
             "chat_start_time": self.chat_start_time,
-            "chat_title": self.chat_title,
-            "bot": self.__class__.__name__,
+            "session": Path(self.session_dir).name,
             "round_idx": self._round_idx,
+            "exchanges": self._history_rounds,
             "url": url,
             "chat_urls": list(self.chat_urls),
         }
@@ -719,14 +792,116 @@ class ChatSession(ReplyProtocol, ABC):
     def _write_session_meta(self) -> None:
         """
         Inputs: none.
-        Output: None. Writes log/<time>/meta.json (creating the folder).
-        Errors are printed, never raised.
+        Output: None. Writes <session>/session_meta.json (creating the folder) and the
+        shared log/<chat title>/meta.json (_write_title_meta). A session not placed in
+        its title folder yet is placed first (_name_session_dir, with the run's task);
+        a session that never ran anything (no run status, no exchange: a helper bot that
+        only deletes chats) writes nothing, so it leaves no log folder behind. Errors
+        are printed, never raised.
         """
+        if not self._session_named:
+            if not self.run_status and not self._history_rounds:
+                return
+            self._name_session_dir(self.run_status.get("task"))
         try:
             self.session_dir.mkdir(parents=True, exist_ok=True)
             self._atomic_write_json(self.session_meta_path, self._session_meta())
         except (OSError, TypeError, ValueError) as e:
-            print(f"[Log] Could not write meta.json: {e}")
+            print(f"[Log] Could not write session_meta.json: {e}")
+        self._write_title_meta()
+
+    def _read_title_meta(self, title: str | None = None) -> dict:
+        """
+        Inputs: title (str|None) - a chat title (None = self.chat_title).
+        Output: dict - log/<title>/meta.json; {} when there is none or it cannot be read.
+        """
+        try:
+            data = json.loads((self.title_dir_for(title) / self.TITLE_META_NAME)
+                              .read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def last_exchange(self) -> dict | None:
+        """
+        Inputs: none.
+        Output: dict | None - the last exchange {"session", "round", "ask", "answer"} of
+        the title's history.jsonl (any session; the "session" start lines are
+        skipped); None when there is none or the file cannot be read.
+        """
+        try:
+            lines = self.history_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        for line in reversed(lines):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue                       # a line cut off by a crash
+            if isinstance(entry, dict) and entry.get("type") != "session" and "answer" in entry:
+                return entry
+        return None
+
+    def unapplied_last_reply(self) -> dict | None:
+        """
+        Inputs: none.
+        Output: dict | None - the title's last exchange (last_exchange) when its reply
+        was never marked applied (the title's meta.json "last_applied" names another
+        exchange): the chat was left between receiving the reply and applying it, or
+        while applying it. None when it was applied, or there is none.
+        """
+        last = self.last_exchange()
+        if not last:
+            return None
+        done = self._read_title_meta().get("last_applied") or {}
+        if done.get("session") == last.get("session") and done.get("round") == last.get("round"):
+            return None
+        return last
+
+    def mark_reply_applied(self, session: str | None = None, rnd: int | None = None) -> None:
+        """
+        Inputs: session (str|None), rnd (int|None) - the exchange whose reply was just
+        applied (None = this session's latest one).
+        Output: None. Writes it to the title's meta.json as "last_applied" {"session",
+        "round"} (other keys kept), so a resumed chat knows whether its last reply still
+        has to be applied (unapplied_last_reply). Errors are printed, never raised.
+        """
+        try:
+            meta = self._read_title_meta()
+            meta["last_applied"] = {
+                "session": session or Path(self.session_dir).name,
+                "round": self._history_rounds if rnd is None else rnd}
+            self.title_dir.mkdir(parents=True, exist_ok=True)
+            self._atomic_write_json(self.title_meta_path, meta)
+        except (OSError, TypeError, ValueError) as e:
+            print(f"[Log] Could not record the applied reply: {e}")
+
+    def _write_title_meta(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Merges what every session of the title shares into
+        log/<chat title>/meta.json, other keys (the resume token's) kept: "chat_title",
+        "bot", "url" (the chat at the last exchange), "chat_urls" (every chat any session
+        of the title used, oldest first), "sessions" (the session folders, oldest first)
+        and "updated_at". Written atomically; errors are printed, never raised.
+        """
+        try:
+            meta = self._read_title_meta()
+            meta["chat_title"] = self.chat_title
+            meta["bot"] = self.__class__.__name__
+            url = self._last_chat_url
+            if url:
+                meta["url"] = url
+            old = meta.get("chat_urls") if isinstance(meta.get("chat_urls"), list) else []
+            meta["chat_urls"] = list(dict.fromkeys([*old, *self.chat_urls]))
+            sessions = meta.get("sessions") if isinstance(meta.get("sessions"), list) else []
+            name = Path(self.session_dir).name
+            meta["sessions"] = sessions if name in sessions else [*sessions, name]
+            meta["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            self.title_dir.mkdir(parents=True, exist_ok=True)
+            self._atomic_write_json(self.title_meta_path, meta)
+        except (OSError, TypeError, ValueError) as e:
+            print(f"[Log] Could not write the title's meta.json: {e}")
 
     # The checklist parser, for the agents (they cannot import this module).
     parse_checklist = staticmethod(parse_checklist)
@@ -744,22 +919,34 @@ class ChatSession(ReplyProtocol, ABC):
     def _log_exchange(self, prompt: str, answer: str) -> None:
         """
         Inputs: prompt (str) - text sent; answer (str) - raw reply.
-        Output: None. Appends this one exchange, {"round", "ask", "answer"}, as a
-        single line to log/<time>/history.jsonl (earlier rounds are neither kept in
-        memory nor rewritten), then rewrites log/<time>/meta.json. A crash while
-        writing can only cut off this last line. Logging errors are printed, never
-        raised.
+        Output: None. Appends this one exchange, {"session", "round", "ask", "answer"},
+        as a single line to the title's log/<chat title>/history.jsonl (earlier rounds
+        are neither kept in memory nor rewritten); the session's first exchange is
+        preceded by its start line {"type": "session", "session", "time", "task"}, so
+        the GUI can show where each session begins. Then rewrites the session's and the
+        title's meta. A crash while writing can only cut off this last line. Logging
+        errors are printed, never raised.
         """
+        if not self._session_named:
+            self._name_session_dir(self.run_status.get("task"))
         self._history_rounds += 1
-        entry = {"round": self._history_rounds, "ask": prompt, "answer": answer}
+        session = Path(self.session_dir).name
+        entry = {"session": session, "round": self._history_rounds,
+                 "ask": prompt, "answer": answer}
 
         if self.page and not self.page.is_closed():
             self._last_chat_url = self.page.url
             self.remember_chat_url(self.page.url, write=False)   # meta is written below
 
         try:
-            self.session_dir.mkdir(parents=True, exist_ok=True)
+            self.title_dir.mkdir(parents=True, exist_ok=True)
             with self.history_path.open("a", encoding="utf-8") as f:
+                if not self._history_marked:
+                    start = {"type": "session", "session": session,
+                             "time": self.chat_start_time,
+                             "task": self.run_status.get("task")}
+                    f.write(json.dumps(start, ensure_ascii=False) + "\n")
+                    self._history_marked = True
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except (OSError, TypeError, ValueError) as e:
             print(f"[Log] Could not write chat history: {e}")
@@ -773,7 +960,7 @@ class ChatSession(ReplyProtocol, ABC):
     # picks that index with reply_slot() before sending, waits for exactly that
     # reply with wait_nth() (never the last one on the page, which can be an
     # older reply while the new one is still being written) and ends with
-    # finish_round(index). round_idx is kept in log/<time>/meta.json and in the
+    # finish_round(index). round_idx is kept in <session>/session_meta.json and in the
     # resume token log/<chat title>/meta.json, so a resumed chat goes on
     # counting where it stopped.
 
@@ -848,21 +1035,28 @@ class ChatSession(ReplyProtocol, ABC):
     def _token_path(self, chat_title: str | None = None) -> Path | None:
         """
         Inputs: chat_title (str|None) - None = self.chat_title.
-        Output: Path | None - log/<chat title>/meta.json (the resume token, written by
-        _save_chat_token and read by _resume_chat), or None when there is no chat title.
+        Output: Path | None - log/<chat title>/meta.json, the title's shared meta, which
+        holds the resume token (written by _save_chat_token and read by _resume_chat);
+        None when there is no chat title.
         """
         title = chat_title or self.chat_title
-        return Path("log") / title / "meta.json" if title else None
+        return self.title_dir_for(title) / self.TITLE_META_NAME if title else None
 
     def _read_token(self, chat_title: str | None = None) -> dict:
         """
         Inputs: chat_title (str|None) - None = self.chat_title.
-        Output: dict - the resume token's content; {} when there is none or it cannot
-        be read.
+        Output: dict - the resume token's content (the title's meta.json); {} when there
+        is none or it cannot be read. A token of the older layout,
+        log/<raw chat title>/meta.json, is read when the title folder has none.
         """
         path = self._token_path(chat_title)
-        if path is None or not path.is_file():
+        if path is None:
             return {}
+        if not path.is_file():
+            legacy = self.log_root / (chat_title or self.chat_title) / self.TITLE_META_NAME
+            if legacy == path or not legacy.is_file():
+                return {}
+            path = legacy
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -919,7 +1113,7 @@ class ChatSession(ReplyProtocol, ABC):
         """
         Inputs: index (int) - 0-based index of the reply just read.
         Output: None. round_idx becomes index + 1 and is saved in the resume token
-        (log/<time>/meta.json gets it when the exchange is logged right after).
+        (<session>/session_meta.json gets it when the exchange is logged right after).
         """
         self._round_loaded, self._round_idx = True, index + 1
         self._round_finished = True
@@ -1027,6 +1221,7 @@ class ChatSession(ReplyProtocol, ABC):
     SEND_BUTTON_WAIT_SEC = 5    # look for an enabled Send button (all selectors together)
     SEND_CONFIRM_SEC = 30       # wait for proof that the prompt went out
     SEND_RECHECK_SEC = 2        # before a retry: did the last attempt go out late?
+    PRE_SEND_WAIT_SEC = 5       # after the whole prompt is pasted: wait before Send
     SEND_BUTTON_SELECTORS: list[str] = []
 
     async def wait_prompt_sent(self, composer, timeout_sec: float | None = None,
@@ -1148,11 +1343,16 @@ class ChatSession(ReplyProtocol, ABC):
         Output: str - the proof the prompt went out. Up to SEND_ATTEMPTS attempts,
         each: find a Send button (SEND_BUTTON_WAIT_SEC, all selectors together;
         nudge the composer and look once more if none), click it, else press Enter;
-        then wait SEND_CONFIRM_SEC for proof. Before a retry, re-checks for
+        then wait SEND_CONFIRM_SEC for proof. First waits PRE_SEND_WAIT_SEC (the
+        prompt is already pasted). Before a retry, re-checks for
         SEND_RECHECK_SEC whether the last attempt went out late, so a prompt is never
         sent twice. Raises RuntimeError after the last failed attempt.
         """
         tag = self._tag()
+        if self.PRE_SEND_WAIT_SEC > 0:          # let the site take in the pasted text
+            print(f"[{tag}] Prompt pasted; waiting {self.PRE_SEND_WAIT_SEC:g}s before Send.")
+            await asyncio.sleep(self.PRE_SEND_WAIT_SEC)
+            self.ensure_running()
         for attempt in range(1, self.SEND_ATTEMPTS + 1):
             if attempt > 1:
                 how = await self._confirm_sent(composer, self.SEND_RECHECK_SEC,
@@ -1460,7 +1660,7 @@ class ChatSession(ReplyProtocol, ABC):
         last_check, last_error, ...), merged over the earlier ones.
         Output: None. Sets run_status to {"pipeline", "status": "running",
         "started_at", "updated_at", "phase", **fields} and rewrites
-        log/<time>/meta.json, so a run that is killed before it records a
+        <session>/session_meta.json, so a run that is killed before it records a
         result still shows how far it got. "last_error" is clipped like
         "error". Never raises (write errors are printed).
         """
@@ -1481,7 +1681,7 @@ class ChatSession(ReplyProtocol, ABC):
         error (str|None) - why it failed (ignored on success); extra -
         JSON-serializable fields to store too (folder, sync_result, ...).
         Output: None. Sets run_status to {"pipeline", "status": "success"|"fail",
-        "finished_at", ["error"], **extra} and rewrites log/<time>/meta.json.
+        "finished_at", ["error"], **extra} and rewrites <session>/session_meta.json.
         When a run is in progress, the fields record_run_progress() wrote
         (started_at, phase, attempt, last_check, ...) are kept; on success
         "last_error" is dropped. Never raises.
@@ -1655,8 +1855,9 @@ class ChatSession(ReplyProtocol, ABC):
         Output: bool - MultiAgent's result. No agent is chosen at the start: MultiAgent
         (agents/multi_agent.py) runs the task and hands every file to the agent of its
         type - its edits and its check - so a run may mix languages and documents.
-        Side effect: the session's first run names its log folder after the task,
-        log/<time>_<task>/ (_name_session_dir), before anything is written to it.
+        Side effect: the session's first run places its log folder in the chat title's
+        folder, log/<chat title>/<time>_<task>/ (_name_session_dir; a run without a
+        title gets default_chat_title first), before anything is written to it.
         meta.json gets "status": "running" (with "phase") as soon
         as the run starts, updated as it goes, then "success" /
         "fail" and, on failure, "error" (recorded here when MultiAgent did not
@@ -1664,6 +1865,8 @@ class ChatSession(ReplyProtocol, ABC):
         """
         self.run_status = {}
         self.task_checklist = None
+        if not self.chat_title:                # the title PipelineAgent would give it
+            self.chat_title = self.default_chat_title(folder_name)
         self._name_session_dir(task)
         self.context_include = list(include) if include else None
         self.context_exclude = None if exclude is None else list(exclude)
@@ -1705,6 +1908,9 @@ class ChatSession(ReplyProtocol, ABC):
     # Chrome user agent.
 
     CHROME_BINARY = "google-chrome"
+    # The Chrome setup.ps1 found (Windows has no google-chrome on PATH); setup.sh puts a
+    # google-chrome shim in .venv/bin instead, which run.sh puts first on PATH.
+    CHROME_PATH_FILE = Path(__file__).resolve().parents[2] / ".venv" / "chrome-path.txt"
     HEADLESS_WINDOW_SIZE = "1280,900"
     CHROME_CONNECT_TRIES = 30     # x 0.5 s = 15 s for Chrome to open its debug port
     CHROME_CLOSE_WAIT_SEC = 10    # wait for an earlier Chrome to exit after closing it
@@ -1743,15 +1949,32 @@ class ChatSession(ReplyProtocol, ABC):
         return (f"Mozilla/5.0 ({system}) AppleWebKit/537.36 "
                 f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36")
 
+    @classmethod
+    def chrome_binary(cls) -> str:
+        """
+        Inputs: none.
+        Output: str - the Chrome to start: CHROME_BINARY when it is on PATH (Linux: the
+        real google-chrome or setup.sh's shim), else the path setup.ps1 saved in
+        CHROME_PATH_FILE (Windows), else CHROME_BINARY (starting it then fails with
+        "not found").
+        """
+        if shutil.which(cls.CHROME_BINARY):
+            return cls.CHROME_BINARY
+        try:
+            saved = cls.CHROME_PATH_FILE.read_text(encoding="utf-8-sig").strip()
+        except OSError:
+            saved = ""
+        return saved if saved and Path(saved).is_file() else cls.CHROME_BINARY
+
     def chrome_command(self, extra_args=()) -> list[str]:
         """
         Inputs: extra_args (iterable[str]) - more Chrome switches. Uses
-        self.profile_dir, self.debug_port, self.headless and CHROME_BINARY.
+        self.profile_dir, self.debug_port, self.headless and chrome_binary().
         Output: list[str] - the Chrome command line. Headless adds --headless=new, a
         window size (pages lay out as on a desktop) and the normal user agent.
         """
         args = [
-            self.CHROME_BINARY,
+            self.chrome_binary(),
             f"--user-data-dir={self.profile_dir}",
             "--remote-debugging-address=127.0.0.1",
             f"--remote-debugging-port={self.debug_port}",
@@ -1761,7 +1984,7 @@ class ChatSession(ReplyProtocol, ABC):
         ]
         if self.headless:
             args += ["--headless=new", f"--window-size={self.HEADLESS_WINDOW_SIZE}"]
-            agent = self.normal_user_agent(self.chrome_major_version(self.CHROME_BINARY))
+            agent = self.normal_user_agent(self.chrome_major_version(self.chrome_binary()))
             if agent:
                 args.append(f"--user-agent={agent}")
         return args
@@ -1965,7 +2188,7 @@ class ChatSession(ReplyProtocol, ABC):
                 raise RuntimeError(
                     f"The {tag} profile {target} is made once as a copy of {template}, "
                     f"but a Chrome (pid {owner}) has {folder} open. Close it (e.g. "
-                    f"agent-console --stop) and start the {tag} run again; this is "
+                    f"cadence --stop) and start the {tag} run again; this is "
                     "needed only this once.")
         if target.exists():
             old = target.with_name(f"{target.name}.before-seed-"
@@ -3335,7 +3558,7 @@ class ChatSession(ReplyProtocol, ABC):
         Inputs: status (dict) - {"url", "deleted", "verified", "error", "at"} of the
         delete just tried.
         Output: None. Keeps it in self.delete_status, writes it into
-        log/<time>/meta.json as "chat_delete" and prints one summary line
+        <session>/session_meta.json as "chat_delete" and prints one summary line
         ("[Pipeline] Chat delete result: ..."). Never raises.
         """
         self.delete_status = status
@@ -3355,7 +3578,7 @@ class ChatSession(ReplyProtocol, ABC):
     def remember_chat_url(self, url: str | None, write: bool = True) -> None:
         """
         Inputs: url (str | None) - a URL the session's chat is (now) at; write (bool) -
-        rewrite log/<time>/meta.json at once.
+        rewrite <session>/session_meta.json at once.
         Output: None. Adds url to self.chat_urls (oldest first; a URL whose path is
         already there is not added again) when it is a chat URL (is_chat_url).
         Never raises.
@@ -3426,7 +3649,7 @@ class ChatSession(ReplyProtocol, ABC):
         opened by its URL (_delete_one_chat) - so a delete still works when an error
         left the page on another URL. A failure on one chat does not stop the rest.
         The result is printed ("[Pipeline] Chat delete result:") and written into
-        log/<time>/meta.json as "chat_delete" (url = the chat open at the start,
+        <session>/session_meta.json as "chat_delete" (url = the chat open at the start,
         deleted / verified for all of them together - verified: true / false / null
         = not checked - error, at, and "chats": one entry per chat). Only when every
         chat was deleted is the chat's local record folder log/<chat title>/ removed
@@ -3472,31 +3695,33 @@ class ChatSession(ReplyProtocol, ABC):
         self._delete_chat_record()
         return True
 
+    # Keys of the title's meta.json that point at the chat on the site (the resume
+    # token): dropped once that chat is deleted, so it is never resumed by mistake.
+    TOKEN_KEYS = ("urlid", "urlids", "round_idx", "last_task_text", "last_task_urlid")
+
     def _delete_chat_record(self) -> None:
         """
         Inputs: none.
-        Output: None. Removes the folder log/<chat title>/ (the resume token
-        meta.json and anything else in it). Skipped when there is no chat title,
-        when the folder is not a direct subfolder of log/, or when it is (or holds)
-        this run's own log folder log/<time>/. Errors are printed, never raised.
-        The per-run logs log/<time>/ are kept.
+        Output: None. The chat was deleted on the site: removes the resume token from
+        log/<chat title>/meta.json (TOKEN_KEYS and _token_extra()'s keys; the rest of
+        the file and every log of the title are kept - the title folder is only ever
+        deleted as a whole, from the GUI). Skipped when there is no chat title or no
+        token. Errors are printed, never raised.
         """
         path = self._token_path()
-        if path is None:
+        if path is None or not path.is_file():
             return
-        folder = path.parent
         try:
-            log_dir = Path("log").resolve()
-            target = folder.resolve()
-            own = Path(self.session_dir).resolve()
-            if target.parent != log_dir or own == target or target in own.parents:
-                print(f"[Pipeline] Not removing {folder}: not a chat record folder.")
+            meta = self._read_token()
+            keys = [*self.TOKEN_KEYS, *self._token_extra()]
+            if not any(k in meta for k in keys):
                 return
-            if target.is_dir():
-                shutil.rmtree(target)
-                print(f"[Pipeline] Removed the chat's local record {folder}/.")
+            for key in keys:
+                meta.pop(key, None)
+            self._atomic_write_json(path, meta)
+            print(f"[Pipeline] Removed the deleted chat's resume token from {path}.")
         except Exception as e:
-            print(f"[Pipeline] Could not remove {folder}/: {e}")
+            print(f"[Pipeline] Could not update {path}: {e}")
 
     # ------------------------------------------------------------------
     # Session
@@ -3600,6 +3825,8 @@ class ChatSession(ReplyProtocol, ABC):
         chat is opened instead. If either resumes, the agent skill prompt is NOT
         sent (the chat already has it); otherwise the skill prompt is sent to a
         fresh chat (send_agent_skill: no protocol is applied to that round's reply).
+        With self.resume_required, a resume_url that cannot be resumed raises
+        RuntimeError instead of falling back.
         """
         if self.initialized:
             return
@@ -3618,6 +3845,8 @@ class ChatSession(ReplyProtocol, ABC):
             if resumed and self.chat_title:
                 await self._save_chat_token(self.chat_title)
             elif not resumed:
+                if self.resume_required:
+                    raise RuntimeError(f"Could not resume the chat at {resume_url}")
                 print("[Session] Falling back to a new chat.")
 
         if not resumed and self.chat_title:
@@ -3639,54 +3868,119 @@ class ChatSession(ReplyProtocol, ABC):
     def _adopt_file_history(self) -> None:
         """
         Inputs: none (uses the page's current chat URL).
-        Output: None. After a chat is resumed, takes over the file history of the
-        newest earlier session of the same chat (log/*/meta.json with the same URL
-        path), so the files sent there count as sent here and their versions can be
-        restored. Never raises.
+        Output: None. After a chat is resumed, takes over the file history of EVERY
+        earlier session of the same chat (_earlier_sessions: the chat's address is the
+        session's "url" or one of its "chat_urls"), so the files sent there count as
+        sent here and every version they kept can be asked for ([version: N]) and
+        restored. The newest session is taken over whole (FileHistory.adopt: statuses,
+        send records, resume baseline, task); each older one only adds the versions
+        the history does not hold yet (_merge_older_history), so one session with a
+        broken or empty history no longer cuts off the ones before it. Never raises.
         """
-        found = self._earlier_session_meta()
-        if found is not None:
+        sessions = self._earlier_sessions()
+        if not sessions:
+            return
+        history = self.file_history
+        for i, (folder, _meta) in enumerate(sessions):
             try:
-                if self.file_history.adopt(found[0]):
-                    print(f"[Session] File history taken over from {found[0]}")
+                if i == 0:
+                    if history.adopt(folder):
+                        print(f"[Session] File history taken over from {folder}")
+                    continue
+                added = self._merge_older_history(folder)
+                if added:
+                    print(f"[Session] {added} older file version(s) taken over from {folder}")
             except Exception as e:
-                print(f"[Session] Could not take over the file history: {e}")
+                print(f"[Session] Could not take over the file history of {folder}: {e}")
 
-    def _earlier_session_meta(self) -> tuple[Path, dict] | None:
+    def _merge_older_history(self, folder: Path) -> int:
+        """
+        Inputs: folder (Path) - the log folder of an OLDER session of this chat.
+        Output: int - how many file versions were added. Every version it kept whose
+        content this session's history does not hold yet is put before the versions
+        already there (it is older), the versions of that file are numbered again
+        from 0, and its content copy is copied in (file_history/blobs/). Statuses,
+        send records, the baseline and the task are not touched (the newest session's
+        win). Raises what reading the folder raises.
+        """
+        history = self.file_history
+        other = FileHistory(folder)
+        added = 0
+        for path, rec in other.files.items():
+            mine = history.files.setdefault(path, {"asked": False, "versions": []})
+            have = {v.get("hash") for v in mine.get("versions", [])}
+            older = []
+            for v in rec.get("versions", []):
+                digest = v.get("hash")
+                if not digest or digest in have:
+                    continue
+                have.add(digest)
+                src, dst = other._blob(digest), history._blob(digest)
+                if src.is_file() and not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                older.append({**v, "session": folder.name})
+            if not older:
+                continue
+            mine["versions"] = older + list(mine.get("versions", []))
+            for n, v in enumerate(mine["versions"]):
+                v["version"] = n
+            mine["asked"] = bool(mine.get("asked") or rec.get("asked"))
+            added += len(older)
+        if added:
+            history.save()
+        return added
+
+    def _earlier_sessions(self) -> list[tuple[Path, dict]]:
         """
         Inputs: none (uses the page's current chat URL).
-        Output: (folder, meta) | None - the log folder and meta.json content of the
-        newest earlier session of the chat open now (log/*/meta.json with the same URL
-        path, this session left out); None when there is none or no page. Never raises.
+        Output: list[(folder, meta)] - every earlier session of the chat open now,
+        newest first (by chat_start_time): log/*/*/session_meta.json (the session
+        folders of every chat title) whose "url" or any entry of
+        "chat_urls" has the same URL path (a ChatGPT chat that became too long moves
+        to a new address, so a session's last "url" is not the only chat it used);
+        this session left out. [] when there is none or no page. Never raises.
         """
         try:
             here = self._url_path(self.page.url)
         except Exception:
-            return None
+            return []
         if not here:
-            return None
-        best: tuple[str, Path, dict] | None = None
-        for meta_path in self.log_root.glob("*/meta.json"):
+            return []
+        found: list[tuple[str, Path, dict]] = []
+        for meta_path in self.log_root.glob(f"*/*/{self.SESSION_META_NAME}"):
             try:
                 if meta_path.parent.resolve() == self.session_dir.resolve():
                     continue
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if (not isinstance(meta, dict)
-                    or self._url_path(meta.get("url")) != here):
+            if not isinstance(meta, dict):
+                continue
+            urls = [meta.get("url"), *(meta.get("chat_urls") or [])]
+            if here not in {self._url_path(u) for u in urls if isinstance(u, str)}:
                 continue
             started = str(meta.get("chat_start_time") or meta_path.parent.name)
-            if best is None or started > best[0]:
-                best = (started, meta_path.parent, meta)
-        return (best[1], best[2]) if best is not None else None
+            found.append((started, meta_path.parent, meta))
+        found.sort(key=lambda t: t[0], reverse=True)
+        return [(folder, meta) for _, folder, meta in found]
+
+    def _earlier_session_meta(self) -> tuple[Path, dict] | None:
+        """
+        Inputs: none (uses the page's current chat URL).
+        Output: (folder, meta) | None - the newest earlier session of the chat open now
+        (_earlier_sessions: same address as its "url" or one of its "chat_urls"); None
+        when there is none or no page. Never raises.
+        """
+        sessions = self._earlier_sessions()
+        return sessions[0] if sessions else None
 
     def previous_task_text(self) -> str | None:
         """
         Inputs: none (uses the page's current chat URL).
         Output: str|None - the task text the chat open now was last given in an
         earlier session: "last_task_text" of the newest earlier session of this chat
-        (log/*/meta.json, same URL), else that of the resume token
+        (log/*/*/session_meta.json, same URL), else that of the resume token
         log/<chat title>/meta.json when its "last_task_urlid" is this chat; None when
         neither has one (a new chat, or a chat started before last_task_text was kept).
         Never raises.
@@ -3707,7 +4001,7 @@ class ChatSession(ReplyProtocol, ABC):
     def remember_task_text(self, task: str | None) -> None:
         """
         Inputs: task (str|None) - the task text the chat has just been given.
-        Output: None. Kept as self.last_task_text and written to log/<time>/meta.json
+        Output: None. Kept as self.last_task_text and written to session_meta.json
         ("last_task_text") and, when this chat is the one the resume token
         log/<chat title>/meta.json names (other keys kept), to the token as
         "last_task_text" + "last_task_urlid", so a later resume of this chat sees a
@@ -3808,28 +4102,72 @@ class ChatSession(ReplyProtocol, ABC):
     # signal, before the next message goes out (send_waiting).
     WAIT_RETRIES = 2
 
+    # Set by the running pipeline (PipelineAgent._ask_apply): callable(reply) -> list of
+    # files written. A reply to a message that said more follows (send_waiting) that
+    # holds code windows anyway is APPLIED with it at once, so nothing the LLM sends in
+    # the middle of a file transfer is lost, and the next file message (read from disk
+    # only then) already holds the change. None = such replies are not applied.
+    part_reply_handler = None
+    PART_APPLIED_NOTE = (
+        "The changes in your last reply WERE applied ({files}) and the files I send next "
+        "already hold them; but more of what you asked for follows, so for now reply "
+        "only with the wait line."
+    )
+    PART_APPLY_FAILED_NOTE = ("(Some parts of it could not be applied; you will get the "
+                              "list with my last message.)")
+
+    def _apply_part_reply(self, reply: str) -> str:
+        """
+        Inputs: reply (str) - the LLM's answer to a message that said more follows.
+        Output: str - a note for the reminder: which files its code windows changed
+        (part_reply_handler applied them), or "" when it held no code window, nothing
+        was applied, or no handler is set. Errors are printed, never raised.
+        """
+        handler = self.part_reply_handler
+        if handler is None or not (self.ANY_HEADER_RE.search(reply or "")
+                                   or "### This is a file" in (reply or "")
+                                   or "### This is a folder" in (reply or "")
+                                   or "### This is a new img" in (reply or "")):
+            return ""
+        try:
+            print("[Upload] The reply to a part message holds code windows; applying them "
+                  "now.")
+            written = list(handler(reply) or [])
+        except Exception as e:
+            print(f"[Upload] Could not apply the code windows of that reply: {e}")
+            return ""
+        if not written:
+            return self.PART_APPLY_FAILED_NOTE
+        names = ", ".join(f"`{Path(p).name}`" for p in written[:8])
+        return self.PART_APPLIED_NOTE.format(files=names)
+
     async def send_waiting(self, text: str) -> str:
         """
         Inputs: text (str) - a message that ends with PART_WAIT_NOTE or MORE_FILES_NOTE
         (more of the same answer follows).
-        Output: str - the LLM's reply. Sends text; while the reply is not the wait
-        signal (is_wait_signal), sends the short protocol reminder (reminder_prompt)
-        up to WAIT_RETRIES times, so the next part goes out only after a good reply
-        (after the last try it goes out anyway, with a log line). Sets
-        self._waiting_used, so upload_local_files ends its last message with
-        LAST_PART_NOTE.
+        Output: str - the LLM's reply. Sends text. A reply that holds code windows
+        anyway is applied at once (_apply_part_reply, through part_reply_handler), so
+        those changes are never lost. While the reply is not the wait signal
+        (is_wait_signal), sends the short protocol reminder (reminder_prompt; it says
+        when the changes were applied) up to WAIT_RETRIES times, so the next part goes
+        out only after a good reply (after the last try it goes out anyway, with a log
+        line). Sets self._waiting_used, so upload_local_files ends its last message
+        with LAST_PART_NOTE.
         """
         self._waiting_used = True
         reply = await self.send_prompt(text)
         for n in range(1, self.WAIT_RETRIES + 1):
+            applied = self._apply_part_reply(reply)
             if self.is_wait_signal(reply):
                 return reply
             print(f"[Upload] The reply to a part message was not the wait signal; sending "
                   f"the short protocol reminder ({n}/{self.WAIT_RETRIES}).")
             reply = await self.send_prompt(reminder_prompt(
                 "my last message said more follows in the next message, so the only "
-                "valid reply was one window holding only the line " + WAIT_SIGNAL + ".",
+                "valid reply was one window holding only the line " + WAIT_SIGNAL + "."
+                + (" " + applied if applied else ""),
                 "More follows after your reply: send only that line now."))
+        self._apply_part_reply(reply)          # the last answer, if it holds code windows
         if not self.is_wait_signal(reply):
             print("[Upload] Still no wait signal; sending the next part anyway.")
         return reply
@@ -3913,122 +4251,544 @@ class ChatSession(ReplyProtocol, ABC):
         return (f"\n{heads[-1]}\n{parts[-1]}\n"
                 + self.PART_LAST_NOTE.format(n=n, name=name))
 
-    # Files with a hierarchy (code, LaTeX, Markdown; see local/file_outline.py) are
-    # asked for in two steps. HIERARCHY_FIRST on: the FIRST request for such a file
-    # always gets only its hierarchy, however short the file is, and brackets ([all]
-    # too) in that first request are ignored (FIRST_REQUEST_NOTE); every later request
-    # with brackets gets the parts named, or [all] the whole file; a later request
-    # without brackets gets the hierarchy again. Files without a hierarchy (.txt,
-    # .json, config files, ...) always come whole. Which files already had their
-    # hierarchy sent is kept in the file history (FileHistory.hierarchy_shown), so a
-    # resumed chat remembers it.
-    # HIERARCHY_FIRST off (default since the "### I need:" protocol, where the LLM asks
-    # for a file's hierarchy or its content explicitly): a file asked for without
-    # brackets gets its hierarchy only when it is at least HIERARCHY_MIN_CHARS long,
-    # shorter ones come whole, and brackets work on the first request too.
-    HIERARCHY_FIRST = False
+    # Files with a hierarchy (code, LaTeX, Markdown; see local/file_outline.py) always
+    # come in two steps: a request for such a file first gets its hierarchy (whatever
+    # its size, and even when it asked for [all] or for parts: FIRST_REQUEST_NOTE),
+    # and only a later request gets the parts named ([kind, name] ...), or the whole
+    # file ([all] / "file content"). The hierarchy is sent again first whenever it
+    # changed since the LLM last saw it (a declaration added, removed or renamed),
+    # so the LLM never asks for parts by titles that no longer exist. A later request
+    # without brackets, or [hierarchy], gets the hierarchy again. Files without a
+    # hierarchy (.txt, .json, config files, ...) always come whole.
+    #
+    # Send records (FileHistory.files[<path>]["send"], kept in
+    # <session>/file_history/index.json, so a resumed chat keeps them):
+    #   "hierarchy": {"state", "sig", "time"}  - the file's hierarchy
+    #   "parts": {"<title path>": {"state", "sig", "time"}}  - each part, "[all]" = the
+    #                                         whole file
+    # state is SEND_UNASKED ("unasked": never sent, or changed since it was sent),
+    # SEND_ASKED ("asked": asked for, waiting to go out) or SEND_SENT ("sent": in the
+    # chat, as it is now). sig is
+    # the hash of what was sent (the hierarchy's titles / the part's text), so a change
+    # is seen even when it was made outside this chat. Every file the LLM can see starts
+    # as unasked (register_send_files); a change by the LLM (note_files_changed) puts
+    # what changed back to unasked, so a later request sends it anew. What is sent is
+    # always read from disk at the moment its message is composed, so a part changed
+    # while it waits as "asked" goes out in its newest version.
+    HIERARCHY_FIRST = True
+    # Data files only (_data_file_mode): a text table / JSON file asked for without
+    # brackets gets its summary from this size on.
     HIERARCHY_MIN_CHARS = 6000
     HIERARCHY_NOTE = ""        # nothing is added under a file hierarchy (the prompt explains it)
+    SEND_UNASKED, SEND_ASKED, SEND_SENT = "unasked", "asked", "sent"
     FIRST_REQUEST_NOTE = (
-        "`{name}` was asked for with brackets, but this is your first request for it: "
-        "the first request for a file must name the file only (no brackets) and always "
-        "gets its hierarchy, so the brackets were ignored. Now ask for the parts you "
-        "need, with brackets."
+        "`{name}`: {why}, so you get its hierarchy first and what you asked for "
+        "({asked}) was not sent yet. Ask again now: [kind, name] for the parts you "
+        "need, or ### I need: file content: {name} for the whole file."
     )
+    FIRST_REQUEST_WHY_NEW = "this is the first time you see this file"
+    FIRST_REQUEST_WHY_CHANGED = "its hierarchy changed since you last saw it"
     PARTS_MISSING_NOTE = "Not found in `{name}`: {parts} - use the titles of its hierarchy below."
+    # The same, for a part asked for before a resumed chat was left (send_pending_files):
+    # it was there then, so it was removed or renamed meanwhile.
+    RESUME_PARTS_MISSING_NOTE = (
+        "Not found in `{name}`: {parts} - it does not exist in the file any more (it may "
+        "have been deleted or renamed by hand while this chat was left). If you still need "
+        "it, write it again yourself; the file's current hierarchy is below.")
+    # An earlier version of a file (### I need: file content: <file>: [version: previous]
+    # or [version: N]), answered from the file history.
+    VERSION_WORD = "version"
+    VERSION_NONE_NOTE = ("`{name}`: no earlier version of this file is kept in this chat's "
+                         "history, only the current one.")
+    VERSION_LIST_NOTE = ("Versions of `{name}` kept in this chat's history (oldest first; "
+                         "ask with [version: N], or [version: previous] for the one "
+                         "before the current content): {versions}")
+    # Text after the file name of a request line that is not a [kind, name] part.
+    REQUEST_PROSE_NOTE = (
+        "The text after `{name}` in your request was ignored ({text!r}): a request line "
+        "names the file and, optionally, [kind, name] parts. I always send a file as it "
+        "is NOW. For an earlier version (e.g. from before a bad edit) ask with "
+        "### I need: file content: {name}: [version: previous] (or [version: N])."
+    )
 
-    def _hierarchy_shown(self, path: Path) -> bool:
+    # ------------------------------------------------------------------
+    # Send records (see above)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _sig(text: str) -> str:
+        """Inputs: text (str). Output: str - a short hash of it (what was sent)."""
+        return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+    @classmethod
+    def _hierarchy_sig(cls, root: dict) -> str:
         """
-        Inputs: path (Path) - a requested file.
-        Output: bool - its hierarchy was already sent in this chat (file history);
-        False when the session has no file history.
+        Inputs: root (dict) - a file_outline.build() tree.
+        Output: str - a hash of its titles and their nesting (not of line numbers or
+        sizes): it changes only when a declaration / section is added, removed,
+        renamed or moved to another parent.
+        """
+        lines: list[str] = []
+
+        def walk(node: dict, depth: int) -> None:
+            """Inputs: node (dict), depth (int). Output: None; appends one line per child."""
+            for child in node.get("children", []):
+                lines.append(f"{depth}|{child.get('title')}")
+                walk(child, depth + 1)
+
+        walk(root, 0)
+        return cls._sig("\n".join(lines))
+
+    @staticmethod
+    def _part_key(titles: list[str]) -> str:
+        """Inputs: titles (list[str]) - one request path. Output: str - its record key."""
+        if titles == ["all"]:
+            return "[all]"
+        if len(titles) == 1 and titles[0].strip("[] \t").lower() == file_outline.START:
+            return file_outline.START_TITLE
+        return "".join(titles)
+
+    def _send_rec(self, path: Path) -> dict | None:
+        """
+        Inputs: path (Path) - a file.
+        Output: dict | None - its send record (created when missing: hierarchy unasked,
+        no parts), or None when the session has no file history.
         """
         history = getattr(self, "file_history", None)
-        return bool(history is not None and history.hierarchy_shown(path))
+        if history is None:
+            return None
+        rec = history.files.setdefault(history.key(path), {"asked": False, "versions": []})
+        send = rec.setdefault("send", {})
+        send.setdefault("hierarchy", {"state": self.SEND_UNASKED, "sig": None})
+        send.setdefault("parts", {})
+        return send
 
-    def _mark_hierarchy(self, path: Path) -> None:
+    def _set_send(self, path: Path, what: str, state: str, sig: str | None = None,
+                  key: str | None = None, save: bool = True) -> None:
         """
-        Inputs: path (Path) - a file whose hierarchy goes into the next message.
-        Output: None. Records it in the file history (FileHistory.mark_hierarchy);
-        errors are printed, never raised.
+        Inputs: path (Path); what (str) - "hierarchy" or "part"; state (str) - one of
+        SEND_UNASKED / SEND_ASKED / SEND_SENT; sig (str|None) - what was sent (kept
+        for SEND_SENT); key (str|None) - the part's record key (what = "part"); save
+        (bool) - rewrite index.json now.
+        Output: None. Updates the file's send record. Never raises.
+        """
+        try:
+            send = self._send_rec(path)
+            if send is None:
+                return
+            entry = (send["hierarchy"] if what == "hierarchy"
+                     else send["parts"].setdefault(key or "[all]", {}))
+            entry["state"] = state
+            if state == self.SEND_SENT:
+                entry["sig"] = sig
+            entry["time"] = datetime.now().isoformat(timespec="seconds")
+            if save:
+                self.file_history.save()
+        except Exception as e:
+            print(f"[History] Could not update the send record of {Path(path).name}: {e}")
+
+    def register_send_files(self, files) -> None:
+        """
+        Inputs: files (Iterable[Path]) - every file the LLM can see (the run's start).
+        Output: None. Each gets a send record (hierarchy unasked) when it has none yet,
+        so the record lists every file of the project. Never raises.
         """
         history = getattr(self, "file_history", None)
         if history is None:
             return
         try:
-            history.mark_hierarchy(path)
+            for f in files:
+                self._send_rec(Path(f))
+            history.save()
         except Exception as e:
-            print(f"[History] Could not record the hierarchy of {path.name}: {e}")
+            print(f"[History] Could not register the files: {e}")
+
+    def _outline_of(self, path: Path, text: str | None = None):
+        """
+        Inputs: path (Path); text (str|None) - its content (None = read it now).
+        Output: (text, root) - the content and its file_outline tree; root is None for
+        a file without a hierarchy, text is None when the file cannot be read.
+        """
+        if text is None:
+            try:
+                text = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return None, None
+        return text, file_outline.build(Path(path), text, getattr(self, "script_helper", None))
+
+    def note_files_changed(self, paths) -> None:
+        """
+        Inputs: paths (Iterable[Path]) - files an LLM reply just wrote, created or
+        deleted.
+        Output: None. Their send records follow the change: the hierarchy becomes
+        unasked when its titles changed, every sent part whose text changed (or that is
+        gone) becomes unasked; asked ones stay asked (they are read from disk
+        when they go out). A deleted file: everything unasked. Never raises.
+        """
+        history = getattr(self, "file_history", None)
+        if history is None:
+            return
+        changed = False
+        for p in dict.fromkeys(Path(x) for x in paths or []):
+            try:
+                rec = history.files.get(history.key(p), {}).get("send")
+                if not rec:
+                    continue
+                text, root = self._outline_of(p) if p.is_file() else (None, None)
+                hier = rec.get("hierarchy") or {}
+                if hier.get("state") == self.SEND_SENT and (
+                        root is None or self._hierarchy_sig(root) != hier.get("sig")):
+                    hier["state"] = self.SEND_UNASKED
+                    changed = True
+                for key, part in (rec.get("parts") or {}).items():
+                    if part.get("state") != self.SEND_SENT:
+                        continue
+                    now = None
+                    if text is not None and key == "[all]":
+                        now = self._sig(text)
+                    elif text is not None and root is not None:
+                        node = file_outline.find(root, self._split_part_key(key))
+                        now = self._sig(file_outline.extract(text, node)) if node else None
+                    if now is None or now != part.get("sig"):
+                        part["state"] = self.SEND_UNASKED
+                        changed = True
+            except Exception as e:
+                print(f"[History] Could not update the send record of {p.name}: {e}")
+        if changed:
+            history.save()
+
+    @staticmethod
+    def _split_part_key(key: str) -> list[str]:
+        """
+        Inputs: key (str) - a part's record key, e.g. "[class, A][function, f]".
+        Output: list[str] - its titles, e.g. ["[class, A]", "[function, f]"].
+        """
+        return re.findall(r"\[\[?[^\[\]]*\]?\]", key) or [key]
+
+    def _run_marks(self, marks: list[tuple]) -> None:
+        """
+        Inputs: marks (list[tuple]) - what a message that has just gone out held:
+        ("hierarchy", path, sig), ("part", path, key, sig) or ("full", path).
+        Output: None. Marks each as sent (the whole file also in the file history,
+        FileHistory.mark_sent). Never raises.
+        """
+        history = getattr(self, "file_history", None)
+        for mark in marks:
+            try:
+                if mark[0] == "hierarchy":
+                    self._set_send(mark[1], "hierarchy", self.SEND_SENT, mark[2], save=False)
+                elif mark[0] == "part":
+                    self._set_send(mark[1], "part", self.SEND_SENT, mark[3], key=mark[2],
+                                   save=False)
+                elif mark[0] == "full":
+                    if history is not None:
+                        history.mark_sent(mark[1])
+                    try:
+                        text = Path(mark[1]).read_text(encoding="utf-8")
+                        self._set_send(mark[1], "part", self.SEND_SENT, self._sig(text),
+                                       key="[all]", save=False)
+                    except (OSError, UnicodeDecodeError):
+                        pass
+            except Exception as e:
+                print(f"[History] Could not record what was sent: {e}")
+        if history is not None and marks:
+            history.save()
+
+    # ------------------------------------------------------------------
+    # Requests left unanswered when a chat was left (resume)
+    # ------------------------------------------------------------------
+    # While send_pending_files answers them: whole files to send as they are (resolved
+    # paths), and whether a missing part gets RESUME_PARTS_MISSING_NOTE.
+    _whole_paths: frozenset = frozenset()
+    _pending_answer = False
+
+    def _sent_whole(self, path) -> bool:
+        """
+        Inputs: path (str|Path) - a file about to be answered.
+        Output: bool - it is one of send_pending_files' whole files (changed offline):
+        it goes out complete, whatever was asked for it.
+        """
+        if not self._whole_paths:
+            return False
+        try:
+            return Path(path).resolve() in self._whole_paths
+        except OSError:
+            return False
+
+    @staticmethod
+    def _key_titles(key: str) -> list[str]:
+        """
+        Inputs: key (str) - a send record's part key (_part_key).
+        Output: list[str] - the request path it came from: ["all"] for "[all]", the
+        start section's title alone, else every "[kind, name]" of the key in order.
+        """
+        if key == "[all]":
+            return ["all"]
+        if key == file_outline.START_TITLE:
+            return [key]
+        return re.findall(r"\[[^\[\]]*\]", key) or [key]
+
+    def pending_requests(self, root: str | Path) -> dict[str, list[list[str]]]:
+        """
+        Inputs: root (str|Path) - the project folder.
+        Output: dict - {path relative to root: request paths} of everything the send
+        records (file history "send", taken over from the chat's earlier session) still
+        hold as "asked": what the LLM asked for and never got, because the chat was left
+        first. A file with asked parts gets those parts (["all"] = the whole file); one
+        with only its hierarchy asked gets [] (= the hierarchy). Files outside root are
+        left out; a file that no longer exists is kept (the answer says it is not
+        there). {} without a file history. Never raises.
+        """
+        history = getattr(self, "file_history", None)
+        if history is None:
+            return {}
+        base = Path(root).expanduser().resolve()
+        out: dict[str, list[list[str]]] = {}
+        try:
+            for key, rec in history.files.items():
+                send = rec.get("send") if isinstance(rec, dict) else None
+                if not isinstance(send, dict):
+                    continue
+                parts = [self._key_titles(k) for k, e in (send.get("parts") or {}).items()
+                         if isinstance(e, dict) and e.get("state") == self.SEND_ASKED]
+                hier = send.get("hierarchy") or {}
+                if not parts and hier.get("state") != self.SEND_ASKED:
+                    continue
+                try:
+                    rel = Path(key).relative_to(base).as_posix()
+                except ValueError:
+                    continue
+                out[rel] = [["all"]] if ["all"] in parts else parts
+        except Exception as e:
+            print(f"[Resume] Could not read the requests left unanswered: {e}")
+        return out
+
+    def seen_files(self, root: str | Path) -> set[str]:
+        """
+        Inputs: root (str|Path) - the project folder.
+        Output: set[str] - the files (relative to root, posix) the LLM has seen in this
+        chat: any version of theirs was sent whole (status "sent"), or their hierarchy
+        or any part of them was sent (send records "sent"), or the LLM wrote them itself
+        (a version with source "llm change"); taken over from the chat's
+        earlier sessions too. Only these files' offline changes are shown to a resumed
+        chat (as a diff). Never raises.
+        """
+        history = getattr(self, "file_history", None)
+        if history is None:
+            return set()
+        base = Path(root).expanduser().resolve()
+        out: set[str] = set()
+        try:
+            for key, rec in history.files.items():
+                if not isinstance(rec, dict):
+                    continue
+                send = rec.get("send") if isinstance(rec.get("send"), dict) else {}
+                states = [(send.get("hierarchy") or {}).get("state"),
+                          *(e.get("state") for e in (send.get("parts") or {}).values()
+                            if isinstance(e, dict))]
+                seen = (self.SEND_SENT in states
+                        or any(isinstance(v, dict) and (v.get("status") == SENT
+                                                        or v.get("source") == "llm change")
+                               for v in rec.get("versions") or []))
+                if not seen:
+                    continue
+                try:
+                    out.add(Path(key).relative_to(base).as_posix())
+                except ValueError:
+                    continue
+        except Exception as e:
+            print(f"[Resume] Could not read which files were sent: {e}")
+        return out
+
+    async def send_pending_files(self, request: dict[str, list[list[str]]],
+                                 root: str | Path, note: str | None = None,
+                                 whole=()) -> str:
+        """
+        Inputs: request (dict) - pending_requests() result (maybe changed by the
+        caller); root (str|Path) - the project folder; note (str|None) - text put
+        before the files (the resume notice, or RESUME_CONTINUE_PROMPT); whole
+        (Iterable[str]) - files of request (relative to root) changed offline: they go
+        out complete, as they are now (no hierarchy first, no parts).
+        Output: str - the LLM's reply. Answered like any request (upload_local_files:
+        read from disk now, marked "sent" once their message has gone out); a part that
+        is no longer in its file is named with RESUME_PARTS_MISSING_NOTE.
+        """
+        base = Path(root).expanduser().resolve()
+        self._whole_paths = frozenset((base / rel).resolve() for rel in whole)
+        self._pending_answer = True
+        try:
+            return await self.upload_local_files(
+                {rel: ([["all"]] if rel in set(whole) else asked)
+                 for rel, asked in request.items()}, base, note=note)
+        finally:
+            self._whole_paths, self._pending_answer = frozenset(), False
+
+    def _hierarchy_shown(self, path: Path) -> bool:
+        """
+        Inputs: path (Path) - a requested file.
+        Output: bool - its hierarchy, as it is now, was already sent in this chat.
+        """
+        send = self._send_rec(path)
+        if not send or send["hierarchy"].get("state") != self.SEND_SENT:
+            return False
+        _, root = self._outline_of(path)
+        return root is not None and self._hierarchy_sig(root) == send["hierarchy"].get("sig")
+
+    def _mark_hierarchy(self, path: Path) -> None:
+        """
+        Inputs: path (Path) - a file whose current hierarchy has gone to the chat.
+        Output: None. Records it as sent (send record). Never raises.
+        """
+        _, root = self._outline_of(path)
+        if root is not None:
+            self._set_send(path, "hierarchy", self.SEND_SENT, self._hierarchy_sig(root))
+
+    # ------------------------------------------------------------------
+    # Earlier versions of a file
+    # ------------------------------------------------------------------
+    def _version_block(self, name: str, path: Path, text: str, want: str) -> str:
+        """
+        Inputs: name (str) - the file as asked; path (Path); text (str) - its content
+        now; want (str) - "previous" or a version number (from [version: ...]).
+        Output: str - the asked version's whole content from the file history
+        ("### This is my file content: <name> (version N ...; NOT the current file)"),
+        with the list of kept versions; a note when there is no such version.
+        """
+        history = getattr(self, "file_history", None)
+        versions = list(history.versions(path)) if history is not None else []
+        now = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        listed = ", ".join(f"v{v['version']} ({v.get('source', '')}, {v.get('time', '')})"
+                           for v in versions) or "none"
+        pick = None
+        want = (want or "previous").strip().lower().lstrip("v")
+        if want.isdigit():
+            pick = next((v for v in versions if v["version"] == int(want)), None)
+        else:
+            pick = next((v for v in reversed(versions) if v["hash"] != now), None)
+        data = history.blob_bytes(pick["hash"]) if (history is not None and pick) else None
+        if pick is None or data is None:
+            return ("\n" + self.VERSION_NONE_NOTE.format(name=name) + "\n"
+                    + self.VERSION_LIST_NOTE.format(name=name, versions=listed))
+        body = data.decode("utf-8", "replace")
+        print(f"[Upload] {name}: version {pick['version']} from the file history")
+        return (f"\n### This is my file content: {name} (version {pick['version']}, "
+                f"{pick.get('source', '')}, {pick.get('time', '')}; NOT the current file)\n"
+                f"{body}\n" + self.VERSION_LIST_NOTE.format(name=name, versions=listed))
+
+    @classmethod
+    def _version_wanted(cls, paths: list[list[str]]) -> str | None:
+        """
+        Inputs: paths (list[list[str]]) - what was asked for one file.
+        Output: str|None - "previous" / "3" for a [version: ...] request, else None.
+        """
+        for p in paths:
+            if len(p) == 1 and p[0].lower().startswith(cls.VERSION_WORD):
+                rest = p[0][len(cls.VERSION_WORD):].strip(" :=")
+                return rest or "previous"
+        return None
+
+    @classmethod
+    def request_prose(cls, response_text: str) -> list[tuple[str, str]]:
+        """
+        Inputs: response_text (str) - a reply that is a ### I need request.
+        Output: list[(name, text)] - for each file request line, the words after the
+        file name that are neither a [kind, name] part nor a list separator (e.g.
+        "(the complete original file ...)"); [] when there are none.
+        """
+        m = cls.control_match(cls.EXTRA_SCRIPT_RE, response_text or "")
+        if not m:
+            return []
+        out = []
+        for spec in cls.extra_request_lines(m.group(0)):
+            item = cls.NEED_ITEM_RE.match(spec)
+            rest = item.group("rest").strip() if item else spec
+            head = cls._request_head(rest)
+            if not head:
+                continue
+            tail = re.sub(r"\[[^\[\]]*\]|\[|\]", " ", rest[head.end():])
+            tail = " ".join(tail.replace(":", " ").replace(",", " ").split())
+            if re.search(r"[A-Za-z]{2,}", tail):
+                out.append((head.group("path").rstrip("."), tail))
+        return out
 
     def _answer_block(self, name: str, path: Path, text: str,
-                      paths: list[list[str]]) -> tuple[str, bool]:
+                      paths: list[list[str]]) -> tuple[str, bool, list[tuple]]:
         """
         Inputs: name (str) - the file as asked; path (Path) - where it is; text
-        (str) - its content; paths (list[list[str]]) - what was asked for it
+        (str) - its content, read now; paths (list[list[str]]) - what was asked for it
         (parse_extra_file_request: [] = no brackets, [["all"]], [["hierarchy"]],
-        or title paths such as [["[h2, Install]", "[h3, Linux]"]]).
-        Output: (block, whole) - the text to paste for this file and whether it is
-        the whole file. An empty file (_empty_file_block) and a file without a
-        hierarchy (file_outline.build is None: .txt, .json, config files, ...) give
-        the whole file ("### Content of"), whatever was asked. A file with a hierarchy:
-          * first request (HIERARCHY_FIRST, its hierarchy not sent yet in this
-            chat): only the hierarchy ("### Hierarchy of", with line ranges and
-            sizes) and HIERARCHY_NOTE, also when the request had brackets or [all]
-            (then FIRST_REQUEST_NOTE says they were ignored);
-          * later: [all] gives the whole file; title paths give only those parts
-            ("### Part of", lines kept as in the file), a path that is not found
-            is named with PARTS_MISSING_NOTE and the hierarchy is added; no
-            brackets or [hierarchy] give the hierarchy again.
-        With HIERARCHY_FIRST off, a file asked for without brackets that is
-        shorter than HIERARCHY_MIN_CHARS comes whole, and brackets work at once.
-        Every answer that holds the hierarchy is recorded (_mark_hierarchy).
+        [["version: previous"]], or title paths such as [["[h2, Install]", "[h3, Linux]"]]).
+        Output: (block, whole, marks) - the text to paste for this file, whether it is
+        the whole file, and what to mark as sent once the message holding it has gone
+        out (_run_marks). Nothing is marked here.
+          * [version: ...]: that earlier version from the file history (_version_block);
+          * an empty file, or one without a hierarchy (.txt, .json, config files ...):
+            the whole file;
+          * the hierarchy not sent yet, or changed since it was sent: only the
+            hierarchy (with line ranges and sizes), whatever was asked
+            (FIRST_REQUEST_NOTE names what was not sent yet);
+          * otherwise: [all] the whole file; title paths only those parts (a path not
+            found is named with PARTS_MISSING_NOTE and the hierarchy is added); no
+            brackets or [hierarchy] the hierarchy again.
         """
         whole = f"\n### This is my file content: {name}\n{text}"
+        version = self._version_wanted(paths)
+        if version is not None:
+            return self._version_block(name, path, text, version), False, []
+        if self._sent_whole(path):             # pending on resume and changed offline
+            return whole, True, [("full", path)]
         if not text.strip():
-            return self._empty_file_block(name), True
-        explicit = [file_outline.HIERARCHY] in paths
-        parts = [p for p in paths if p not in (["all"], [file_outline.HIERARCHY])]
-        first = self.HIERARCHY_FIRST and not self._hierarchy_shown(path)
-        if not first and (["all"] in paths or (
-                not self.HIERARCHY_FIRST and not paths
-                and len(text) < self.HIERARCHY_MIN_CHARS)):
-            return whole, True
+            return self._empty_file_block(name), True, [("full", path)]
         root = file_outline.build(path, text, getattr(self, "script_helper", None))
         if root is None:
-            return whole, True
+            return whole, True, [("full", path)]
+
+        sig = self._hierarchy_sig(root)
+        send = self._send_rec(path) or {"hierarchy": {}}
+        hier_rec = send["hierarchy"]
+        stale = not (hier_rec.get("state") == self.SEND_SENT and hier_rec.get("sig") == sig)
+        explicit = [file_outline.HIERARCHY] in paths
+        parts = [p for p in paths if p not in (["all"], [file_outline.HIERARCHY])]
 
         n_lines = len(text.splitlines())
         hierarchy = (f"\n### This is my file hierarchy: {name} ({len(text):,} chars, "
                      f"{n_lines} lines)\n" + file_outline.render(root, text)
                      + (("\n" + self.HIERARCHY_NOTE.format(name=name))
                         if self.HIERARCHY_NOTE else ""))
-        if first:
-            self._mark_hierarchy(path)
-            ignored = [p for p in paths if p != [file_outline.HIERARCHY]]
-            print(f"[Upload] {name}: hierarchy (first request"
-                  + (", brackets ignored)" if ignored else ")"))
-            note = ("\n" + self.FIRST_REQUEST_NOTE.format(name=name)) if ignored else ""
-            return hierarchy + note, False
+        hier_mark = ("hierarchy", path, sig)
+        if self.HIERARCHY_FIRST and stale:
+            asked = [p for p in paths if p != [file_outline.HIERARCHY]]
+            why = (self.FIRST_REQUEST_WHY_CHANGED if hier_rec.get("sig")
+                   else self.FIRST_REQUEST_WHY_NEW)
+            print(f"[Upload] {name}: hierarchy first ({why})")
+            note = ""
+            if asked:
+                shown = ", ".join("[all]" if p == ["all"] else "".join(p) for p in asked)
+                note = "\n" + self.FIRST_REQUEST_NOTE.format(name=name, why=why, asked=shown)
+            return hierarchy + note, False, [hier_mark]
+        if ["all"] in paths:
+            return whole, True, [("full", path)]
 
-        blocks, not_found = [], []
+        blocks, not_found, marks = [], [], []
         for titles in parts:
             node = file_outline.find(root, titles)
             if node is None:
                 not_found.append("".join(titles))
                 continue
-            blocks.append(f"\n### This is my file content: {name}: {''.join(titles)} "
-                          f"(lines {node['start']}-{node['end']})\n"
-                          + file_outline.extract(text, node))
+            body = file_outline.extract(text, node)
+            blocks.append(f"\n### This is my file content: {name}: {self._part_key(titles)} "
+                          f"(lines {node['start']}-{node['end']})\n" + body)
+            marks.append(("part", path, self._part_key(titles), self._sig(body)))
         if not_found:
-            blocks.append("\n" + self.PARTS_MISSING_NOTE.format(
-                name=name, parts=", ".join(not_found)))
+            missing_note = (self.RESUME_PARTS_MISSING_NOTE if self._pending_answer
+                            else self.PARTS_MISSING_NOTE)
+            blocks.append("\n" + missing_note.format(name=name, parts=", ".join(not_found)))
         if not blocks or not_found or explicit:
             blocks.append(hierarchy)
-            self._mark_hierarchy(path)
+            marks.append(hier_mark)
         print(f"[Upload] {name}: "
               + (f"{len(parts) - len(not_found)} part(s)" if parts else "hierarchy")
               + (f", not found: {not_found}" if not_found else ""))
-        return "".join(blocks), False
+        return "".join(blocks), False, marks
 
     # What "### I need: file summary: <file>" asks for (parse_extra_file_request).
     SUMMARY_PATH = ["summary"]
@@ -4251,38 +5011,33 @@ class ChatSession(ReplyProtocol, ABC):
         """
         Inputs: request (dict) - {script_name: [symbols]}, in the order asked;
         search_root (str|Path); note (str|None) - extra text sent with the files.
-        Output: str - the LLM's reply (to the last message). Finds the files
-        locally and pastes, per file, what was asked (_answer_block: the whole
-        file, the named parts, or the hierarchy first), in the order asked, as
-        many per message as fit
-        INLINE_MAX_CHARS: when they need more than one message, the earlier
-        messages are sent right away with MORE_FILES_NOTE (their replies are
-        ignored) and the last one carries the notes and gets the real reply, so
-        every text file that fits a message is sent without the LLM asking again.
-        With SPLIT_LARGE_FILES on, a whole text file longer than
-        SPLIT_FILE_MAX_CHARS (or too big for one message) is pasted in parts cut
-        at line ends (_send_file_parts: one message per part, back to back, the
-        last part in this message) instead of being attached.
-        Otherwise a text file that alone exceeds the limit and non-text files are
-        attached (verified). If the attachment does not appear, a text file too
-        big for any message is pasted in parts; other files are pasted
-        only if they still fit, else listed as not sent (PARTIAL_FILES_NOTE, so
-        the LLM can ask again).
-        Files that do not exist are named in MISSING_FILES_NOTE, which tells
-        the LLM to create them instead of asking again; when none of the
-        requested files exists, that note is the whole answer. Files of the
-        Ignore list are never sent (search_local_files gives them their own
-        reason).
-        Every request is recorded in self.file_history (file_history/index.json):
-        a file asked for whose current version was already sent in this chat is
-        not sent again - ALREADY_SENT_NOTE tells the LLM to look for it in the
-        chat history (asked once more after that, it is sent again); a file
-        changed since it was sent is a new version and is sent. Every file pasted
-        (whole or in parts) or attached here is marked "sent" (a hierarchy or
-        requested parts are not, so [all] can still be asked for). An answer that
-        holds a hierarchy or parts counts as partial (self._last_upload_partial),
-        so the LLM's follow-up request is counted as a follow-up in
-        resolve_file_requests.
+        Output: str - the LLM's reply (to the last message).
+        What was asked for is first written down in the send records (every item
+        "asked", _set_send), nothing is read yet. Then the answer is built one file
+        at a time, in the order asked, each file READ FROM DISK only at the moment its
+        block is composed (_compose_file: the hierarchy, the parts, the whole file, a
+        data file's summary / rows, or an earlier version; _answer_block). Blocks are
+        packed into messages of at most INLINE_MAX_CHARS: when the next block does not
+        fit, the message so far is sent at once with MORE_FILES_NOTE (send_waiting) and
+        the block is composed again for the next message - so a file the LLM changed in
+        its reply to that message (applied right away, see send_waiting) goes out in
+        its newest version. Each block's items become "sent" only once the message
+        holding it has gone out (_run_marks). The last message carries the notes and
+        gets the real reply.
+        With SPLIT_LARGE_FILES on, a whole text file longer than SPLIT_FILE_MAX_CHARS
+        (or too big for one message) is pasted in parts cut at line ends
+        (_send_file_parts: one message per part); a hierarchy / parts answer too big
+        for one message too. Non-text files are attached (verified); when the
+        attachment does not appear, a text file is pasted in parts, others only if
+        they still fit, else listed as not sent (PARTIAL_FILES_NOTE).
+        Files that do not exist are named in MISSING_FILES_NOTE; files of the Ignore
+        list are never sent. A request for the WHOLE file whose current version was
+        already sent in this chat is not sent again (ALREADY_SENT_NOTE; asked once
+        more after that, it is sent); hierarchy, part and version requests always are.
+        Text after a file name that is not a part (request_prose, set by
+        resolve_file_requests in self._request_prose) is named in REQUEST_PROSE_NOTE.
+        An answer that holds a hierarchy or parts counts as partial
+        (self._last_upload_partial).
         """
         # "### I need: folder hierarchy / session task / current task list": not files.
         specials = [k for k in request if k in self.NEED_SPECIAL.values()]
@@ -4297,10 +5052,32 @@ class ChatSession(ReplyProtocol, ABC):
         history = self.file_history
         already: list[str] = []
         for name, path in list(found.items()):
-            if history.ask(path) == "already sent":
+            path = Path(path)
+            asked = request.get(name, [])
+            text = self._read_text(path)
+            root = (file_outline.build(path, text, getattr(self, "script_helper", None))
+                    if text is not None else None)
+            shown = root is not None and self._hierarchy_shown(path)
+            # Only a request that will get the WHOLE file can be "already sent": a file
+            # without a hierarchy, or [all] once its current hierarchy is in the chat.
+            whole_next = not self._version_wanted(asked) and (
+                root is None or (shown and bool(asked) and all(p == ["all"] for p in asked)))
+            if whole_next and history.ask(path) == "already sent":
                 already.append(name)
                 del found[name]
                 print(f"[Upload] {name}: already sent earlier in this chat (unchanged)")
+                continue
+            if not whole_next:
+                history.record(path, "asked", status=ASKED, save=False)
+                history.files.setdefault(history.key(path), {"versions": []})["asked"] = True
+            # what was asked is "asked" until the message holding it has gone out
+            if root is not None and not shown:
+                self._set_send(path, "hierarchy", self.SEND_ASKED, save=False)
+            for p in asked:
+                if p and p != [file_outline.HIERARCHY] and not self._version_wanted([p]):
+                    self._set_send(path, "part", self.SEND_ASKED,
+                                   key=self._part_key(p), save=False)
+        history.save()
 
         not_there = [n for n, reason in missing.items() if reason == "file not found"]
         lines = [note] if note else []
@@ -4313,6 +5090,9 @@ class ChatSession(ReplyProtocol, ABC):
         if already:
             lines.append(self.ALREADY_SENT_NOTE.format(
                 names=", ".join(f"`{n}`" for n in already)))
+        for name, text in getattr(self, "_request_prose", None) or []:
+            lines.append(self.REQUEST_PROSE_NOTE.format(name=name, text=text[:200]))
+        self._request_prose = []
         self._last_upload_partial = False
         self._waiting_used = False             # set by send_waiting (a part was sent ahead)
         if not found:
@@ -4322,10 +5102,11 @@ class ChatSession(ReplyProtocol, ABC):
         # Keep room for the "not sent yet" note in case it is needed.
         budget = limit - len(self.PARTIAL_FILES_NOTE) - sum(len(n) + 2 for n in found)
         used = len("\n".join(lines))
+        room = budget - used                   # for the blocks of one message
 
         def fits(block: str) -> bool:
-            """Inputs: block (str) - text to add. Output: bool - it fits the budget."""
-            return used + 1 + len(block) <= budget
+            """Inputs: block (str) - text to add to the last message. Output: bool."""
+            return used + 1 + len(block) + sum(1 + len(b) for b in group) <= budget
 
         def content_block(name: str, text: str) -> str:
             """Inputs: name (str), text (str). Output: str - the pasted block for one file."""
@@ -4333,100 +5114,81 @@ class ChatSession(ReplyProtocol, ABC):
                 return self._empty_file_block(name)
             return f"\n### This is my file content: {name}\n{text}"
 
-        to_attach: dict[str, Path] = {}
-        texts: dict[str, str] = {}             # text files among to_attach (can be split)
-        split_only: dict[str, str] = {}        # parts / hierarchy too big for one message
-        split_whole: dict[str, tuple[Path, str]] = {}   # whole files sent in line-cut parts
+        group: list[str] = []                  # blocks of the message being filled
+        group_marks: list[tuple] = []          # what they hold (marked once it is sent)
         outlined = False                       # some file got a hierarchy or parts
         deferred: list[str] = []
-        sent: list[Path] = []                  # pasted or attached (any message)
-        # Text files that fit a message are packed, in the asked order, into
-        # groups of at most one message each; every group but the last is sent
-        # right away (MORE_FILES_NOTE), the last one goes with this message.
-        room = budget - used
-        groups: list[list[str]] = [[]]
-        for name, path in found.items():
-            asked = request.get(name, [])
-            mode = self._data_file_mode(path, asked)
-            data = None
-            if mode:
-                data = await asyncio.to_thread(self._data_block, name, Path(path),
-                                               search_root, mode)
-            if data is not None:               # a data file: its summary or its rows / values
-                block, whole = data
-                outlined = outlined or not whole
-                if len(block) > budget:        # too big for one message: in parts
-                    split_only[name] = block.lstrip("\n")
-                    continue
-                group_len = sum(1 + len(b) for b in groups[-1])
-                if groups[-1] and group_len + 1 + len(block) > room:
-                    groups.append([])
-                groups[-1].append(block)
-                if whole:
-                    sent.append(Path(path))
-                continue
-            # "file summary" of a file that is not data: its hierarchy.
-            asked = [[file_outline.HIERARCHY] if p == self.SUMMARY_PATH else p
-                     for p in asked]
-            try:
-                text = Path(path).read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                to_attach[name] = Path(path)
-                continue
+        to_attach: dict[str, Path] = {}
+        texts: dict[str, str] = {}             # text files among to_attach (can be split)
 
-            block, whole = self._answer_block(name, Path(path), text, asked)
-            outlined = outlined or not whole
-            if whole and (self._should_split(text)
-                          or (self.SPLIT_LARGE_FILES and len(block) > budget)):
-                split_whole[name] = (Path(path), text)   # over the threshold: in parts
-                continue
-            if len(block) > budget:            # too big for any message
-                if whole:                      # attach it (else: in parts)
-                    to_attach[name] = Path(path)
-                    texts[name] = text
-                else:
-                    split_only[name] = block.lstrip("\n")
-                continue
-            group_len = sum(1 + len(b) for b in groups[-1])
-            if groups[-1] and group_len + 1 + len(block) > room:
-                groups.append([])              # this file starts the next message
-            groups[-1].append(block)
-            if whole:
-                sent.append(Path(path))
-
-        for i, group in enumerate(groups[:-1], 1):
-            print(f"[Upload] Files message {i}/{len(groups)} sent ahead "
-                  f"({len(group)} file(s)); the rest follow.")
+        async def flush() -> None:
+            """
+            Inputs: none. Output: None. Sends the message filled so far ahead (more
+            follows: MORE_FILES_NOTE) and marks what it held as sent.
+            """
+            if not group:
+                return
+            print(f"[Upload] Files message sent ahead ({len(group)} block(s)); "
+                  "the rest follow.")
             await self.send_waiting("\n".join(group).lstrip("\n") + "\n\n"
                                     + self.MORE_FILES_NOTE)
-        for block in groups[-1]:
+            self._run_marks(group_marks)
+            group.clear()
+            group_marks.clear()
+
+        names = list(found)
+        for name in names:
+            path = Path(found[name])
+            asked = request.get(name, [])
+            composed = await self._compose_file(name, path, asked, search_root, budget)
+            kind = composed[0]
+            if kind == "block" and group and sum(1 + len(b) for b in group) + 1 \
+                    + len(composed[1]) > room:
+                await flush()                  # then read the file again: it may have changed
+                composed = await self._compose_file(name, path, asked, search_root, budget)
+                kind = composed[0]
+            if kind == "block":
+                _, block, whole, marks = composed
+                outlined = outlined or not whole
+                group.append(block)
+                group_marks.extend(marks)
+            elif kind in ("split_whole", "split_only"):
+                await flush()
+                if kind == "split_whole":
+                    _, text, marks = composed
+                    last = await self._send_file_parts(name, text,
+                                                       self._split_part_size(budget))
+                    what = f"`{name}` was sent in parts in the messages above."
+                else:
+                    _, block, marks = composed
+                    outlined = True
+                    last = await self._send_file_parts(f"{name} (requested parts)", block,
+                                                       budget - self.PART_HEAD_ROOM)
+                    what = f"The requested parts of `{name}` were sent in the messages above."
+                if not fits(last):             # last part as its own message too
+                    await self.send_waiting(last.lstrip("\n") + "\n\n" + self.PART_WAIT_NOTE)
+                    self._run_marks(marks)
+                    last = f"\n({what})"
+                    marks = []
+                group.append(last)
+                group_marks.extend(marks)
+            else:                              # "attach"
+                _, text = composed
+                to_attach[name] = path
+                if text is not None:
+                    texts[name] = text
+
+        for block in group:
             lines.append(block)
             used += 1 + len(block)
-
-        for name, (path, text) in split_whole.items():   # large whole files: in parts
-            last = await self._send_file_parts(name, text, self._split_part_size(budget))
-            if not fits(last):                 # last part as its own message too
-                await self.send_waiting(last.lstrip("\n") + "\n\n" + self.PART_WAIT_NOTE)
-                last = f"\n(`{name}` was sent in parts in the messages above.)"
-            lines.append(last)
-            used += 1 + len(last)
-            sent.append(path)
-
-        for name, block in split_only.items():    # big parts / hierarchy: in parts
-            last = await self._send_file_parts(f"{name} (requested parts)", block,
-                                               budget - self.PART_HEAD_ROOM)
-            if not fits(last):
-                await self.send_waiting(last.lstrip("\n") + "\n\n" + self.PART_WAIT_NOTE)
-                last = f"\n(The requested parts of `{name}` were sent in the messages above.)"
-            lines.append(last)
-            used += 1 + len(last)
+        group.clear()
 
         if to_attach:
             try:
                 await self._attach_files(list(to_attach.values()))
                 if await self._attachments_visible(list(to_attach.values())):
                     lines.append("Attached files: " + ", ".join(to_attach))
-                    sent += list(to_attach.values())
+                    group_marks.extend(("full", p) for p in to_attach.values())
                     to_attach = {}
                 else:
                     print("[Upload] Attachment did not appear; pasting contents instead.")
@@ -4442,14 +5204,14 @@ class ChatSession(ReplyProtocol, ABC):
                         block = f"\n(`{name}` was sent in parts in the messages above.)"
                     lines.append(block)
                     used += 1 + len(block)
-                    sent.append(Path(path))
+                    group_marks.append(("full", path))
                     continue
                 block = content_block(
                     name, Path(path).read_text(encoding="utf-8", errors="replace"))
                 if fits(block):
                     lines.append(block)
                     used += 1 + len(block)
-                    sent.append(Path(path))
+                    group_marks.append(("full", path))
                 else:
                     deferred.append(name)
 
@@ -4459,11 +5221,54 @@ class ChatSession(ReplyProtocol, ABC):
             lines.append("\n" + self.PARTIAL_FILES_NOTE.format(
                 limit=limit, names=", ".join(deferred)))
 
-        for path in sent:                      # held-back files stay "asked for"
-            history.mark_sent(path)
+        self._run_marks(group_marks)           # held-back files stay "asked"
         if self._waiting_used:                 # the earlier messages asked for the wait signal
             lines.append("\n" + LAST_PART_NOTE)
         return await self.send_prompt("\n".join(lines))
+
+    @staticmethod
+    def _read_text(path) -> str | None:
+        """Inputs: path (str|Path). Output: str|None - its text, None when it is not UTF-8 text."""
+        try:
+            return Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    async def _compose_file(self, name: str, path: Path, asked: list[list[str]],
+                            search_root, budget: int) -> tuple:
+        """
+        Inputs: name (str) - the file as asked; path (Path); asked (list[list[str]]) -
+        what was asked for it; search_root (str|Path); budget (int) - characters one
+        message may hold.
+        Output: tuple - how this file goes out, read from disk NOW:
+          ("block", block, whole, marks)   pasted into the current message;
+          ("split_whole", text, marks)     a whole text file sent in line-cut parts;
+          ("split_only", block, marks)     a hierarchy / parts answer too big for a message;
+          ("attach", text | None)          attached (text kept when it is a text file).
+        """
+        mode = self._data_file_mode(path, asked)
+        if mode:
+            data = await asyncio.to_thread(self._data_block, name, path, search_root, mode)
+            if data is not None:               # a data file: its summary or its rows / values
+                block, whole = data
+                marks = [("full", path)] if whole else []
+                if len(block) > budget:        # too big for one message: in parts
+                    return ("split_only", block.lstrip("\n"), marks)
+                return ("block", block, whole, marks)
+        # "file summary" of a file that is not data: its hierarchy.
+        asked = [[file_outline.HIERARCHY] if p == self.SUMMARY_PATH else p for p in asked]
+        text = self._read_text(path)
+        if text is None:
+            return ("attach", None)
+        block, whole, marks = self._answer_block(name, path, text, asked)
+        if whole and (self._should_split(text)
+                      or (self.SPLIT_LARGE_FILES and len(block) > budget)):
+            return ("split_whole", text, marks)
+        if len(block) > budget:                # too big for any message
+            if whole:
+                return ("attach", text)
+            return ("split_only", block.lstrip("\n"), marks)
+        return ("block", block, whole, marks)
 
     async def _attachments_visible(self, paths: list[Path], timeout_s: int = 20) -> bool:
         """
@@ -4485,7 +5290,7 @@ class ChatSession(ReplyProtocol, ABC):
     # Safety cap on plain file requests answered in a row. They no longer use up
     # max_rounds (asking for files is not a working round), so this only stops an
     # LLM that keeps asking forever.
-    MAX_FILE_REQUEST_ROUNDS = 30
+    MAX_FILE_REQUEST_ROUNDS = 99
 
     async def resolve_file_requests(
         self,
@@ -4558,6 +5363,7 @@ class ChatSession(ReplyProtocol, ABC):
                 label = f"{rounds} (not counted as a round)"
 
             print(f"\n[Pipeline] Additional-file request {label}: {request}")
+            self._request_prose = self.request_prose(solution)
             solution = await self.upload_local_files(
                 request, search_root=search_root, note=note
             )

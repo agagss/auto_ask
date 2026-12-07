@@ -2,8 +2,8 @@
 ignore_rules.py - the Include and Ignore lists of a project folder.
 
 Ignore: the files and folders a run leaves alone (never copied to the output folder,
-shown in the prompt's file tree, sent when the LLM asks for them, checkpointed or
-synced). Include: when not empty, the LLM only sees the files it matches (file tree,
+shown in the prompt's file tree, sent when the LLM asks for them, or synced).
+Include: when not empty, the LLM only sees the files it matches (file tree,
 pasted files, extra-file requests); everything else is still copied and built.
 Ignore wins over Include.
 
@@ -128,16 +128,6 @@ class IgnoreRules:
         Output: bool - True when the file is not ignored and is included.
         """
         return not self.match_rel(rel) and self.included(rel)
-
-    def gitignore_lines(self) -> list[str]:
-        """
-        Inputs: none.
-        Output: list[str] - the Ignore entries as gitignore lines (for a git exclude
-        file): names as they are (they match at any depth), paths anchored as "/path";
-        a line starting with "!" or "#" is escaped with a backslash. The Include list
-        is not part of it.
-        """
-        return [("\\" + p) if p[0] in "!#" else p for p in self.patterns]
 
     def iter_files(self, root: str | Path, include: bool = True) -> Iterator[Path]:
         """

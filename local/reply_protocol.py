@@ -1362,19 +1362,21 @@ class ReplyProtocol:
         """
         Inputs: lines (list[str]) - the file; tree (dict) - its structure tree
         (build_cascade_structure(..., "nested")).
-        Output: dict - the pseudo node [[start]] {"start": 0, "end": N, "level": 0,
-        "special": "start"}: an added part goes after line N, i.e. right before the
-        file's first top-level declaration (class, function, ...; its leading comments
-        and decorators count as part of it), after the code above it (imports,
-        constants) and before the blank lines that keep that code apart from the
-        declaration. A file without declarations gets it at the end of its content, an
-        empty file at the top. Nothing can be modified or deleted there (start 0).
+        Output: dict - the START SECTION [[start]] {"start": 1, "end": N, "level": 0,
+        "special": "start"}, the same in every language: lines 1..N, everything before
+        the file's first top-level declaration (class, function, ...; its leading
+        comments and decorators count as part of it) - module docstring, imports,
+        constants - without the blank lines that keep it apart from the declaration.
+        A modified part replaces it whole, a deleted part removes it, an added part
+        goes after line N. A file without declarations: the whole content; an empty
+        file (or one that starts with a declaration): N = 0, so a modified or added
+        part is put at the very top.
         """
         firsts = [c["start"] for c in tree.get("children", []) if c.get("start")]
         end = min(min(firsts) - 1, len(lines)) if firsts else len(lines)
         while end > 0 and not lines[end - 1].strip():
             end -= 1
-        return {"start": 0, "end": end, "level": 0, "special": "start"}
+        return {"start": 1, "end": end, "level": 0, "special": "start"}
 
     INDENT_RE = re.compile(r"[ \t]*")
 
@@ -1502,6 +1504,9 @@ class ReplyProtocol:
         block = self.as_lines(body)
 
         if op == "modified":
+            if (node.get("special") == "start" and end < len(new) and new[end].strip()
+                    and block and block[-1].strip()):
+                block = block + ["\n"]      # keep the start section apart from what follows
             new[start - 1:end] = block
             return new
 
@@ -1635,6 +1640,52 @@ class ReplyProtocol:
             return "(end of file)"
         return "%%%[" + ", ".join(h if h.startswith("[") else f"[{h}]" for h in hier) + "]"
 
+    # A whole-file rewrite (### This is a modified code:<file> without %%%) of a file
+    # with at least WHOLE_REWRITE_MIN_DECLS declarations is refused when the new text
+    # drops more than WHOLE_REWRITE_MAX_LOSS of them: the LLM almost always meant to
+    # change one part, and the rest of the file would be lost. A newfile header for an
+    # existing file is the way to replace it on purpose.
+    WHOLE_REWRITE_MIN_DECLS = 3
+    WHOLE_REWRITE_MAX_LOSS = 0.5
+
+    def _lost_declarations(self, path: Path, old: list[str],
+                           new: list[str]) -> tuple[int, int, list[str]] | None:
+        """
+        Inputs: path (Path) - the file (its extension picks the language helper); old,
+        new (list[str]) - its lines now and after a whole-file rewrite.
+        Output: (kept, total, lost) when the rewrite would drop too many declarations
+        (see WHOLE_REWRITE_MAX_LOSS): how many of the old ones the new text keeps, how
+        many there were, and the title paths of the dropped ones; None when it is fine,
+        the file has fewer than WHOLE_REWRITE_MIN_DECLS, or there is no helper for it.
+        """
+        try:
+            helper = self.script_helper.helper_for(path)
+
+            def titles(lines: list[str]) -> list[str]:
+                """Inputs: lines (list[str]). Output: list[str] - every declaration's title path."""
+                tree = helper.build_cascade_structure("".join(lines), return_type="nested")
+                out: list[str] = []
+
+                def walk(node: dict, prefix: str) -> None:
+                    """Inputs: node (dict), prefix (str). Output: None; appends title paths."""
+                    for child in node.get("children", []):
+                        title = prefix + str(child.get("title"))
+                        out.append(title)
+                        walk(child, title)
+
+                walk(tree, "")
+                return out
+
+            before, after = titles(old), set(titles(new))
+        except Exception:
+            return None
+        if len(before) < self.WHOLE_REWRITE_MIN_DECLS:
+            return None
+        lost = [t for t in before if t not in after]
+        if len(lost) <= len(before) * self.WHOLE_REWRITE_MAX_LOSS:
+            return None
+        return len(before) - len(lost), len(before), lost
+
     def apply_code_items(self, items: list[dict], root: Path) -> list[Path]:
         """
         Inputs: items (list[dict]) - output of parse_code_reply(); root (Path)
@@ -1691,6 +1742,22 @@ class ReplyProtocol:
                         "the complete file you sent does not parse, so this file was "
                         "NOT changed (its other parts in that reply were skipped too):\n"
                         + problem))
+                    continue
+                lost = (self._lost_declarations(path, old, candidate)
+                        if whole[-1]["op"] == "modified" and old else None)
+                if lost:
+                    kept, total, gone = lost
+                    shown = ", ".join(gone[:12]) + (" ..." if len(gone) > 12 else "")
+                    self._apply_error(rel, (
+                        f"`### This is a modified code:{rel}` without %%% REPLACES THE WHOLE "
+                        f"FILE, but the text you sent keeps only {kept} of its {total} "
+                        f"declarations, so it would delete: {shown}. This file was NOT "
+                        "changed (its other parts in that reply were skipped too). To change "
+                        "part of a file use a %%% header: %%%[[start]] for everything before "
+                        "the first declaration (imports, constants), %%%[[kind, name]] for one "
+                        "declaration. If you really want the file to hold only this text, send "
+                        f"it again with ### This is a newfile code:{rel}.\n"
+                        + header_format("modified code")))
                     continue
                 lines = candidate
                 if lines != on_disk:           # written at once: disk and history match

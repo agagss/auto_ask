@@ -42,6 +42,18 @@ class ChatGPTSession(ChatSession):
         "button[data-composer-submit]",
     ]
 
+    # "Think" mode, switched on before every prompt (_ensure_thinking): the composer's
+    # "+" button, the "Thinking" row of its menu, and the "Think" pill the composer
+    # shows (aria-pressed="true") while the mode is on.
+    THINK_PLUS_SELECTOR = ("button[aria-label='Add files and more'], "
+                           "button[data-composer-navigation-target='add-context']")
+    THINK_MENU_ITEM_SELECTOR = "button[data-list-navigation-item]"
+    THINK_MENU_ITEM_TEXT = "Thinking"
+    THINK_MENU_SELECTED_TEXT = "Selected"
+    THINK_PILL_RE = re.compile(r"^\s*Think\s*$")
+    THINK_TRIES = 3                   # the first try and 2 more
+    THINK_CHECK_SEC = 5               # wait for the pill after clicking the menu row
+
     STOP_BUTTON_SELECTORS = [
         "button[data-testid='stop-button']",
         "#composer-submit-button[aria-label*='Stop' i]",
@@ -103,6 +115,9 @@ class ChatGPTSession(ChatSession):
     # A reply is read from the page (_read_reply) once two reads this far apart agree.
     REPLY_READ_SETTLE_SEC = 0.5
     REPLY_READ_TRIES = 8
+    # A code block whose page text starts with its own toolbar ("Python", "Run"): the
+    # box was read as drawn, not as source, and may also be cut off (get_response).
+    TOOLBAR_LEAK_RE = re.compile(r"(?mi)^(`{3,})([\w+#.-]+)\n\2\n(?:run(?: code)?|preview)\n")
 
     def __init__(
         self,
@@ -685,6 +700,83 @@ class ChatGPTSession(ChatSession):
         if not await self._page_responsive():
             raise RuntimeError("ChatGPT page is still unresponsive after reopening the chat.")
 
+    # ------------------------------------------------------------------
+    # "Think" mode: composer "+" -> "Thinking", checked by the "Think" pill
+    # ------------------------------------------------------------------
+    async def _thinking_enabled(self, wait_sec: float = 0) -> bool:
+        """
+        Inputs: wait_sec (float) - most time to wait for the mode to show as on.
+        Output: bool - True when the composer shows a visible "Think" pill with
+        aria-pressed="true". Never raises.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_sec
+        while True:
+            try:
+                pill = self.page.locator("button[aria-pressed='true']").filter(
+                    has_text=self.THINK_PILL_RE).first
+                if await pill.is_visible():
+                    return True
+            except Exception:
+                pass
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.5)
+
+    async def _click_thinking_item(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True when the "+" menu's "Thinking" row is already marked
+        "Selected" (it is then not clicked, which could switch it off); False after
+        clicking it, so the caller checks the pill. Raises RuntimeError when the "+"
+        button or the row cannot be clicked, and Playwright's TimeoutError when
+        they do not show up.
+        """
+        plus = self.page.locator(self.THINK_PLUS_SELECTOR).first
+        await plus.wait_for(state="visible", timeout=5000)
+        if await plus.get_attribute("aria-expanded") != "true":
+            if not await self.click_unfocused(plus):
+                raise RuntimeError("the '+' button could not be clicked")
+
+        item = self.page.locator(self.THINK_MENU_ITEM_SELECTOR).filter(
+            has=self.page.get_by_text(self.THINK_MENU_ITEM_TEXT, exact=True)).first
+        await item.wait_for(state="visible", timeout=5000)
+        if await item.get_by_text(self.THINK_MENU_SELECTED_TEXT, exact=True).count():
+            await self.page.keyboard.press("Escape")      # close the menu
+            return True
+        if not await self.click_unfocused(item):
+            raise RuntimeError("the 'Thinking' menu item could not be clicked")
+        return False
+
+    async def _ensure_thinking(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True when "Think" mode is on. When it is off: clicks "+" and
+        "Thinking", then checks that it really is on, THINK_TRIES tries in all.
+        False (with a message) when every try failed; the prompt is then sent
+        without it. Never raises.
+        """
+        if await self._thinking_enabled():
+            return True
+        for attempt in range(1, self.THINK_TRIES + 1):
+            try:
+                selected = await self._click_thinking_item()
+                if selected or await self._thinking_enabled(self.THINK_CHECK_SEC):
+                    print(f"[ChatGPT] Think mode is on (try {attempt}).")
+                    return True
+                why = "the 'Think' button did not show as pressed"
+            except Exception as e:
+                why = str(e).splitlines()[0] if str(e) else type(e).__name__
+            print(f"[ChatGPT] Think mode not enabled, try {attempt}/{self.THINK_TRIES}: "
+                  f"{why}")
+            try:                      # close a menu left open before the next try
+                await self.page.keyboard.press("Escape")
+                await asyncio.sleep(0.5)
+            except Exception:
+                pass
+        print("[ChatGPT] Could not enable Think mode; sending without it.")
+        return False
+
     async def send_prompt(self, prompt_text: str, _retried: bool = False,
                           _keep_text: str = "") -> str:
         """
@@ -738,6 +830,9 @@ class ChatGPTSession(ChatSession):
         # The composer is editable even while a reply is written, and ChatGPT will
         # not send then: wait for any running generation to end before filling.
         await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS)
+
+        # Think mode on before the prompt goes in (it can be off again in any chat).
+        await self._ensure_thinking()
 
         print(
             "[ChatGPT] Composer found:",
@@ -841,7 +936,9 @@ class ChatGPTSession(ChatSession):
         the turn of the prompt just sent (_prompt_turn_key): the reply is the first one
         from that turn on.
         Output: str - that reply's markdown (code fences intact): rebuilt from the page
-        (_read_reply), else copied with ITS Copy button (copy_with_button). Waits up to
+        (_read_reply), else (nothing read, or a code box read with its toolbar,
+        TOOLBAR_LEAK_RE) copied with ITS Copy button (copy_with_button); if that gives
+        nothing, the page text without the toolbar lines. Waits up to
         RESPONSE_TIMEOUT_MS for the new turn's Copy button, then for generation to end
         (no stop button visible). Sets round_idx to index + 1 (finish_round). Raises
         RuntimeError on a timeout, when nothing could be read, or when the text read
@@ -868,13 +965,19 @@ class ChatGPTSession(ChatSession):
         #    its Markdown rebuilt from the rendered reply, code blocks fenced exactly.
         turn = copy_button.locator(f"xpath=ancestor::*[@{self.TURN_KEY_ATTR}][1]")
         text = (await self._read_reply(turn)).strip()
-        if text:
+        leaked = bool(self.TOOLBAR_LEAK_RE.search(text))
+        if text and not leaked:
             print(f"[ChatGPT] Reply #{index + 1} read from the page ({len(text):,} chars).")
         else:
             # 2. Fallback: its Copy button (ChatGPT's own Markdown, via the copy capture).
-            print(f"[ChatGPT] Reply #{index + 1} could not be read from the page; "
-                  "using its Copy button.")
-            text = await self.copy_with_button(copy_button, f"reply #{index + 1}")
+            why = ("has a code box read with its toolbar (it may be cut off)" if leaked
+                   else "could not be read from the page")
+            print(f"[ChatGPT] Reply #{index + 1} {why}; using its Copy button.")
+            copied = await self.copy_with_button(copy_button, f"reply #{index + 1}")
+            if not copied and leaked:
+                print("[ChatGPT] The Copy button gave nothing; using the page text "
+                      "without the toolbar lines (code may be incomplete).")
+            text = copied or self.TOOLBAR_LEAK_RE.sub(r"\1\2\n", text)
 
         if not text:
             raise RuntimeError(

@@ -11,14 +11,18 @@ Every run goes through the same steps, whoever starts it:
                   (make_bot), name its log folder, run bot.run(...) guarded against a closed
                   browser (guarded), always stop the bot (stop_bot)
 
-Logs: ONE folder per run, log/<YYYYMMDD_HHMMSS>_<task>/ (the bot's session folder):
-    meta.json (also the task checklist and its history), history.jsonl, file_history/
+Logs: one folder per chat title, log/<chat title>/, holding meta.json (what all its
+sessions share: the resume token, every chat URL) and history.jsonl (every exchange of
+every session); in it ONE folder per run, <YYYYMMDD_HHMMSS>_<task>/ (the bot's session
+folder):
+    session_meta.json (also the task checklist and its history), file_history/
                   written by the session
     console.log   everything the run printed (RunLog; appended while it runs)
     run.json      what was run and how it ended: source (gui / cli / test), LLM, task,
                   folders, status, result, duration
-There is no log/gui_runs/ any more: the GUI's "📜 Show log" lists log/*/run.json, so runs
-started from the command line or a test show up there too.
+A run without a title gets "[<bot> autobot]: <output folder name>" (as the agents do).
+There is no log/gui_runs/ any more: the GUI's "📜 Show log" lists log/*/*/run.json, so
+runs started from the command line or a test show up there too.
 """
 import argparse
 import asyncio
@@ -59,7 +63,8 @@ DEFAULT_TEST_FILES = ("main.py", "main.js", "index.js", "index.html", "main.cpp"
 
 # LLM name (GUI / cfg["llm"]) -> class name stored under "bot" in log/<run>/meta.json
 LLMS = {"ChatGPT": "ChatGPTSession", "Claude": "ClaudeSession", "Gemini": "GeminiSession",
-        "DeepSeek": "DeepSeekSession"}
+        "DeepSeek": "DeepSeekSession", "Local": "LocalSession"}
+# "Local" = a local LLM over its OpenAI-compatible API, no browser (local_session.py).
 
 # LLMs that only work signed in: every run uses the saved Chrome profile for them.
 LOGIN_REQUIRED = frozenset({"Claude", "DeepSeek"})
@@ -427,9 +432,10 @@ def run_label(cfg: dict) -> str:
 def name_session(bot, label: str) -> Path:
     """
     Inputs: bot - a ChatSession not started yet; label (str) - run_label(cfg).
-    Output: Path - the bot's log folder, now log/<time>_<label>/. Uses the session's own
-    _name_session_dir when it has one (it then does not rename again in run()); otherwise
-    points session_dir, log_dir and the file history at the new name itself. Never raises.
+    Output: Path - the bot's log folder, now log/<chat title>/<time>_<label>/. Uses the
+    session's own _name_session_dir when it has one (it then does not rename again in
+    run()); otherwise points session_dir, log_dir and the file history at the new name
+    itself. Never raises.
     """
     namer = getattr(bot, "_name_session_dir", None)
     if callable(namer):
@@ -613,14 +619,16 @@ class RunLog:
 def load_run_logs() -> list[dict]:
     """
     Inputs: none.
-    Output: list[dict] - every run record log/*/run.json, newest first: its fields plus
-    "id" (the folder name), "dir", "meta_path" and "log_path" (str). Unreadable files are
-    skipped.
+    Output: list[dict] - every run record log/<chat title>/<run>/run.json (and
+    log/<run>/run.json of a run that ended before it had a session), newest first: its
+    fields plus "id" (the folder name), "dir", "meta_path" and "log_path" (str).
+    Unreadable files are skipped.
     """
     logs = []
     if not LOG_ROOT.is_dir():
         return logs
-    for meta_path in LOG_ROOT.glob(f"*/{RUN_META_NAME}"):
+    paths = [*LOG_ROOT.glob(f"*/*/{RUN_META_NAME}"), *LOG_ROOT.glob(f"*/{RUN_META_NAME}")]
+    for meta_path in paths:
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -674,12 +682,13 @@ def delete_run_log(entry: dict) -> bool:
     """
     Inputs: entry (dict) - a load_run_logs() entry (not a running one).
     Output: bool - True when its run.json and console.log are gone. The rest of the run's
-    folder (meta.json, history, file history: the AI records) is kept; the folder itself
-    is removed only when nothing else is left in it. Only folders directly inside
-    LOG_ROOT are touched.
+    folder (session_meta.json, file history: the AI records) is kept; the folder itself
+    is removed only when nothing else is left in it. Only run folders of LOG_ROOT
+    (log/<chat title>/<run>/ or log/<run>/) are touched.
     """
     folder = Path(entry["dir"]).resolve()
-    if folder.parent != LOG_ROOT.resolve():
+    root = LOG_ROOT.resolve()
+    if root not in (folder.parent, folder.parent.parent):
         return False
     ok = True
     for name in (RUN_META_NAME, CONSOLE_NAME):
@@ -773,6 +782,10 @@ def make_bot(cfg: dict):
         from llm.session.deepseek_session import DeepSeekSession
         bot = DeepSeekSession(headless=headless, login_to_deepseek=login,
                               agent_skill=skill, debug_port=DEEPSEEK_DEBUG_PORT)
+    elif llm == "Local":
+        from llm.session.local_session import LocalSession
+        bot = LocalSession(base_url=cfg.get("local_url") or None,
+                           model=cfg.get("local_model") or None, agent_skill=skill)
     else:
         raise ValueError(f"Unknown LLM: {llm!r} (expected one of {list(LLMS)})")
     bot.max_retries = int(cfg.get("retries", 6))
@@ -904,9 +917,14 @@ def _start_logging(bot, cfg: dict, run_log: RunLog | None, on_bot) -> None:
     """
     Inputs: bot - the run's new session; cfg (dict); run_log (RunLog | None); on_bot
     (callable(bot) | None) - told about the bot (the GUI keeps it for a forced stop).
-    Output: None. Names the bot's log folder log/<time>_<task>/ (name_session), points
-    the run log at it (console.log + run.json go there) and calls on_bot(bot).
+    Output: None. Names the bot's log folder log/<chat title>/<time>_<task>/
+    (name_session; a task run without a title first gets the agents' default title,
+    bot.default_chat_title), points the run log at it (console.log + run.json go there)
+    and calls on_bot(bot).
     """
+    default_title = getattr(bot, "default_chat_title", None)
+    if not getattr(bot, "chat_title", None) and not cfg.get("sync_only") and callable(default_title):
+        bot.chat_title = default_title(cfg.get("output"))
     folder = name_session(bot, run_label(cfg))
     if run_log is not None:
         run_log.attach(folder)
@@ -1186,6 +1204,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                     "to log/<time>_<task>/ (console.log, run.json, meta.json, ...) and "
                     "shows up in the GUI's 📜 Show log.")
     ap.add_argument("--llm", type=str.lower, choices=list(LLM_ARGS), default="chatgpt")
+    ap.add_argument("--local-url", default="",
+                    help="--llm local: API root of the local server (default: "
+                         "LOCAL_LLM_URL, else http://localhost:11434/v1)")
+    ap.add_argument("--local-model", default="",
+                    help="--llm local: model name (default: LOCAL_LLM_MODEL, else the "
+                         "server's first model)")
     task = ap.add_mutually_exclusive_group()
     task.add_argument("--task", help="the task text")
     task.add_argument("--task-file", help="text file holding the task")
@@ -1250,13 +1274,16 @@ def cfg_from_args(args: argparse.Namespace) -> tuple[dict | None, str | None]:
         ignore = [*args.ignore, *args.ignore_add]
     else:
         ignore = [*default_ignore(input_kinds(args.root)), *args.ignore_add]
-    return build_cfg(
+    cfg, error = build_cfg(
         llm, task, args.root, args.output, args.project or args.title, prompt,
         login=not args.no_login, headless=args.headless, delete_chat=args.delete_chat,
         rounds=args.rounds, retries=args.retries,
         mode=PROJECT_MODE if args.project else NORMAL_MODE, sync_s=args.sync,
         lang=args.lang, ignore_s=ignore, include_s=args.include, docker=args.docker,
         test_files_s=[] if args.no_test_files else args.test_file)
+    if cfg is not None:
+        cfg["local_url"], cfg["local_model"] = args.local_url, args.local_model
+    return cfg, error
 
 
 def main(argv=None) -> int:

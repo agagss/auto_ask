@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run.sh - starts Agent Console from this project folder in your browser, or re-opens
+# run.sh - starts Cadence from this project folder in your browser, or re-opens
 # it when it is already running (one copy at a time). The desktop icon runs this.
 #
 #   ./run.sh            start (or re-open) the app
@@ -7,10 +7,11 @@
 #   ./run.sh --status   is it running, and on which address
 #   ./run.sh --log      open the log file (log/gui.log)
 #
-# Environment: AGENT_CONSOLE_PORT - first port to try (default 7860).
+# Environment: CADENCE_PORT - first port to try (default 7860; the old AGENT_CONSOLE_PORT
+# is still read when CADENCE_PORT is not set).
 set -uo pipefail
 
-APP_NAME="Agent Console"
+APP_NAME="Cadence"
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 ROOT=$(dirname "$SELF")             # run.sh lives in the project root
 VENV="$ROOT/.venv"
@@ -19,7 +20,7 @@ RUN_DIR="$VENV/run"
 PID_FILE="$RUN_DIR/gui.pid"
 PORT_FILE="$RUN_DIR/gui.port"
 LOG_FILE="$ROOT/log/gui.log"
-BASE_PORT="${AGENT_CONSOLE_PORT:-7860}"
+BASE_PORT="${CADENCE_PORT:-${AGENT_CONSOLE_PORT:-7860}}"
 LOG_MAX_BYTES=$((5 * 1024 * 1024))
 GUI_FILE="gui/gui.py"               # started as: python gui/gui.py, from $ROOT
 # The project's top folders that are imported as packages. A folder without __init__.py
@@ -220,6 +221,6 @@ case "${1:-}" in
     if pid=$(running_pid); then echo "$APP_NAME is running (pid $pid) at $(app_url)"; exit 0; fi
     echo "$APP_NAME is not running."; exit 1 ;;
   --log)     show_log; exit 0 ;;
-  -h|--help) sed -n '2,10s/^# \{0,1\}//p' "$SELF"; exit 0 ;;
+  -h|--help) sed -n '2,11s/^# \{0,1\}//p' "$SELF"; exit 0 ;;
   *)         echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
 esac

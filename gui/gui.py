@@ -12,7 +12,9 @@ Left bar : "New run", the collapsible "Session records" section (one button per 
 Centre   : - New run   -> LLM, task, input root folder (+ its Include / Ignore / Test files; the
                           whole input group collapses with its ▾ button), output folder (empty
                           = the root, edited in place; every version is kept in the file
-                          history), agent prompt, live log. There is no agent choice: every
+                          history), agent prompt, live log. "＋ Add task" under the task adds
+                          more tasks: they run in order in the first task's chat, each after
+                          the one before succeeded. There is no agent choice: every
                           file is edited and checked by the agent of its type
                           (agents/multi_agent.py), and the prompt (one protocol for every
                           language, with the docker/ folder rule) covers whatever
@@ -29,9 +31,11 @@ Centre   : - New run   -> LLM, task, input root folder (+ its Include / Ignore /
                           Save preset offers the name and group of the preset loaded last;
                           Claude only: a Normal / Project switch - project mode runs the task
                           in a new chat inside a claude.ai project, after syncing files to it)
-           - LLM name  -> every saved conversation title (log/*/meta.json)
-           - a title   -> its ask / answer history as a chat (log/<session>/history.jsonl)
-           - 🔍 detail -> a session's meta.json as a Key / Value table (← Back returns)
+           - LLM name  -> every saved session (log/<chat title>/<session>/session_meta.json)
+           - a session -> the whole history of its chat title as a chat
+                          (log/<chat title>/history.jsonl), shown from where it starts
+           - 🔍 detail -> a session's session_meta.json and its title's meta.json as a
+                          Key / Value table (← Back returns)
            - Tutorial  -> the how-to page (in the font picked in ⚙️ Settings)
 
 The folders typed into the form (or picked with the 📂 buttons, which open the file explorer
@@ -77,7 +81,13 @@ except ImportError:                     # ... or run as a script (gui/ is sys.pa
                             clean_font, font_style_choices)
     from tutorial import tutorial_html                         # noqa: E402
 
-LOG_ROOT = PROJECT_ROOT / "log"  # the sessions write log/<time>/ under the project root
+# The sessions write log/<chat title>/ under the project root: meta.json and
+# history.jsonl shared by the title, and one <time>_<task>/ folder per session holding
+# its session_meta.json (llm/session/llm_session.py, "Chat-history logging").
+LOG_ROOT = PROJECT_ROOT / "log"
+TITLE_META_NAME = "meta.json"
+SESSION_META_NAME = "session_meta.json"
+HISTORY_NAME = "history.jsonl"
 LOGO_PATH = PROJECT_ROOT / "local" / "media" / "img" / "logo.svg"
 
 # Console output of every run started from the GUI: <id>.log (the text, appended while
@@ -89,9 +99,9 @@ RUN_LOG_VIEW_CHARS = 400_000   # the log viewer shows at most this many (last) c
 # The agents' test folder: never copied from the input root, whatever the Ignore list says.
 ALWAYS_IGNORE = (".autotest",)
 
-# GUI name -> class name stored under "bot" in log/<session>/meta.json
+# GUI name -> class name stored under "bot" in log/<chat title>/meta.json
 LLMS = {"ChatGPT": "ChatGPTSession", "Claude": "ClaudeSession", "Gemini": "GeminiSession",
-        "DeepSeek": "DeepSeekSession"}
+        "DeepSeek": "DeepSeekSession", "Local": "LocalSession"}
 
 # LLMs that only work signed in: their "Login to LLM" box is ticked and locked, and every
 # run (and chat delete) uses the saved Chrome profile, so a logged-out site always makes
@@ -107,6 +117,9 @@ SESSION_CLASSES = {
     "Claude": ("llm.session.claude_session", "ClaudeSession"),
     "Gemini": ("llm.session.gemini_session", "GeminiSession"),
     "DeepSeek": ("llm.session.deepseek_session", "DeepSeekSession"),
+    # A local LLM over its OpenAI-compatible API (no browser): LOCAL_LLM_URL,
+    # LOCAL_LLM_MODEL, LOCAL_LLM_API_KEY (llm/session/local_session.py).
+    "Local": ("llm.session.local_session", "LocalSession"),
 }
 
 
@@ -234,7 +247,7 @@ INPUT_HINT = ("**Input root folder** (required; created empty if it does not exi
               "created or changed here. Same as the root = edited in place; otherwise the root's "
               "files (minus Ignore) are copied in first, never overwriting what is already "
               "there. Every version of a changed file is kept in the run's file history: "
-              "`python -m local.file_history log/<time> list` / `restore <file> <version>`.")
+              "`python -m local.file_history log/<chat title>/<session> list` / `restore <file> <version>`.")
 
 IGNORE_HINT = ("\n\n**Include** (blue chips) and **Ignore** (red chips) take gitignore-style "
                "patterns: type one and press Enter, × removes it. A name or glob (`src/`, "
@@ -284,7 +297,7 @@ INPUT_HINT_ZH = ("**输入根文件夹**（必填；不存在时会新建一个�
                  "智能体：每个文件都由其类型对应的智能体修改和检查，因此一个项目可以混合多种语言和文档。**输出文件夹**"
                  "（留空 = 根文件夹）：所有文件都在这里创建或修改。与根相同即原地修改；否则先把根中的文件"
                  "（去掉忽略项）复制进来，绝不覆盖已有内容。每个被修改文件的所有版本都保存在本次运行的"
-                 "文件历史中：`python -m local.file_history log/<time> list` / "
+                 "文件历史中：`python -m local.file_history log/<chat title>/<session> list` / "
                  "`restore <file> <version>`。")
 
 IGNORE_HINT_ZH = ("\n\n**包含**（蓝色标签）和**忽略**（红色标签）使用 gitignore 风格的模式：输入一个后按 "
@@ -314,7 +327,7 @@ PROJECT_HINT_ZH = ("**项目模式** - *项目名称* 即 claude.ai 项目。点
 # key -> {language code -> text}; {name} placeholders are filled by t().
 I18N: dict[str, dict[str, str]] = {
     # left bar / top bar
-    "app_title": {"en": "## Agent Console", "zh": "## 智能体控制台"},
+    "app_title": {"en": "## Cadence", "zh": "## Cadence"},
     "new_run": {"en": "＋ New run", "zh": "＋ 新建运行"},
     "records_label": {"en": "🤖 Session records", "zh": "🤖 会话记录"},
     "tutorial": {"en": "📖 Tutorial", "zh": "📖 教程"},
@@ -347,6 +360,24 @@ I18N: dict[str, dict[str, str]] = {
     "task": {"en": "Task", "zh": "任务"},
     "task_ph": {"en": "What should the agent create or change?",
                 "zh": "希望智能体创建或修改什么？"},
+    # more tasks, run one after the other in the first task's chat
+    "add_task": {"en": "＋ Add task", "zh": "＋ 添加任务"},
+    "task_n": {"en": "Task {n} (runs after task {prev} succeeds, same chat)",
+               "zh": "任务 {n}（任务 {prev} 成功后在同一对话中运行）"},
+    "where_tasks": {"en": ", {n} tasks in one chat", "zh": "，同一对话中的 {n} 个任务"},
+    "done_chain": {"en": "Finished: success - all {n} tasks.",
+                   "zh": "完成：成功 - 全部 {n} 个任务。"},
+    "chain_unresolved": {"en": "Task {i}/{n} was not resolved (see the log); {left} later "
+                               "task(s) were not run.",
+                         "zh": "任务 {i}/{n} 未解决（见日志）；之后的 {left} 个任务未运行。"},
+    "chain_no_url": {"en": "Task {i}/{n} succeeded, but its chat has no address to resume; "
+                           "{left} later task(s) were not run.",
+                     "zh": "任务 {i}/{n} 成功，但其对话没有可恢复的地址；之后的 {left} 个任务未运行。"},
+    "err_chain_first": {"en": "Fill in the first task before the added ones.",
+                        "zh": "请先填写第一个任务，再添加后续任务。"},
+    "err_chain_login": {"en": "Several tasks need \"Login to LLM\": a signed-out chat cannot "
+                              "be resumed.",
+                        "zh": "多个任务需要勾选“登录 LLM”：未登录的对话无法恢复。"},
     "root": {"en": "Input root folder (required)", "zh": "输入根文件夹（必填）"},
     "root_ph": {"en": "the project folder (created empty if missing); Include / Ignore are matched inside it",
                 "zh": "项目文件夹（不存在则新建空文件夹）；包含/忽略在其中匹配"},
@@ -374,6 +405,14 @@ I18N: dict[str, dict[str, str]] = {
                         "copied in first (never overwriting)",
                   "zh": "留空 = 输入根文件夹（原地修改）；否则先复制根文件夹（不覆盖）"},
     "title": {"en": "Title (optional)", "zh": "标题（可选）"},
+    "local_url": {"en": "Local server URL", "zh": "本地服务器地址"},
+    "local_url_ph": {"en": "empty = LOCAL_LLM_URL, else http://localhost:11434/v1 (Ollama); "
+                           "LM Studio: http://localhost:1234/v1",
+                     "zh": "留空 = LOCAL_LLM_URL，否则 http://localhost:11434/v1（Ollama）；"
+                           "LM Studio：http://localhost:1234/v1"},
+    "local_model": {"en": "Model name", "zh": "模型名称"},
+    "local_model_ph": {"en": "empty = LOCAL_LLM_MODEL, else the server's first model",
+                       "zh": "留空 = LOCAL_LLM_MODEL，否则用服务器的第一个模型"},
     "title_ph": {"en": "chat title, default: output folder name",
                  "zh": "对话标题，默认：输出文件夹名"},
     "project_name": {"en": "Project name (required)", "zh": "项目名称（必填）"},
@@ -408,15 +447,14 @@ I18N: dict[str, dict[str, str]] = {
                            "zh": "运行时版本：{value} 不是有效的 {name} 版本（例如 {example}）。"},
     "err_docker_dup": {"en": "Runtime version: {name} is set twice.",
                        "zh": "运行时版本：{name} 设置了两次。"},
-    "rounds": {"en": "Max rounds", "zh": "最大轮数"},
     "retries": {"en": "Retries", "zh": "重试次数"},
     "run": {"en": "Run", "zh": "运行"},
     "sync_btn": {"en": "🔄 Sync files", "zh": "🔄 同步文件"},
     "stop": {"en": "Stop", "zh": "停止"},
     "quit": {"en": "⏻ Quit", "zh": "⏻ 退出"},
-    "quit_ask": {"en": "**Quit Agent Console?** This stops any run in progress, closes the "
+    "quit_ask": {"en": "**Quit Cadence?** This stops any run in progress, closes the "
                        "bots' Chrome windows and shuts the app down.",
-                 "zh": "**退出智能体控制台？** 这会停止正在进行的运行、关闭机器人的 Chrome 窗口并关闭应用。"},
+                 "zh": "**退出 Cadence？** 这会停止正在进行的运行、关闭机器人的 Chrome 窗口并关闭应用。"},
     "quit_yes": {"en": "⏻ Yes, quit", "zh": "⏻ 确认退出"},
     "idle": {"en": "Idle", "zh": "空闲"},
     "log": {"en": "Log", "zh": "日志"},
@@ -424,9 +462,24 @@ I18N: dict[str, dict[str, str]] = {
     "run_and_more": {"en": " and more", "zh": " 等"},
     "run_started": {"en": "▶ Started **{title}** ({where}) - its live log is below.",
                     "zh": "▶ 已开始 **{title}**（{where}）- 实时日志在下方。"},
-    "run_busy_output": {"en": "The output folder {path} is in use by the run **{title}** - "
-                              "wait for it or pick another folder.",
-                        "zh": "输出文件夹 {path} 正被运行 **{title}** 使用 - 请等待其结束或换一个文件夹。"},
+    "run_busy_output": {"en": "The output folder {path} overlaps the output folder {other} "
+                              "of the run **{title}** (the same folder, or one inside the "
+                              "other) - both runs would change the same files. Wait for it "
+                              "or pick another folder.",
+                        "zh": "输出文件夹 {path} 与运行 **{title}** 的输出文件夹 {other} 重叠（同一文件夹，"
+                              "或一个在另一个之中）- 两个运行会修改同一批文件。请等待其结束或换一个文件夹。"},
+    "run_busy_out_in": {"en": "The output folder {path} overlaps the input root folder "
+                              "{other} of the run **{title}** (the same folder, or one "
+                              "inside the other) - this run would change the files that "
+                              "run reads. Wait for it or pick another folder.",
+                        "zh": "输出文件夹 {path} 与运行 **{title}** 的输入根文件夹 {other} 重叠（同一文件夹，"
+                              "或一个在另一个之中）- 本次运行会修改那个运行读取的文件。请等待其结束或换一个文件夹。"},
+    "run_busy_in_out": {"en": "The input root folder {path} overlaps the output folder "
+                              "{other} of the run **{title}** (the same folder, or one "
+                              "inside the other) - this run would read files that run is "
+                              "still changing. Wait for it or pick another folder.",
+                        "zh": "输入根文件夹 {path} 与运行 **{title}** 的输出文件夹 {other} 重叠（同一文件夹，"
+                              "或一个在另一个之中）- 本次运行会读取那个运行仍在修改的文件。请等待其结束或换一个文件夹。"},
     "run_busy_title": {"en": "The run **{title}** already uses the {llm} chat '{name}' - "
                              "give this run another title.",
                        "zh": "运行 **{title}** 已在使用 {llm} 对话“{name}” - 请给本次运行换一个标题。"},
@@ -435,10 +488,12 @@ I18N: dict[str, dict[str, str]] = {
                     "zh": "从列表中移除这个已结束的运行"},
     # history / chat pages
     "hist_heading": {"en": "## {llm} history", "zh": "## {llm} 历史记录"},
-    "hist_sub": {"en": "{chats} conversation(s) and {syncs} project sync(s) - click a title to "
-                       "open it, click the ☐ cell to tick it for deletion, or use Select all.",
-                 "zh": "{chats} 个对话，{syncs} 次项目同步 - 点击标题打开，点击 ☐ 单元格勾选以"
-                       "删除，或使用全选。"},
+    "hist_sub": {"en": "{chats} session(s) and {syncs} project sync(s) - click a row to open "
+                       "its title's whole chat at that session, click the ☐ cell to tick its "
+                       "title for deletion (a title is deleted with all its sessions), or "
+                       "use Select all.",
+                 "zh": "{chats} 个会话，{syncs} 次项目同步 - 点击一行打开该标题的完整对话并定位到该会话，"
+                       "点击 ☐ 单元格勾选其标题以删除（删除标题会删除其所有会话），或使用全选。"},
     "hist_empty": {"en": "No saved {llm} conversations yet - start one from **New run**.",
                    "zh": "还没有保存的 {llm} 对话 - 从**新建运行**开始。"},
     "select_all": {"en": "☑ Select all", "zh": "☑ 全选"},
@@ -458,14 +513,18 @@ I18N: dict[str, dict[str, str]] = {
                      "zh": "（其 meta.json 已无法读取）"},
     "tick_first": {"en": "Tick one or more rows first (click the ☐ cell or Select all).",
                    "zh": "请先勾选一行或多行（点击 ☐ 单元格或全选）。"},
-    "ask_delete": {"en": "Delete **{n}** item(s)? The whole session record goes: its log "
-                         "folder (meta.json, history, file history), its run logs and its "
-                         "resume token. Conversations also have their {llm} chat deleted; the "
+    "ask_delete": {"en": "Delete **{n}** title(s)? Each title folder goes as a whole: "
+                         "every session in it (session meta, file history, run logs), its "
+                         "shared meta.json (resume token) and its whole history.jsonl. "
+                         "Conversations also have every {llm} chat of the title deleted; the "
                          "{syncs} project-sync log(s) are only removed locally. This cannot be "
                          "undone.\n\n{titles}",
-                   "zh": "删除 **{n}** 项？整个会话记录都会被删除：其日志文件夹（meta.json、历史、"
-                         "文件历史）、运行日志和恢复标记。对话会同时删除其 {llm} 远程对话；{syncs} "
-                         "个项目同步日志只在本地删除。此操作无法撤销。\n\n{titles}"},
+                   "zh": "删除 **{n}** 个标题？每个标题文件夹会被整体删除：其中的所有会话（会话 meta、"
+                         "文件历史、运行日志）、共享的 meta.json（恢复标记）和完整的 history.jsonl。"
+                         "对话会同时删除该标题的所有 {llm} 远程对话；{syncs} 个项目同步日志只在本地删除。"
+                         "此操作无法撤销。\n\n{titles}"},
+    "session_mark": {"en": "⏱ **Session** `{name}` · {started}",
+                     "zh": "⏱ **Session** `{name}` · {started}"},
     # run-log history page (📜 Show log)
     "logs_heading": {"en": "## Run logs", "zh": "## 运行日志"},
     "logs_sub": {"en": "{n} run(s), newest first - click a row to read its console output. "
@@ -875,6 +934,58 @@ def docker_visibility(docker: bool, vmode: str):
     return (gr.update(visible=bool(docker)),
             gr.update(visible=bool(docker) and vmode == VMODE_MANUAL))
 
+
+# ===========================================================================
+# More tasks ("＋ Add task"): run after the first one, in its chat
+# ===========================================================================
+# The extra boxes live in the more_tasks state (list[str], blank ones included while the
+# form is edited); only the filled ones are run and stored in presets.
+
+def task_rows(value) -> list[str]:
+    """
+    Inputs: value - the more_tasks state, or a preset's "more_tasks" (maybe None).
+    Output: list[str] - a new list with one text per extra task box.
+    """
+    return [str(x or "") for x in value] if isinstance(value, (list, tuple)) else []
+
+
+def filled_tasks(value) -> list[str]:
+    """
+    Inputs: value - as in task_rows.
+    Output: list[str] - the non-blank extra tasks, stripped, in order.
+    """
+    return [x.strip() for x in task_rows(value) if x.strip()]
+
+
+def sync_extra_tasks(*texts) -> list[str]:
+    """
+    Inputs: texts (str) - what every added task box holds now, in order.
+    Output: list[str] - the new more_tasks state (never re-draws, so typing keeps focus).
+    """
+    return task_rows(texts)
+
+
+def add_extra_task(view, *texts):
+    """
+    Inputs: view (int) - the re-draw counter; texts (str) - what every added task box
+    holds now, read from the page so a late or lost keystroke event cannot drop text.
+    Output: (rows, view + 1) - those texts plus one empty box at the end.
+    """
+    return [*task_rows(texts), ""], (view or 0) + 1
+
+
+def remove_extra_task(view, i: int, *texts):
+    """
+    Inputs: view (int) - the re-draw counter; i (int) - the box whose ✕ was clicked;
+    texts (str) - what every added task box holds now.
+    Output: (rows, view + 1) - the texts without that box.
+    """
+    rows = task_rows(texts)
+    if 0 <= i < len(rows):
+        del rows[i]
+    return rows, (view or 0) + 1
+
+
 # Every run started from the page since the app started, by run id (= its run-log id),
 # until it is removed from the list (✕ on a finished run). Several runs may go at the
 # same time: each has its own worker thread and event loop, its own bot and browser tab
@@ -1047,7 +1158,7 @@ LANG_CSS = """
                          text-overflow: ellipsis; }
 """
 
-# The options row: Max rounds / Retries and the browser boxes on the left, the Docker
+# The options row: Retries and the browser boxes on the left, the Docker
 # settings on the right (a thin line between them); the version rows are compact, the
 # ✓ / ✕ button sits at the bottom of its row, level with the fields.
 DOCKER_CSS = """
@@ -1089,7 +1200,7 @@ def sync_title(meta: dict) -> str:
 
 def session_chat_urls(meta: dict) -> list[str]:
     """
-    Inputs: meta (dict) - a log/<session>/meta.json.
+    Inputs: meta (dict) - a session's session_meta.json.
     Output: list[str] - every chat URL of that run: meta["chat_urls"] (oldest first) plus
     meta["url"] when it is not in that list, no duplicates, no empty values.
     """
@@ -1099,7 +1210,7 @@ def session_chat_urls(meta: dict) -> list[str]:
 
 def session_status(meta: dict, folder: Path) -> str:
     """
-    Inputs: meta (dict) - a log/<session>/meta.json; folder (Path) - its folder.
+    Inputs: meta (dict) - a session's session_meta.json; folder (Path) - its folder.
     Output: str - meta["status"] ("" when missing). "running" is kept only while it is
     one of this app's active runs (its bot writes that folder); any other "running" was left by
     a run that ended without recording a result (the app was closed or crashed) and is
@@ -1115,63 +1226,98 @@ def session_status(meta: dict, folder: Path) -> str:
     return status if current else "interrupted"
 
 
+def read_json(path: Path) -> dict:
+    """
+    Inputs: path (Path) - a JSON file.
+    Output: dict - its object; {} when it is missing, unreadable or not an object.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def load_sessions(bot_class: str) -> list[dict]:
     """
     Inputs: bot_class (str) - "ChatGPTSession", "ClaudeSession", "GeminiSession" or
-    "DeepSeekSession" (the "bot" field of meta.json).
-    Output: list[dict] - newest first, each {"title", "time", "rounds", "dir", "history",
-    "url", "urls", "kind", "status"} (paths as str). kind is "chat" for a log/<session>/
-    with a history.jsonl (one JSON line per exchange), "sync" for a project-sync run
-    (meta.json "pipeline" == "sync"; it may have no history.jsonl). "urls" is every chat
-    URL the run used (meta.json "chat_urls": a chat that was full was replaced by a new
-    one), oldest first, with "url" (the chat at the last exchange) added when missing.
-    "status" is session_status(): a "running" left by a run that is not going any more
-    becomes "interrupted". log/<chat title>/meta.json files holding only a conversation
-    id are skipped (they name no bot).
+    "DeepSeekSession" (the "bot" field of the title's meta.json).
+    Output: list[dict] - one entry per session folder log/<chat title>/<session>/, newest
+    first, each {"title", "time", "rounds", "dir" (the session folder), "title_dir",
+    "key" ("<title folder>/<session folder>", unique), "session" (the session folder's
+    name), "history" (the title's history.jsonl), "url", "urls", "kind", "status"} (paths
+    as str). kind is "chat" for a session that logged at least one exchange
+    (session_meta.json "exchanges"), "sync" for a project-sync run ("pipeline" ==
+    "sync"; it has no exchange); other sessions (stopped before their first exchange)
+    are skipped. "urls" is every chat URL the session used (session_meta.json
+    "chat_urls"), oldest first, with "url" added when missing. "status" is
+    session_status(): a "running" left by a run that is not going any more becomes
+    "interrupted".
     """
     sessions = []
     if not LOG_ROOT.is_dir():
         return sessions
 
-    for meta_path in LOG_ROOT.glob("*/meta.json"):
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+    titles: dict[Path, dict] = {}
+    for meta_path in LOG_ROOT.glob(f"*/*/{SESSION_META_NAME}"):
+        folder, title_dir = meta_path.parent, meta_path.parent.parent
+        meta = read_json(meta_path)
+        if not meta:
             continue
-        if not isinstance(meta, dict) or meta.get("bot") != bot_class:
+        if title_dir not in titles:
+            titles[title_dir] = read_json(title_dir / TITLE_META_NAME)
+        title_meta = titles[title_dir]
+        if (title_meta.get("bot") or meta.get("bot")) != bot_class:
             continue
-        history = meta_path.with_name("history.jsonl")
         is_sync = meta.get("pipeline") == "sync"
-        if not history.is_file() and not is_sync:
+        if not is_sync and not meta.get("exchanges"):
             continue
 
-        started = str(meta.get("chat_start_time") or meta_path.parent.name)
+        started = str(meta.get("chat_start_time") or folder.name)
         sessions.append({
-            "title": meta.get("chat_title") or (sync_title(meta) if is_sync else started),
+            "title": (title_meta.get("chat_title")
+                      or (sync_title(meta) if is_sync else title_dir.name)),
             "time": started,
-            "rounds": meta.get("round_idx", meta.get("rounds", 0)),   # older logs: "rounds"
-            "dir": str(meta_path.parent),
-            "history": str(history),
+            "rounds": meta.get("round_idx", 0),
+            "dir": str(folder),
+            "title_dir": str(title_dir),
+            "key": f"{title_dir.name}/{folder.name}",
+            "session": folder.name,
+            "history": str(title_dir / HISTORY_NAME),
             "url": meta.get("url"),
             "urls": session_chat_urls(meta),
             "kind": "sync" if is_sync else "chat",
-            "status": session_status(meta, meta_path.parent),
+            "status": session_status(meta, folder),
         })
 
-    sessions.sort(key=lambda s: s["time"], reverse=True)
-    return sessions
+    return group_by_title(sessions)
+
+
+def group_by_title(sessions: list[dict]) -> list[dict]:
+    """
+    Inputs: sessions (list[dict]) - load_sessions() entries.
+    Output: list[dict] - the same entries arranged by chat title: the title whose
+    newest session is newest comes first, and each title's sessions follow one
+    another, newest first, so history_rows can show the title once per block.
+    """
+    newest: dict[str, str] = {}
+    for s in sessions:
+        key = s.get("title_dir") or s["dir"]
+        newest[key] = max(newest.get(key, ""), str(s["time"]))
+    return sorted(sessions, key=lambda s: (newest[s.get("title_dir") or s["dir"]],
+                                           s.get("title_dir") or s["dir"], str(s["time"])),
+                  reverse=True)
 
 
 def sync_summary(session: dict) -> str:
     """
     Inputs: session (dict) - a load_sessions() entry of kind "sync".
-    Output: str - markdown summary of its meta.json: status, project, every non-empty
+    Output: str - markdown summary of its session_meta.json: status, project, every non-empty
     result list (updated, unchanged, missing, ...) and the error, if any.
     """
-    try:
-        meta = json.loads((Path(session["dir"]) / "meta.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return "**Project sync** - its meta.json can no longer be read."
+    meta = read_json(Path(session["dir"]) / SESSION_META_NAME)
+    if not meta:
+        return "**Project sync** - its session_meta.json can no longer be read."
 
     result = meta.get("sync_result") or {}
     lines = [f"**Project sync** - {meta.get('status', '?')}"
@@ -1263,6 +1409,7 @@ class RunLog:
             "seconds": None,
             "llm": cfg.get("llm", ""),
             "task": cfg.get("task", ""),
+            "more_tasks": list(cfg.get("more_tasks") or []),
             "root": str(cfg.get("root", "")),
             "output": str(cfg.get("output", "")),
             "project": cfg.get("project"),
@@ -1792,8 +1939,9 @@ PRESETS_FILE = Path(__file__).resolve().parent / "presets.json"
 
 # Every New-run form field a preset stores, in the order of build_ui()'s preset_inputs.
 PRESET_FIELDS = ("llm", "task", "root", "output", "title", "prompt", "login", "headless",
-                 "delete_chat", "rounds", "retries", "mode", "sync", "ignore", "include",
-                 "docker", "docker_vmode", "docker_versions", "test_files")
+                 "delete_chat", "retries", "mode", "sync", "ignore", "include",
+                 "docker", "docker_vmode", "docker_versions", "test_files", "more_tasks",
+                 "local_url", "local_model")
 
 # Chip fields (lists of patterns) among PRESET_FIELDS -> the picker's suggestions.
 CHIP_FIELDS = {"ignore": IGNORE_SUGGESTIONS, "include": INCLUDE_SUGGESTIONS,
@@ -1939,23 +2087,25 @@ def preset_values(*values) -> dict:
     Inputs: values - the form values in PRESET_FIELDS order.
     Output: dict - field -> JSON-safe value: the root and output paths cleaned (as typed,
     not resolved), texts as str, Include / Ignore as lists of patterns, checkboxes as bool,
-    rounds/retries as int, mode one of MODES. "login" is always True for a
+    retries as int, mode one of MODES. "login" is always True for a
     LOGIN_REQUIRED LLM.
     """
     out = dict(zip(PRESET_FIELDS, values))
     out["root"], out["output"] = clean_path(out["root"]), clean_path(out["output"])
     for key in ("llm", "task", "title", "prompt", "sync"):
         out[key] = out[key] or ""
+    for key in ("local_url", "local_model"):        # the Local LLM's server and model
+        out[key] = (out.get(key) or "").strip()
     for key in CHIP_FIELDS:
         out[key] = chip_values(out[key])
     for key in ("login", "headless", "delete_chat", "docker"):
         out[key] = bool(out.get(key))
     out["login"] = out["login"] or needs_login(out["llm"])
-    out["rounds"] = int(out["rounds"] or 1)
     out["retries"] = int(out["retries"] or 0)
     out["mode"] = out["mode"] if out["mode"] in MODES else NORMAL_MODE
     out["docker_vmode"] = out["docker_vmode"] if out["docker_vmode"] in VMODES else VMODE_AUTO
     out["docker_versions"] = version_pairs(out["docker_versions"])
+    out["more_tasks"] = filled_tasks(out.get("more_tasks"))
     return out
 
 
@@ -2236,6 +2386,7 @@ def migrate_preset(preset: dict, lang: str = DEFAULT_LANG) -> dict:
     if isinstance(p.get("ignore"), str):
         p["ignore"] = chip_values(p["ignore"])
     p["include"] = chip_values(p.get("include"))
+    p["more_tasks"] = filled_tasks(p.get("more_tasks"))
     # A preset saved before the Test files existed gets the defaults.
     p["test_files"] = (list(DEFAULT_TEST_FILES) if p.get("test_files") is None
                        else chip_values(p["test_files"]))
@@ -2283,6 +2434,8 @@ def preset_updates(preset: dict, lang: str = DEFAULT_LANG) -> tuple[list, object
         elif (value is None or (key == "llm" and value not in LLMS)
                 or (key == "mode" and value not in MODES)):
             updates.append(gr.update())
+        elif key == "more_tasks":             # the more_tasks state takes the list itself
+            updates.append(task_rows(value))
         elif key in CHIP_FIELDS:
             updates.append(chips_update(value, CHIP_FIELDS[key]))
         elif key == "docker_versions":        # the docker_rows state takes the rows as they are
@@ -2604,6 +2757,12 @@ def make_bot(cfg: dict):
         # logged-out profile makes the run wait for a sign-in (and fail when headless).
         bot = DeepSeekSession(headless=cfg["headless"], login_to_deepseek=login,
                               agent_skill=skill, debug_port=DEEPSEEK_DEBUG_PORT)
+    elif llm == "Local":
+        from llm.session.local_session import LocalSession
+        # No browser: login / headless are ignored. Server and model come from the
+        # cfg when given, else LOCAL_LLM_URL / LOCAL_LLM_MODEL.
+        bot = LocalSession(base_url=cfg.get("local_url") or None,
+                           model=cfg.get("local_model") or None, agent_skill=skill)
     else:
         raise ValueError(f"Unknown LLM: {llm!r} (expected one of {list(LLMS)})")
     bot.max_retries = cfg["retries"]
@@ -2713,7 +2872,7 @@ async def guarded(bot, coro):
 def note_browser_gone(bot, reason: str) -> None:
     """
     Inputs: bot - the run's session; reason (str) - why its browser went away.
-    Output: None. Corrects log/<time>/meta.json, where the cancelled pipeline recorded
+    Output: None. Corrects <session>/session_meta.json, where the cancelled pipeline recorded
     "cancelled (stopped by the user)": status "fail", error "stopped: <reason>" (the
     progress fields are kept). Never raises.
     """
@@ -2741,6 +2900,64 @@ async def stop_bot(bot) -> None:
         run["bot"] = None
 
 
+def chat_url_of(bot) -> str | None:
+    """
+    Inputs: bot - a session whose run just ended (its browser may still be open).
+    Output: str | None - the address of the chat it ended in: the open page, else the
+    URL of its last exchange, else the newest URL it recorded; None when none of them
+    is a chat URL.
+    """
+    page = getattr(bot, "page", None)
+    try:
+        current = page.url if page is not None and not page.is_closed() else None
+    except Exception:
+        current = None
+    recorded = list(getattr(bot, "chat_urls", None) or [])
+    for url in (current, getattr(bot, "_last_chat_url", None), *reversed(recorded)):
+        if url and bot.is_chat_url(url):
+            return url
+    return None
+
+
+async def run_task(cfg: dict, task: str, dst: Path, resume_url: str | None = None,
+                   chat_urls=(), last: bool = True):
+    """
+    Inputs: cfg (dict) - validated form values; task (str) - the task to run; dst (Path) -
+    the prepared output folder; resume_url (str | None) - the chat to continue (a later
+    task of a chain; the run fails when it cannot be opened); chat_urls (list[str]) -
+    the chats the earlier tasks used; last (bool) - no task follows.
+    Output: (ok, url, chat_urls) - whether bot.run succeeded; the chat the next task
+    resumes (None when last, not ok or unknown); every chat used so far. With "Delete
+    chat when finished" the chat is deleted only when the chain ends here: after the
+    last task, or after one that was not resolved. Always stops the bot. A closed or
+    crashed browser window raises BrowserGone (recorded in meta.json).
+    """
+    bot = make_bot(cfg)
+    set_run_bot(bot)
+    try:
+        if cfg.get("project"):
+            bot.project_sync_root = dst
+        extra = {}
+        if resume_url:
+            bot.resume_required = True           # never go on in some other chat
+            bot.chat_urls = list(chat_urls)      # so a delete removes all of them
+            extra["resume_url"] = resume_url
+        ok = await guarded(bot, bot.run(
+            task=task, folder_name=dst, test_files=cfg.get("test_files"),
+            exclude=cfg.get("ignore"), include=cfg.get("include") or None,
+            del_chat_after_finish=cfg["delete_chat"] and last, **extra,
+        ))
+        url = chat_url_of(bot) if ok and not last else None
+        if cfg["delete_chat"] and not ok and not last:
+            await guarded(bot, bot.delete_current_chat())
+        return bool(ok), url, list(getattr(bot, "chat_urls", None) or [])
+    except BrowserGone as exc:
+        note_browser_gone(bot, str(exc))
+        raise
+    finally:
+        await stop_bot(bot)
+
+
 async def run_job(cfg: dict) -> str:
     """
     Inputs: cfg (dict) - validated form values.
@@ -2750,31 +2967,40 @@ async def run_job(cfg: dict) -> str:
     every file is edited and checked by the agent of its type), the Ignore list
     (exclude=...) and the Include list (include=...: the
     only files the LLM sees; empty = all). Every file change is kept in the run's file
-    history. Always stops the bot (also when cancelled). In Claude project mode the
+    history. cfg["task"] runs first, then every task of cfg["more_tasks"], each in a new
+    session that resumes the chat of the one before (run_task); the chain stops at the
+    first task that does not succeed (or on Stop / an error). In Claude project mode the
     files to sync are taken relative to the output folder. The run is guarded: a browser
     window that is closed or crashes ends it with BrowserGone (recorded in meta.json).
     """
     if cfg.get("sync_only"):
         return await sync_job(cfg)
     lang = cfg.get("lang", DEFAULT_LANG)
-    ignore = cfg.get("ignore")
     dst = prepare_output(cfg)
-    bot = make_bot(cfg)
-    set_run_bot(bot)
-    try:
-        if cfg.get("project"):
-            bot.project_sync_root = dst
-        ok = await guarded(bot, bot.run(
-            task=cfg["task"], folder_name=dst, test_files=cfg.get("test_files"),
-            exclude=ignore, include=cfg.get("include") or None,
-            max_rounds=cfg["rounds"], del_chat_after_finish=cfg["delete_chat"],
-        ))
-        return bool(ok), t(lang, "done_success" if ok else "done_unresolved")
-    except BrowserGone as exc:
-        note_browser_gone(bot, str(exc))
-        raise
-    finally:
-        await stop_bot(bot)
+    tasks = [cfg["task"], *(cfg.get("more_tasks") or [])]
+    total, url, chat_urls = len(tasks), None, []
+    for number, task in enumerate(tasks, 1):
+        run = CURRENT_RUN.get()
+        if run is not None and run.get("stop_requested") is not None:
+            raise asyncio.CancelledError
+        if total > 1:
+            print(f"\n[GUI] ===== Task {number}/{total}: {task.strip().splitlines()[0]} =====")
+        try:
+            ok, url, chat_urls = await run_task(cfg, task, dst, url, chat_urls,
+                                                last=number == total)
+        except BaseException:
+            if total > 1:
+                print(f"\n[GUI] Task {number}/{total} did not finish; "
+                      f"{total - number} later task(s) not run.")
+            raise
+        if total == 1:
+            return ok, t(lang, "done_success" if ok else "done_unresolved")
+        if not ok:
+            return False, t(lang, "chain_unresolved", i=number, n=total, left=total - number)
+        print(f"\n[GUI] Task {number}/{total} finished: success.")
+        if number < total and not url:
+            return False, t(lang, "chain_no_url", i=number, n=total, left=total - number)
+    return True, t(lang, "done_chain", n=total)
 
 
 async def sync_job(cfg: dict) -> str:
@@ -2827,11 +3053,14 @@ async def sync_job(cfg: dict) -> str:
 
 
 def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delete_chat,
-              rounds, retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
+              retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
               ignore_s=None, include_s=None, docker=False, docker_vmode=VMODE_AUTO,
-              docker_rows=None, test_files_s=None):
+              docker_rows=None, test_files_s=None, more_tasks=None,
+              local_url="", local_model=""):
     """
-    Inputs: the form values (str / bool / number); root_s (str) - the Input root folder
+    Inputs: local_url, local_model (str) - the Local LLM's server URL and model name
+    (cfg["local_url"] / cfg["local_model"]; empty = LOCAL_LLM_URL / LOCAL_LLM_MODEL, then
+    the session defaults); the form values (str / bool / number); root_s (str) - the Input root folder
     field (the project; Include / Ignore are matched inside it); output_s (str) - the
     Output folder field (empty = the root); login (bool) - the "Login to LLM" box (always
     on for a LOGIN_REQUIRED LLM); mode (str) - NORMAL_MODE or PROJECT_MODE (only
@@ -2855,9 +3084,15 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
     when ignore_s is None), cfg["include"] the Include list ([] = everything),
     cfg["docker"] the Docker box, cfg["docker_versions"] the {kind: version} of the
     Manual rows ({} for Auto, without Docker or with no row filled; a version that is not
-    one, or a language set twice, is an error).
+    one, or a language set twice, is an error). more_tasks (list[str] | None) - the added
+    task boxes; the filled ones are cfg["more_tasks"] and need a first task and the login.
     """
     task, prompt = (task or "").strip(), (prompt or "").strip()
+    more = filled_tasks(more_tasks)
+    if more and not task:
+        return None, t(lang, "err_chain_first")
+    if more and not (login or needs_login(llm) or llm == "Local"):
+        return None, t(lang, "err_chain_login")
 
     project = None
     if is_project_mode(llm, mode):
@@ -2903,11 +3138,12 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
 
     return {
         "llm": llm, "task": task, "root": root, "output": dst,
+        "more_tasks": more,
         "prompt": prompt,
         "title": (title or "").strip(),
         "login": bool(login) or needs_login(llm), "headless": bool(headless),
         "delete_chat": bool(delete_chat),
-        "rounds": int(rounds or 1), "retries": int(retries or 0),
+        "retries": int(retries or 0),
         "project": project,
         "sync": parse_sync_patterns(sync_s) if project else [],
         "sync_only": sync_only,
@@ -2916,23 +3152,61 @@ def build_cfg(llm, task, root_s, output_s, title, prompt, login, headless, delet
         "test_files": test_files,
         "docker": bool(docker),
         "docker_versions": versions,
+        "local_url": (local_url or "").strip(),
+        "local_model": (local_model or "").strip(),
         "lang": lang,
     }, None
+
+
+def folders_overlap(a, b) -> bool:
+    """
+    Inputs: a, b (str | Path) - two folders (resolved, as build_cfg stores them).
+    Output: bool - True when they are the same folder or one lies inside the other.
+    """
+    a, b = Path(a), Path(b)
+    return a == b or a in b.parents or b in a.parents
+
+
+def active_folders() -> list[dict]:
+    """
+    Inputs: none.
+    Output: list[dict] - the folders of every run still going, oldest first:
+    {"run": the RUNS entry, "title": its live-log title, "root": its input root (Path),
+    "output": its output folder (Path; the root itself for an in-place run)}. Built from
+    RUNS each time, so a run leaves the list the moment it is done.
+    """
+    return [{"run": r, "title": r["title"], "root": Path(r["cfg"]["root"]),
+             "output": Path(r["cfg"]["output"])} for r in active_runs()]
 
 
 def run_clash(cfg: dict, lang: str = DEFAULT_LANG) -> str | None:
     """
     Inputs: cfg (dict) - a validated run (build_cfg); lang (str).
-    Output: str | None - why it cannot start next to the runs already going: another run
-    works in the same output folder (both would edit the same files), or uses the same
-    chat of the same LLM (same title or project name: the same resume token, so both
-    would write into one chat). None when it may start.
+    Output: str | None - why it cannot start next to the runs already going
+    (active_folders), checked in this order against each of them, where "overlap" means
+    the same folder or one inside the other (folders_overlap):
+      1. its output folder overlaps that run's input root (it would change files that run
+         reads);
+      2. its input root overlaps that run's output folder (it would read files that run
+         is still changing);
+      3. its output folder overlaps that run's output folder (both would change the same
+         files);
+    or it uses the same chat of the same LLM (same title or project name: the same resume
+    token, so both would write into one chat). None when it may start.
     """
     name = cfg.get("project") or cfg.get("title")
-    for run in active_runs():
-        other = run["cfg"]
-        if Path(other["output"]) == Path(cfg["output"]):
-            return t(lang, "run_busy_output", path=cfg["output"], title=run["title"])
+    new_in, new_out = Path(cfg["root"]), Path(cfg["output"])
+    for busy in active_folders():
+        run, other = busy["run"], busy["run"]["cfg"]
+        if folders_overlap(new_out, busy["root"]):
+            return t(lang, "run_busy_out_in", path=new_out, other=busy["root"],
+                     title=busy["title"])
+        if folders_overlap(new_in, busy["output"]):
+            return t(lang, "run_busy_in_out", path=new_in, other=busy["output"],
+                     title=busy["title"])
+        if folders_overlap(new_out, busy["output"]):
+            return t(lang, "run_busy_output", path=new_out, other=busy["output"],
+                     title=busy["title"])
         if name and other["llm"] == cfg["llm"] and (other.get("project")
                                                      or other.get("title")) == name:
             return t(lang, "run_busy_title", title=run["title"], llm=cfg["llm"], name=name)
@@ -2940,11 +3214,13 @@ def run_clash(cfg: dict, lang: str = DEFAULT_LANG) -> str | None:
 
 
 def start_run(llm, task, root_s, output_s, title, prompt, login, headless, delete_chat,
-              rounds, retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
+              retries, mode=NORMAL_MODE, sync_s="", lang=DEFAULT_LANG,
               ignore_s=None, ignore_auto=None, include_s=None, docker=False,
-              docker_vmode=VMODE_AUTO, docker_rows=None, test_files_s=None):
+              docker_vmode=VMODE_AUTO, docker_rows=None, test_files_s=None,
+              more_tasks=None, local_url="", local_model=""):
     """
-    Inputs: the form values (as in build_cfg; lang also sets the language of the run's
+    Inputs: the form values (as in build_cfg; more_tasks - the added task boxes; lang also
+    sets the language of the run's
     texts); ignore_auto (list[str] | None) - the Ignore picker's last automatic value:
     when the picker still holds it (not edited), the defaults are worked out again from
     the root folder now, so a run started right after typing the root gets its
@@ -2961,17 +3237,35 @@ def start_run(llm, task, root_s, output_s, title, prompt, login, headless, delet
             and chip_values(ignore_s) == chip_values(ignore_auto)):
         ignore_s = default_ignore(input_kinds(root_s))
     cfg, error = build_cfg(llm, task, root_s, output_s, title, prompt, login, headless,
-                           delete_chat, rounds, retries, mode, sync_s, lang, ignore_s,
-                           include_s, docker, docker_vmode, docker_rows, test_files_s)
+                           delete_chat, retries, mode, sync_s, lang, ignore_s,
+                           include_s, docker, docker_vmode, docker_rows, test_files_s,
+                           more_tasks, local_url, local_model)
     if error:
         return f"⚠️ {error}", run_ids()
-    clash = run_clash(cfg, lang)
-    if clash:
-        return f"⚠️ {clash}", run_ids()
+    # The clash check and the listing of the new run in RUNS happen under one hold of
+    # RUNS_LOCK, so two runs started at the same moment can never both pass the check.
+    with RUNS_LOCK:
+        clash = run_clash(cfg, lang)
+        if clash:
+            return f"⚠️ {clash}", run_ids()
+        run = register_run(cfg, llm, lang)
+    run["thread"].start()
+    return t(lang, "run_started", title=run["title"], where=run["where"]), run_ids()
 
+
+def register_run(cfg: dict, llm: str, lang: str = DEFAULT_LANG) -> dict:
+    """
+    Inputs: cfg (dict) - a validated run (build_cfg) that passed run_clash; llm (str) -
+    the GUI name of its LLM; lang (str).
+    Output: dict - the new RUNS entry, already listed in RUNS (so active_folders sees its
+    folders at once), with its worker thread made but not started. Call it while holding
+    RUNS_LOCK, right after run_clash.
+    """
     where = llm
     if cfg["project"]:
         where += t(lang, "where_project", project=cfg["project"], n=len(cfg["sync"]))
+    if cfg["more_tasks"]:
+        where += t(lang, "where_tasks", n=len(cfg["more_tasks"]) + 1)
     if cfg["docker"]:
         where += t(lang, "where_docker")
     if cfg["docker_versions"]:
@@ -2990,8 +3284,7 @@ def start_run(llm, task, root_s, output_s, title, prompt, login, headless, delet
                                      name=f"run-{run['id']}")
     with RUNS_LOCK:
         RUNS[run["id"]] = run
-    run["thread"].start()
-    return t(lang, "run_started", title=run["title"], where=where), run_ids()
+    return run
 
 
 def run_worker(run: dict) -> None:
@@ -3249,11 +3542,11 @@ def toggle_run(run_id: str, seen: dict):
 GOODBYE_JS = """
 (lang) => {
   const zh = lang === 'zh';
-  document.title = zh ? '智能体控制台 - 已退出' : 'Agent Console - closed';
+  document.title = zh ? 'Cadence - 已退出' : 'Cadence - closed';
   document.body.innerHTML =
     '<div style="font:16px/1.6 system-ui,sans-serif;max-width:520px;margin:18vh auto;' +
     'text-align:center;padding:0 16px"><div style="font-size:46px">⏻</div><h2>' +
-    (zh ? '智能体控制台已退出' : 'Agent Console has quit') + '</h2><p>' +
+    (zh ? 'Cadence 已退出' : 'Cadence has quit') + '</h2><p>' +
     (zh ? '可以关闭此标签页了。再次打开：双击桌面图标，或运行 ./run.sh。'
         : 'You can close this tab. To start it again, double-click the desktop icon or run ./run.sh.') +
     '</p></div>';
@@ -3291,7 +3584,7 @@ def close_bot_browsers() -> int:
 def quit_app() -> None:
     """
     Inputs: none.
-    Output: None. Shuts Agent Console down: stops the run in progress (Stop, then a forced
+    Output: None. Shuts Cadence down: stops the run in progress (Stop, then a forced
     stop when it has not ended after QUIT_WAIT seconds), closes the bots' Chrome windows
     (close_bot_browsers) and ends this process QUIT_EXIT_DELAY seconds later, so the
     page still gets its answer. run.sh then removes its pid / port files.
@@ -3460,44 +3753,30 @@ async def delete_remote_chats(llm: str, groups: list[list[str]], login: bool,
     return results
 
 
-def remove_session_logs(session: dict, session_cls) -> None:
+def remove_title_logs(title_dir: str | Path) -> bool:
     """
-    Inputs: session (dict) - an entry of load_sessions(); session_cls (type) - the LLM's
-    session class (session_class), which reads the chat id from a URL.
-    Output: None. Deletes the whole session record: log/<session>/ (meta.json, history,
-    file history ...), every run log of that session (remove_session_run_logs) and, if
-    one of its chat ids (session_cls.chat_id_from_url, for every URL the run used)
-    matches the log/<chat title>/ resume token's "urlid", that token too, so the deleted
-    chat is never resumed by mistake. Nothing outside LOG_ROOT is touched.
+    Inputs: title_dir (str|Path) - a chat title's log folder, log/<chat title>/.
+    Output: bool - True when it is gone. The title is always deleted as a whole: its
+    meta.json (the resume token), its history.jsonl and every session folder in it,
+    plus every run log of those sessions (remove_session_run_logs). Only a folder
+    directly inside LOG_ROOT is touched.
     """
     root = LOG_ROOT.resolve()
-    session_dir = Path(session["dir"]).resolve()
-    if root in session_dir.parents:
-        shutil.rmtree(session_dir, ignore_errors=True)
-    remove_session_run_logs(session_dir)
-
-    urlids = {session_cls.chat_id_from_url(u)
-              for u in [*(session.get("urls") or []), session.get("url")] if u}
-    urlids.discard(None)
-    urlids.discard("")
-    if not urlids:
-        return
-    try:
-        token_dir = (LOG_ROOT / str(session["title"])).resolve()
-        meta = token_dir / "meta.json"
-        if (root in token_dir.parents and meta.is_file()
-                and json.loads(meta.read_text(encoding="utf-8")).get("urlid") in urlids):
-            shutil.rmtree(token_dir, ignore_errors=True)
-    except (OSError, ValueError):
-        pass
+    folder = Path(title_dir).resolve()
+    if folder.parent != root:
+        return False
+    remove_session_run_logs(folder)
+    shutil.rmtree(folder, ignore_errors=True)
+    return not folder.exists()
 
 
-def remove_session_run_logs(session_dir: Path) -> int:
+def remove_session_run_logs(title_dir: Path) -> int:
     """
-    Inputs: session_dir (Path) - a session's log folder, resolved.
+    Inputs: title_dir (Path) - a chat title's log folder, resolved.
     Output: int - how many run logs were deleted: every log/gui_runs/<id>.json (+ .log)
-    whose "session_dir" is that folder, except the log of a run still going. Older run
-    logs (written before runs recorded their folder) are not linked and stay.
+    whose "session_dir" is a session folder inside it, except the log of a run still
+    going. Older run logs (written before runs recorded their folder) are not linked and
+    stay.
     """
     gone = 0
     for entry in load_run_logs():
@@ -3505,27 +3784,51 @@ def remove_session_run_logs(session_dir: Path) -> int:
         if not linked or run_log_state(entry) == "running":
             continue
         try:
-            same = Path(linked).resolve() == session_dir
+            inside = title_dir in Path(linked).resolve().parents
         except (OSError, ValueError):
-            same = False
-        if same and delete_run_log(entry):
+            inside = False
+        if inside and delete_run_log(entry):
             gone += 1
     return gone
+
+
+def title_groups(sessions: list[dict]) -> list[dict]:
+    """
+    Inputs: sessions (list[dict]) - load_sessions() entries (each may carry "llm").
+    Output: list[dict] - one entry per chat title folder, in the order first seen:
+    {"title", "title_dir", "sessions" (its entries), "kind" ("sync" when every session
+    is a project sync, else "chat"), "urls" (every chat URL of its sessions and of the
+    title's meta.json "chat_urls", oldest first, no duplicates)}.
+    """
+    groups: dict[str, dict] = {}
+    for s in sessions or []:
+        g = groups.setdefault(s["title_dir"], {"title": s["title"], "title_dir": s["title_dir"],
+                                               "sessions": [], "urls": []})
+        g["sessions"].append(s)
+        g["urls"] += [*(s.get("urls") or []), s.get("url") or ""]
+    for g in groups.values():
+        shared = read_json(Path(g["title_dir"]) / TITLE_META_NAME).get("chat_urls")
+        g["urls"] = [u for u in dict.fromkeys([*(shared if isinstance(shared, list) else []),
+                                               *g["urls"]]) if u]
+        g["kind"] = ("sync" if all(s.get("kind") == "sync" for s in g["sessions"])
+                     else "chat")
+    return list(groups.values())
 
 
 def delete_sessions(sessions, login, headless, force) -> str:
     """
     Inputs: sessions (list[dict] | None) - load_sessions() entries, each plus "llm" (all the
-    same LLM); login, headless (bool) - browser settings from the run form; force (bool) -
-    remove a log even if its remote chat could not be deleted.
-    Output: str - status message, one line per session. All remote chats are deleted in ONE
-    browser window, one tab per session, the sessions at the same time
-    (delete_remote_chats) - for each session EVERY chat its run used
-    (session["urls"]: a chat that was full was replaced by a new one), not only the last
-    one - then each session's local log is removed unless one of its remote deletes failed
-    (also when a chat could not be found) and force is off. Which URLs are chats of this
-    LLM is decided by its session class (is_chat_url).
-    Project-sync entries have no chat: only their log folder is removed, no browser is
+    same LLM): every listed session of the titles to delete; login, headless (bool) -
+    browser settings from the run form; force (bool) - remove a title's logs even if one
+    of its remote chats could not be deleted.
+    Output: str - status message, one line per title. A title is only ever deleted as a
+    whole (title_groups): all its remote chats are deleted in ONE browser window, one tab
+    per title, the titles at the same time (delete_remote_chats) - EVERY chat any of its
+    sessions used (a chat that was full was replaced by a new one) - then its whole log
+    folder log/<chat title>/ is removed (remove_title_logs) unless one of its remote
+    deletes failed (also when a chat could not be found) and force is off. Which URLs are
+    chats of this LLM is decided by its session class (is_chat_url).
+    Project-sync titles have no chat: only their log folder is removed, no browser is
     opened for them and the project's remote files are never touched.
     """
     if not sessions:
@@ -3535,15 +3838,15 @@ def delete_sessions(sessions, login, headless, force) -> str:
 
     llm = sessions[0]["llm"]
     session_cls = session_class(llm)
+    titles = title_groups(sessions)
 
-    def chats(s: dict) -> list[str]:
-        """Inputs: s (dict) - a session. Output: list[str] - its chat URLs of this LLM."""
-        if s.get("kind") == "sync":
+    def chats(g: dict) -> list[str]:
+        """Inputs: g (dict) - a title group. Output: list[str] - its chat URLs of this LLM."""
+        if g.get("kind") == "sync":
             return []
-        return [u for u in dict.fromkeys([*(s.get("urls") or []), s.get("url") or ""])
-                if session_cls.is_chat_url(u)]
+        return [u for u in g["urls"] if session_cls.is_chat_url(u)]
 
-    groups = [chats(s) for s in sessions]       # one browser tab per session
+    groups = [chats(g) for g in titles]         # one browser tab per title
     urls = list(dict.fromkeys(u for g in groups for u in g))
 
     results: dict[str, tuple[str, str]] = {}
@@ -3554,28 +3857,30 @@ def delete_sessions(sessions, login, headless, force) -> str:
             results = {u: (CHAT_ERROR, str(exc)) for u in urls}
 
     lines = []
-    for s in sessions:
-        mine = chats(s)
+    for g in titles:
+        mine = chats(g)
         failed = [(u, results.get(u, (CHAT_ERROR, "not attempted"))[1]) for u in mine
                   if results.get(u, (CHAT_ERROR, ""))[0] != CHAT_DELETED]
         detail = "; ".join(f"{u}: {d}" if len(mine) > 1 else d for u, d in failed)
         what = f"{len(mine)} {llm} chats" if len(mine) > 1 else f"{llm} chat"
-        if s.get("kind") == "sync":
+        n = len(g["sessions"])
+        if g.get("kind") == "sync":
             note = "project-sync log removed (the project's files were not touched)"
         elif not mine:
-            note = "no chat URL was saved for this session, so only the log was removed"
+            note = "no chat URL was saved for this title, so only the logs were removed"
         elif not failed:
             note = f"the {what} {'were' if len(mine) > 1 else 'was'} deleted"
         elif not force:
             which = (f"{len(failed)} of its {what}" if len(mine) > 1 else f"the {what}")
-            lines.append(f"❌ **{s['title']}**: could not delete {which} ({detail}). "
-                         "The log was kept - tick the checkbox below to remove it anyway.")
+            lines.append(f"❌ **{g['title']}**: could not delete {which} ({detail}). "
+                         "The logs were kept - tick the checkbox below to remove them anyway.")
             continue
         else:
             which = (f"{len(failed)} of its {what}" if len(mine) > 1 else f"the {what}")
-            note = f"{which} could NOT be deleted ({detail}); the log was removed anyway"
-        remove_session_logs(s, session_cls)
-        lines.append(f"🗑️ Deleted **{s['title']}**: {note}.")
+            note = f"{which} could NOT be deleted ({detail}); the logs were removed anyway"
+        if not remove_title_logs(g["title_dir"]):
+            note += f"; its folder {g['title_dir']} could not be removed completely"
+        lines.append(f"🗑️ Deleted **{g['title']}** ({n} session(s)): {note}.")
     return "\n\n".join(lines)
 
 
@@ -3591,13 +3896,15 @@ def make_chatbot():
     elem_id "chat-view" lets APP_CSS wrap the long lines of the prompts' code blocks.
     """
     base = dict(label="Conversation", height=680, elem_id="chat-view")
-    # Newest-API-last: each Gradio version accepts a different set of arguments.
-    variants = (
+    # Newest-API-last: each Gradio version accepts a different set of arguments. No
+    # autoscroll (where the version has it): an opened chat is scrolled to the start of
+    # its session (SCROLL_TO_SESSION_JS), not to its end.
+    plain = (
         {"type": "messages", "show_copy_button": True},  # Gradio 4.4x / 5
         {"type": "messages"},
         {"buttons": ["copy", "copy_all"]},               # Gradio 6
-        {},
     )
+    variants = (*({**v, "autoscroll": False} for v in plain), *plain, {})
     for extra in variants:
         try:
             return gr.Chatbot(**base, **extra), True
@@ -3619,58 +3926,81 @@ DETAIL_COL = 7
 RESTORE_COL = 8
 
 
+def title_key(session: dict) -> str:
+    """
+    Inputs: session (dict) - a load_sessions() entry.
+    Output: str - its chat title folder's name: what a tick selects (a title is deleted
+    as a whole, with every session in it).
+    """
+    return Path(session.get("title_dir") or session["dir"]).name
+
+
 def history_rows(sessions: list[dict], selected: list[str],
                  lang: str = DEFAULT_LANG) -> list[list]:
     """
     Inputs: sessions (list[dict]) - entries of load_sessions(); selected (list[str]) -
-    session folder names ticked for deletion; lang (str) - language of the detail cell.
-    Output: list[list] - table rows [tick, title, started, rounds, folder name, type,
-    status, "🔍 See detail", "⏪ Restore"], where the tick is "☑" for selected sessions
-    and "☐" for the others and type is "chat" or "sync" (a sync has no Restore cell).
-    The folder name stays at index 4 (open_chat reads it there), the detail cell at
-    DETAIL_COL, the Restore cell at RESTORE_COL.
+    title folder names ticked for deletion (title_key); lang (str) - language of the
+    detail cell.
+    Output: list[list] - table rows [tick, title, started, rounds, session key, type,
+    status, "🔍 See detail", "⏪ Restore"], one block per chat title (sessions arranged
+    by group_by_title): the title and the tick are shown on the block's first row only
+    (the tick is "☑" for a selected title, "☐" otherwise; ticking any row of the block
+    ticks the title), the later rows of the block leave both cells empty. The session
+    key is "<title folder>/<session folder>" and type is "chat" or "sync" (a sync has no
+    Restore cell). The key stays at index 4 (open_chat and the Restore page read it
+    there), the detail cell at DETAIL_COL, the Restore cell at RESTORE_COL.
     """
     detail = t(lang, "see_detail")
     restore = history_view.tr(lang, "cell")
-    return [["☑" if Path(s["dir"]).name in selected else "☐", s["title"],
-             fmt_time(s["time"]), s["rounds"], Path(s["dir"]).name,
+    first = {}
+    for i, s in enumerate(sessions):
+        first.setdefault(title_key(s), i)
+    return [[("☑" if title_key(s) in selected else "☐") if first[title_key(s)] == i else "",
+             s["title"] if first[title_key(s)] == i else "",
+             fmt_time(s["time"]), s["rounds"], s.get("key", Path(s["dir"]).name),
              s.get("kind", "chat"), s.get("status", ""), detail,
-             "" if s.get("kind") == "sync" else restore] for s in sessions]
+             "" if s.get("kind") == "sync" else restore] for i, s in enumerate(sessions)]
 
 
 def meta_rows(session: dict, lang: str = DEFAULT_LANG) -> list[list[str]]:
     """
     Inputs: session (dict) - a load_sessions() entry; lang (str).
-    Output: list[[key, value]] - its meta.json, one row per key in file order; a value
-    that is not a string (list, dict, number, bool, null) is shown as JSON. One row with
-    a note when the file cannot be read.
+    Output: list[[key, value]] - its session_meta.json, one row per key in file order,
+    then a "── meta.json (shared by the title) ──" row and the title's meta.json the same
+    way; a value that is not a string (list, dict, number, bool, null) is shown as JSON.
+    A file that cannot be read gets one row with a note.
     """
-    try:
-        meta = json.loads((Path(session["dir"]) / "meta.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return [["meta.json", t(lang, "meta_missing")]]
-    if not isinstance(meta, dict):
-        return [["meta.json", json.dumps(meta, ensure_ascii=False)]]
-    return [[str(k), v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, indent=1)]
-            for k, v in meta.items()]
+    def rows(path: Path) -> list[list[str]]:
+        """Inputs: path (Path) - a meta file. Output: list[[key, value]] - its rows."""
+        meta = read_json(path)
+        if not meta:
+            return [[path.name, t(lang, "meta_missing")]]
+        return [[str(k), v if isinstance(v, str)
+                 else json.dumps(v, ensure_ascii=False, indent=1)] for k, v in meta.items()]
+
+    title_dir = Path(session.get("title_dir") or Path(session["dir"]).parent)
+    return (rows(Path(session["dir"]) / SESSION_META_NAME)
+            + [[f"── {TITLE_META_NAME} (shared by the title) ──", ""]]
+            + rows(title_dir / TITLE_META_NAME))
 
 
 def meta_heading(session: dict, lang: str = DEFAULT_LANG) -> str:
     """
     Inputs: session (dict) - a load_sessions() entry; lang (str).
-    Output: str - markdown heading of the meta page: title, start time, meta.json path.
+    Output: str - markdown heading of the meta page: title, start time, session_meta.json
+    path.
     """
     return t(lang, "meta_heading", title=session["title"], started=fmt_time(session["time"]),
-             path=Path(session["dir"]) / "meta.json")
+             path=Path(session["dir"]) / SESSION_META_NAME)
 
 
 def select_all_label(sessions: list[dict], selected: list[str], lang: str = DEFAULT_LANG) -> str:
     """
     Inputs: sessions (list[dict]) - rows listed; selected (list[str]) - ticked folder names;
     lang (str) - language of the label.
-    Output: str - "☐ Unselect all" when every listed session is ticked, else "☑ Select all".
+    Output: str - "☐ Unselect all" when every listed title is ticked, else "☑ Select all".
     """
-    names = {Path(s["dir"]).name for s in sessions}
+    names = {title_key(s) for s in sessions}
     return t(lang, "unselect_all" if names and names <= set(selected) else "select_all")
 
 
@@ -3693,15 +4023,48 @@ def ask_markdown(ask: str) -> str:
     return f"{fence}text\n{ask.rstrip(chr(10))}\n{fence}"
 
 
-def to_chat(history: list[dict], messages_format: bool) -> list:
+def session_marker(name: str, lang: str = DEFAULT_LANG) -> str:
     """
-    Inputs: history (list[dict]) - {"round","ask","answer"} entries; messages_format (bool).
-    Output: list - chat messages, one user bubble then one assistant bubble per round.
-    The prompt (user bubble) is shown verbatim (ask_markdown); the reply stays Markdown
-    (its code windows are fenced already).
+    Inputs: name (str) - a session folder name; lang (str).
+    Output: str - the text the chat's session-start bubble shows (as plain text, once
+    rendered): SCROLL_TO_SESSION_JS looks for it to scroll there.
     """
-    chat = []
+    return f"⏱ Session {name}"
+
+
+def to_chat(history: list[dict], messages_format: bool, lang: str = DEFAULT_LANG) -> list:
+    """
+    Inputs: history (list[dict]) - a title's history.jsonl entries: {"type": "session",
+    "session", "time", "task"} where a session starts, {"session", "round", "ask",
+    "answer"} per exchange (older logs: exchanges only); messages_format (bool); lang (str).
+    Output: list - chat messages: one assistant bubble where each session starts
+    ("⏱ Session <folder> · <start time>" and its task's first line; also when an exchange
+    belongs to a session whose start line is missing), then one user bubble and one
+    assistant bubble per exchange. The prompt (user bubble) is shown verbatim
+    (ask_markdown); the reply stays Markdown (its code windows are fenced already).
+    """
+    chat, last = [], None
+
+    def mark(m: dict) -> None:
+        """Inputs: m (dict) - a session's start line (or an exchange). Output: None."""
+        name = str(m.get("session") or "")
+        task = " ".join(str(m.get("task") or "").split())
+        text = t(lang, "session_mark", name=name, started=fmt_time(m.get("time") or ""))
+        if task:
+            text += f"\n\n> {task[:200]}"
+        chat.append({"role": "assistant", "content": text} if messages_format
+                    else (None, text))
+
     for m in history:
+        name = m.get("session")
+        if m.get("type") == "session":
+            if name and name != last:
+                mark(m)
+                last = name
+            continue
+        if name and name != last:
+            mark({"session": name, "time": name[:15]})
+            last = name
         ask, answer = ask_markdown(str(m.get("ask", ""))), str(m.get("answer", ""))
         if messages_format:
             chat.append({"role": "user", "content": ask})
@@ -3711,18 +4074,48 @@ def to_chat(history: list[dict], messages_format: bool) -> list:
     return chat
 
 
-def session_chat(session: dict, messages_format: bool) -> list:
+def session_chat(session: dict, messages_format: bool, lang: str = DEFAULT_LANG) -> list:
     """
-    Inputs: session (dict) - a load_sessions() entry; messages_format (bool).
+    Inputs: session (dict) - a load_sessions() entry; messages_format (bool); lang (str).
     Output: list - chat messages to show: for a project sync, one assistant bubble with
-    its summary first; then the session's history.jsonl rounds (if any).
+    its summary first; then the WHOLE history.jsonl of the session's chat title, every
+    session of it (to_chat), so the view can be scrolled to where this session starts
+    (session_marker / SCROLL_TO_SESSION_JS).
     """
     chat = []
     if session.get("kind") == "sync":
         summary = sync_summary(session)
         chat.append({"role": "assistant", "content": summary} if messages_format
                     else (None, summary))
-    return chat + to_chat(load_history(session["history"]), messages_format)
+    return chat + to_chat(load_history(session["history"]), messages_format, lang)
+
+
+# Scrolls the chat view (#chat-view) to the bubble holding the marker it is given
+# (session_marker): the start of the session that was opened. Gradio fills the chat
+# after this runs, so it looks again a few times. An empty marker does nothing.
+SCROLL_TO_SESSION_JS = """
+(marker) => {
+  if (!marker) return;
+  const find = () => {
+    const root = document.querySelector('#chat-view');
+    if (!root) return null;
+    const hits = [...root.querySelectorAll('*')]
+      .filter((el) => (el.textContent || '').includes(marker));
+    return hits.length ? hits[hits.length - 1] : null;
+  };
+  let tries = 0, seen = 0;
+  const go = () => {
+    const hit = find();
+    if (hit) {
+      hit.scrollIntoView({block: 'start'});
+      seen += 1;
+    }
+    tries += 1;
+    if (seen < 2 && tries < 20) setTimeout(go, 250);
+  };
+  setTimeout(go, 200);
+}
+"""
 
 
 # ===========================================================================
@@ -3756,7 +4149,7 @@ def build_ui() -> gr.Blocks:
                 gr.update(visible=meta), gr.update(visible=tutorial),
                 gr.update(visible=restore))
 
-    with gr.Blocks(title="LLM Agent Console") as demo:
+    with gr.Blocks(title="Cadence") as demo:
         # Styles injected as a hidden HTML block: works on every Gradio version (Gradio 6
         # moved Blocks(css=...) to launch()).
         gr.HTML(f"<style>{APP_CSS}{PRESET_MODAL_CSS}{LANG_CSS}{SETTINGS_CSS}{DOCKER_CSS}</style>",
@@ -3768,7 +4161,7 @@ def build_ui() -> gr.Blocks:
         llm_state = gr.State("ChatGPT")
         session_state = gr.State(None)
         pending_state = gr.State(None)
-        selected_state = gr.State([])  # session folder names ticked for deletion
+        selected_state = gr.State([])  # chat title folder names ticked for deletion
         paths_open = gr.State(True)
         inputs_open = gr.State(True)  # the input group (root, Include, Ignore) is shown
         prompt_open = gr.State(True)
@@ -3781,6 +4174,8 @@ def build_ui() -> gr.Blocks:
         runs_ids = gr.State([])          # ids of the runs listed as live logs (newest first)
         docker_rows = gr.State(version_rows([]))   # Runtime version rows [kind, version, done]
         docker_rows_view = gr.State(0)   # +1 = re-draw the version rows (not on every key)
+        more_tasks = gr.State([])        # the added task boxes' texts (list[str])
+        more_tasks_view = gr.State(0)    # +1 = re-draw those boxes (not on every key)
 
         # ---------------- top bar: language picker on the right ----------------
         with gr.Row(equal_height=True, elem_id="top-bar"):
@@ -3850,10 +4245,55 @@ def build_ui() -> gr.Blocks:
                         llm_in = gr.Radio(list(LLMS), value="ChatGPT", label=T("llm"))
                         mode_in = gr.Radio(mode_choices(lang0), value=NORMAL_MODE, label=T("mode"),
                                            visible=False, elem_id="mode-switch")
+                    # Local LLM only: its server and model (shown when "Local" is picked).
+                    with gr.Row(visible=False) as local_box:
+                        local_url_in = gr.Textbox(label=T("local_url"), lines=1, max_lines=1,
+                                                  scale=3, placeholder=T("local_url_ph"))
+                        local_model_in = gr.Textbox(label=T("local_model"), lines=1,
+                                                    max_lines=1, scale=2,
+                                                    placeholder=T("local_model_ph"))
                     with gr.Column(elem_id="run-card"):
                         # lines >= 2: Enter adds a new line (a 1-line box submits on Enter).
                         task_in = gr.Textbox(label=T("task"), lines=TASK_LINES, max_lines=15,
                                              placeholder=T("task_ph"))
+
+                        # Tasks 2, 3, ...: each runs after the one before succeeded, in the
+                        # same chat. Re-drawn only on ＋ / ✕, a loaded preset and a
+                        # language change, so typing never loses the focus.
+                        @gr.render(inputs=[more_tasks, lang_in],
+                                   triggers=[more_tasks_view.change, lang_in.change,
+                                             demo.load])
+                        def render_more_tasks(rows, lang):
+                            """
+                            Inputs: rows - the more_tasks state; lang (str).
+                            Output: None. Builds one task box with a ✕ per added task, and
+                            wires them and ＋ to read every box's current text.
+                            """
+                            boxes, removes = [], []
+                            for i, text in enumerate(task_rows(rows)):
+                                with gr.Row(equal_height=False):
+                                    boxes.append(gr.Textbox(
+                                        value=text, label=t(lang, "task_n", n=i + 2, prev=i + 1),
+                                        lines=TASK_LINES, max_lines=15, scale=1,
+                                        placeholder=t(lang, "task_ph"), interactive=True))
+                                    removes.append(gr.Button("✕", size="sm", scale=0,
+                                                             min_width=44))
+                            for i, (box, remove) in enumerate(zip(boxes, removes)):
+                                gr.on([box.input, box.blur], sync_extra_tasks,
+                                      inputs=boxes, outputs=more_tasks,
+                                      concurrency_id="more_tasks", show_progress="hidden")
+                                remove.click(lambda v, *x, i=i: remove_extra_task(v, i, *x),
+                                             inputs=[more_tasks_view, *boxes],
+                                             outputs=[more_tasks, more_tasks_view],
+                                             concurrency_id="more_tasks", show_progress="hidden")
+                            # Wired here because its inputs are the boxes just drawn.
+                            add_task_btn.click(add_extra_task,
+                                               inputs=[more_tasks_view, *boxes],
+                                               outputs=[more_tasks, more_tasks_view],
+                                               concurrency_id="more_tasks",
+                                               show_progress="hidden")
+
+                        add_task_btn = gr.Button(T("add_task"), size="sm")
                         with gr.Row():
                             paths_btn = gr.Button("▾", size="sm", scale=0, min_width=44)
                             with gr.Column(visible=True) as paths_box:
@@ -3919,14 +4359,12 @@ def build_ui() -> gr.Blocks:
                                 prompt_in = gr.Textbox(label=T("prompt"), lines=PROMPT_LINES,
                                                        max_lines=20, value=default_prompt(lang0),
                                                        interactive=False)
-                    # Options: Max rounds, Retries and the browser boxes on the left; the
+                    # Options: Retries and the browser boxes on the left; the
                     # whole right part is Docker: "Run in Docker", under it (when ticked) the
                     # Runtime version switch and, for Manual, one row per language.
                     with gr.Row(equal_height=False, elem_id="options-row"):
                         with gr.Column(scale=3, min_width=360):
                             with gr.Row(equal_height=True):
-                                rounds_in = gr.Number(value=3, precision=0, minimum=1,
-                                                      label=T("rounds"), min_width=90)
                                 retries_in = gr.Number(value=6, precision=0, minimum=0,
                                                        label=T("retries"), min_width=90)
                                 # "Login to LLM": the form starts on ChatGPT, which may run
@@ -4080,6 +4518,9 @@ def build_ui() -> gr.Blocks:
                         chat_refresh = gr.Button(T("refresh"), size="sm", scale=0)
                     chat_title = gr.Markdown("")
                     chatbot.render()
+                    # The opened session's start bubble (session_marker), for
+                    # SCROLL_TO_SESSION_JS; "" = no scroll.
+                    chat_marker = gr.Textbox(value="", visible=False)
 
                 # ---- page 4: a session's meta.json (🔍 See detail in the records table) ----
                 with gr.Group(visible=False) as meta_page:
@@ -4160,9 +4601,12 @@ def build_ui() -> gr.Blocks:
                                 outputs=[preset_modal, preset_note] + preset_inputs
                                 + [hint, preset_status, ignore_auto, last_preset],
                             ).then(
-                                lambda d, m, v: (*docker_visibility(d, m), (v or 0) + 1),
-                                inputs=[docker_in, docker_vmode_in, docker_rows_view],
-                                outputs=[docker_vmode_in, docker_ver_box, docker_rows_view],
+                                lambda d, m, v, w: (*docker_visibility(d, m), (v or 0) + 1,
+                                                    (w or 0) + 1),
+                                inputs=[docker_in, docker_vmode_in, docker_rows_view,
+                                        more_tasks_view],
+                                outputs=[docker_vmode_in, docker_ver_box, docker_rows_view,
+                                         more_tasks_view],
                                 show_progress="hidden",
                             )
                             remove.click(ask_delete_one, inputs=[picked, lang_in],
@@ -4276,6 +4720,7 @@ def build_ui() -> gr.Blocks:
                 llm_in: gr.update(label=L("llm")),
                 mode_in: gr.update(label=L("mode"), choices=mode_choices(lang)),
                 task_in: gr.update(label=L("task"), placeholder=L("task_ph")),
+                add_task_btn: gr.update(value=L("add_task")),
                 root_in: gr.update(label=L("root"), placeholder=L("root_ph")),
                 include_in: gr.update(label=L("include"), info=L("include_ph")),
                 ignore_in: gr.update(label=L("ignore"), info=L("ignore_ph")),
@@ -4289,8 +4734,10 @@ def build_ui() -> gr.Blocks:
                 headless_in: gr.update(label=L("headless")),
                 delete_in: gr.update(label=L("delete_chat")),
                 docker_in: gr.update(label=L("docker")),
+                local_url_in: gr.update(label=L("local_url"), placeholder=L("local_url_ph")),
+                local_model_in: gr.update(label=L("local_model"),
+                                          placeholder=L("local_model_ph")),
                 docker_vmode_in: gr.update(label=L("docker_vmode"), choices=vmode_choices(lang)),
-                rounds_in: gr.update(label=L("rounds")),
                 retries_in: gr.update(label=L("retries")),
                 run_btn: run_btn_update(lang, llm, mode, task),
                 stop_btn: gr.update(value=L("stop")),
@@ -4323,11 +4770,11 @@ def build_ui() -> gr.Blocks:
                         font_style_in, font_note_md, settings_close, form_head, save_preset_btn,
                         load_preset_btn, preset_name_in, preset_group_in, preset_save_ok,
                         preset_save_cancel,
-                        llm_in, mode_in, task_in, root_in, output_in, include_in, ignore_in,
-                        tests_in, title_in,
+                        llm_in, mode_in, task_in, add_task_btn, root_in, output_in, include_in,
+                        ignore_in, tests_in, title_in,
                         sync_in, hint, prompt_in, login_in, headless_in, delete_in,
-                        docker_in, docker_vmode_in,
-                        rounds_in, retries_in, run_btn, stop_btn, hist_title,
+                        docker_in, docker_vmode_in, local_url_in, local_model_in,
+                        retries_in, run_btn, stop_btn, hist_title,
                         hist_sub, sel_all_btn, del_btn, confirm_btn, cancel_btn, force_in,
                         hist_refresh, back_btn, chat_refresh, chatbot, meta_back_btn,
                         load_head_md,
@@ -4372,73 +4819,80 @@ def build_ui() -> gr.Blocks:
         def open_chat(sessions, llm, selected, lang, evt: gr.SelectData):
             """
             Inputs: sessions (list[dict]) - rows currently listed; llm (str);
-            selected (list[str]) - folder names ticked for deletion; lang (str);
+            selected (list[str]) - title folder names ticked for deletion; lang (str);
             evt (gr.SelectData) - the clicked table cell.
             Output: page updates + chat heading, chat messages, opened session, table rows,
             selection, the Delete button label, the Select-all button label, the meta page's
-            heading and table. Clicking the ☐/☑ cell toggles that row's tick, the
-            "🔍 See detail" cell (DETAIL_COL) shows the session's meta.json; clicking
-            anywhere else on the row opens the conversation.
+            heading and table, and the chat marker (session_marker; "" unless a chat is
+            opened). Clicking the ☐/☑ cell toggles the tick of that row's TITLE (every
+            session of it: a title is deleted as a whole), the "🔍 See detail" cell
+            (DETAIL_COL) shows the session's session_meta.json and its title's meta.json;
+            clicking anywhere else on the row opens the whole chat of its title, scrolled
+            to where this session starts (SCROLL_TO_SESSION_JS, chained after this).
             """
             row = getattr(evt, "row_value", None)
             session = None
             if row and len(row) >= 5:
-                session = next((s for s in sessions if Path(s["dir"]).name == row[4]), None)
+                session = next((s for s in sessions
+                                if s.get("key", Path(s["dir"]).name) == row[4]), None)
             if session is None:
                 idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
                 session = sessions[idx] if 0 <= idx < len(sessions) else None
             # table, selection, Delete button, Select-all button, meta page unchanged
             keep = (gr.update(), selected, gr.update(), gr.update(), gr.update(), gr.update())
             if session is None:
-                return (*pages(False, True, False), gr.update(), gr.update(), gr.update(), *keep)
+                return (*pages(False, True, False), gr.update(), gr.update(), gr.update(),
+                        *keep, "")
 
             col = evt.index[1] if isinstance(evt.index, (list, tuple)) and len(evt.index) > 1 else 1
             if col == RESTORE_COL or getattr(evt, "value", None) in history_view.cell_texts():
                 # the ⏪ Restore cell: history_view.wire opens that page, nothing changes here
                 return (*[gr.update()] * len(page_outputs), gr.update(), gr.update(),
-                        gr.update(), *keep)
+                        gr.update(), *keep, "")
             if col == DETAIL_COL or getattr(evt, "value", None) == t(lang, "see_detail"):
                 return (*pages(False, False, False, True), gr.update(), gr.update(), session,
                         gr.update(), selected, gr.update(), gr.update(),
-                        meta_heading(session, lang), meta_rows(session, lang))
+                        meta_heading(session, lang), meta_rows(session, lang), "")
             # The tick cell: detect it by column OR by its value, whichever this Gradio version gives.
             if col == 0 or getattr(evt, "value", None) in ("☐", "☑"):
-                name = Path(session["dir"]).name
+                name = title_key(session)
                 selected = ([n for n in selected if n != name] if name in selected
                             else list(selected) + [name])
                 return (*pages(False, True, False), gr.update(), gr.update(), gr.update(),
                         history_rows(sessions, selected, lang), selected,
                         gr.update(value=t(lang, "delete_sel", n=len(selected))),
                         gr.update(value=select_all_label(sessions, selected, lang)),
-                        gr.update(), gr.update())
+                        gr.update(), gr.update(), "")
 
             heading = (f"### {session['title']}\n"
                        f"{fmt_time(session['time'])} · {t(lang, 'rounds_n', n=session['rounds'])}"
-                       f" · `{session['dir']}`")
-            chat = session_chat(session, messages_format)
-            return (*pages(False, False, True), heading, chat, session, *keep)
+                       f" · `{session.get('title_dir') or session['dir']}`")
+            chat = session_chat(session, messages_format, lang)
+            marker = (session_marker(session.get("session") or Path(session["dir"]).name)
+                      if session.get("kind") != "sync" else "")
+            return (*pages(False, False, True), heading, chat, session, *keep, marker)
 
         def toggle_select_all(sessions, selected, lang):
             """
             Inputs: sessions (list[dict]) - rows listed; selected (list[str]) - ticked
-            folder names; lang (str).
+            title folder names; lang (str).
             Output: table rows, new selection, Delete button label, Select-all button label.
-            Ticks every listed session, or clears the ticks when all are already ticked.
+            Ticks every listed title, or clears the ticks when all are already ticked.
             """
-            names = [Path(s["dir"]).name for s in sessions]
+            names = list(dict.fromkeys(title_key(s) for s in sessions))
             new = [] if names and set(names) <= set(selected) else names
             return (history_rows(sessions, new, lang), new,
                     gr.update(value=t(lang, "delete_sel", n=len(new))),
                     gr.update(value=select_all_label(sessions, new, lang)))
 
-        def refresh_chat(session):
+        def refresh_chat(session, lang):
             """
-            Inputs: session (dict | None) - the open conversation.
+            Inputs: session (dict | None) - the open conversation; lang (str).
             Output: chat messages re-read from history.jsonl (a run may still be adding rounds).
             """
             if not session:
                 return gr.update()
-            return session_chat(session, messages_format)
+            return session_chat(session, messages_format, lang)
 
         def reset_prompt(lang: str):
             """Inputs: lang (str). Output: str - the combined prompt in that language."""
@@ -4545,25 +4999,29 @@ def build_ui() -> gr.Blocks:
         hist_df.select(open_chat, inputs=[sessions_state, llm_state, selected_state, lang_in],
                        outputs=page_outputs + [chat_title, chatbot, session_state,
                                                hist_df, selected_state, del_btn, sel_all_btn,
-                                               meta_title, meta_df])
+                                               meta_title, meta_df, chat_marker]
+                       ).then(None, inputs=chat_marker, outputs=None, js=SCROLL_TO_SESSION_JS)
         sel_all_btn.click(toggle_select_all, inputs=[sessions_state, selected_state, lang_in],
                           outputs=[hist_df, selected_state, del_btn, sel_all_btn])
 
         def ask_delete(sessions, llm, selected, lang):
             """
             Inputs: sessions (list[dict]) - rows listed; llm (str); selected (list[str]) -
-            ticked folder names; lang (str).
-            Output: Confirm button, Cancel button, confirmation text, pending sessions, status.
-            Shows the Confirm/Cancel buttons next to Delete; nothing is deleted yet.
+            ticked title folder names; lang (str).
+            Output: Confirm button, Cancel button, confirmation text, pending sessions (every
+            listed session of the ticked titles), status. Shows the Confirm/Cancel buttons
+            next to Delete; nothing is deleted yet.
             """
-            chosen = [{**s, "llm": llm} for s in sessions if Path(s["dir"]).name in selected]
+            chosen = [{**s, "llm": llm} for s in sessions if title_key(s) in selected]
             if not chosen:
                 return (gr.update(visible=False), gr.update(visible=False), "", None,
                         t(lang, "tick_first"))
-            titles = "\n".join(f"- {s['title']} ({fmt_time(s['time'])}, {s.get('kind', 'chat')})"
-                               for s in chosen)
-            n_sync = sum(1 for s in chosen if s.get("kind") == "sync")
-            ask = t(lang, "ask_delete", n=len(chosen), llm=llm, syncs=n_sync, titles=titles)
+            groups = title_groups(chosen)
+            titles = "\n".join(
+                f"- {g['title']} ({len(g['sessions'])} session(s), {g['kind']}, "
+                f"`{Path(g['title_dir']).name}`)" for g in groups)
+            n_sync = sum(1 for g in groups if g.get("kind") == "sync")
+            ask = t(lang, "ask_delete", n=len(groups), llm=llm, syncs=n_sync, titles=titles)
             return gr.update(visible=True), gr.update(visible=True), ask, chosen, ""
 
         def cancel_delete():
@@ -4588,7 +5046,7 @@ def build_ui() -> gr.Blocks:
                           inputs=[pending_state, llm_state, login_in, headless_in, force_in,
                                   lang_in],
                           outputs=hist_outputs + [del_status])
-        chat_refresh.click(refresh_chat, inputs=session_state, outputs=chatbot)
+        chat_refresh.click(refresh_chat, inputs=[session_state, lang_in], outputs=chatbot)
 
         # ---------------- 🔍 See detail: ← Back returns to the records list ----------------
         meta_back_btn.click(go_history, inputs=[llm_state, lang_in], outputs=hist_outputs)
@@ -4651,9 +5109,9 @@ def build_ui() -> gr.Blocks:
 
         # ---------------- presets ----------------
         preset_inputs = [llm_in, task_in, root_in, output_in, title_in, prompt_in, login_in,
-                         headless_in, delete_in, rounds_in, retries_in, mode_in, sync_in,
+                         headless_in, delete_in, retries_in, mode_in, sync_in,
                          ignore_in, include_in, docker_in, docker_vmode_in, docker_rows,
-                         tests_in]
+                         tests_in, more_tasks, local_url_in, local_model_in]
 
         # "Run in Docker" shows the Runtime version switch; Manual shows the version rows.
         for control in (docker_in, docker_vmode_in):
@@ -4876,6 +5334,9 @@ def build_ui() -> gr.Blocks:
         # ---- "Login to LLM": locked on for the LLMs that only work signed in ----
         llm_in.change(on_llm_login, inputs=[llm_in, lang_in], outputs=login_in,
                       show_progress="hidden")
+        # ---- Local LLM: its server URL / model fields are shown only for it ----
+        llm_in.change(lambda llm: gr.update(visible=llm == "Local"), inputs=llm_in,
+                      outputs=local_box, show_progress="hidden")
         # FLIP_JS passes its inputs through unchanged, so it takes both.
         mode_in.change(on_mode_change, inputs=[mode_in, lang_in],
                        outputs=[sync_in, title_in, form_head, hint], js=FLIP_JS)
@@ -4908,9 +5369,9 @@ def build_ui() -> gr.Blocks:
         run_btn.click(
             start_run,
             inputs=[llm_in, task_in, root_in, output_in, title_in, prompt_in, login_in,
-                    headless_in, delete_in, rounds_in, retries_in, mode_in, sync_in, lang_in,
+                    headless_in, delete_in, retries_in, mode_in, sync_in, lang_in,
                     ignore_in, ignore_auto, include_in, docker_in, docker_vmode_in,
-                    docker_rows, tests_in],
+                    docker_rows, tests_in, more_tasks, local_url_in, local_model_in],
             outputs=[status, runs_ids],
         )
         stop_btn.click(stop_ui, inputs=lang_in, outputs=status)
