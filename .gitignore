@@ -50,7 +50,7 @@ playwright-chrome*/
 chrome-profile*/
 
 custom/*
-
+/dev/
 
 # ---- editors / OS ----
 .idea/

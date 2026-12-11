@@ -50,15 +50,18 @@ llm/protocols/ reply formats and per-language rules sent to the LLM
 local/       file ops, safe runs, Docker env, file history, image writer, script helpers
 gui/         the Gradio web UI (gui.py, tutorial.py, history_view.py, appearance.py, presets, fonts/)
 test/        pipeline tests (one per language); also shipped as test_* presets
-setup.sh     install / repair (Linux)      run.sh    start / stop the app (Linux)
-setup.ps1    install / repair (Windows)    run.ps1   start / stop the app (Windows)
+install.py   install / repair on Linux, macOS and Windows (setup.sh / setup.ps1 run it)
+setup.sh     runs install.py (Linux, macOS)   run.sh    start / stop the app (Linux, macOS)
+setup.ps1    runs install.py (Windows)        run.ps1   start / stop the app (Windows)
 packaging/   build a one-file Linux installer (see packaging/README.md)
 ```
 
 ## Install
 
-Both systems need Python 3.10+ and Google Chrome (or Chromium). Docker is optional.
+Every system needs Python 3.10+ and Google Chrome (or Chromium). Docker is optional.
 
+One script, `install.py`, does the setup on all three systems. `setup.sh` (Linux, macOS) and
+`setup.ps1` (Windows) only find a Python 3.10+ and run it; `python3 install.py` works too.
 Setup creates `.venv`, installs `requirements.txt` and Playwright's Chromium, and checks for
 Chrome. It also writes the default presets and adds **Cadence** shortcuts plus the `cadence`
 command. It is safe to run again. If you move or copy the project folder, run it again in the
@@ -79,6 +82,33 @@ This adds a **Cadence** icon to the app menu and the desktop. Right-click it for
 | `bash setup.sh --reset-presets` | add the default (test) presets again; your own are kept |
 | `bash setup.sh --group-presets` | only sort `gui/presets.json` into groups |
 | `bash setup.sh --remove` | remove the shortcuts (the project and `.venv` stay) |
+
+### macOS
+
+1. Install Python 3.10+ with tkinter (the 📂 folder pickers need it):
+   `brew install python@3.13 python-tk@3.13`, or the installer from
+   [python.org](https://www.python.org/downloads/) (tkinter included). The `python3` that
+   comes with macOS is too old.
+2. Install [Google Chrome](https://www.google.com/chrome/).
+3. Open Terminal in the project folder and run:
+
+```bash
+bash setup.sh
+```
+
+This adds a **Cadence** folder to `~/Applications` with **Cadence**, **Stop Cadence** and
+**Cadence log** (Spotlight finds them), and **Cadence** on the desktop. The `cadence`
+command goes into `~/.local/bin`; when that folder is not on your PATH yet, setup offers to
+add it in `~/.zshrc`. The options are the same as on Linux (`--reset-presets`,
+`--group-presets`, `--remove`).
+
+Things to know on macOS:
+
+- **Icon:** apps can't use `.svg`. Put an `icon.icns`, or a square `icon.png` (512×512 or
+  1024×1024 works best), in `local/media/img/`, then run `bash setup.sh` again; the png is
+  converted with `sips`.
+- **Chrome:** setup saves the Chrome it found in `.venv/chrome-path.txt`. After installing
+  Chrome later, run `bash setup.sh` again.
 
 ### Windows
 
@@ -113,7 +143,7 @@ Things to know on Windows:
 
 ### Start and stop
 
-These commands are the same on both systems:
+These commands are the same on every system:
 
 | Command | What it does |
 |---|---|
@@ -296,7 +326,7 @@ The `test_input_*` presets read from `test/input/<name>` and write to `test/outp
 their inputs never change and you can run them again. The other test presets write under
 `output/test/`. Most use ChatGPT: to try another LLM, load the preset, change **LLM** and save
 it under a new name. If you deleted or changed them, run setup with `--reset-presets` to add
-them again (`bash setup.sh --reset-presets` on Linux,
+them again (`bash setup.sh --reset-presets` on Linux and macOS,
 `powershell -ExecutionPolicy Bypass -File setup.ps1 --reset-presets` on Windows).
 
 ## Logs

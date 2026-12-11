@@ -219,9 +219,11 @@ def split_checklist(text: str) -> tuple[str, str | None]:
 def parse_checklist(raw: str) -> tuple[dict[str, str] | None, str | None]:
     """
     Inputs: raw (str) - text from split_checklist().
-    Output: (items, None) with items {task: "done"|"working"|"todo"|other}
-    in the LLM's order, or (None, reason) when it is not a non-empty JSON
-    object. Single-quoted (Python-style) dicts are accepted too.
+    Output: (items, None) with items {task: "done"|"working"|"todo"} in the
+    LLM's order, or (None, reason) when it is not a non-empty JSON object or
+    a value is no known status (a list, a number, a sentence - e.g. a summary
+    object {"files_modified": [...], "status": "..."} instead of task items).
+    Single-quoted (Python-style) dicts are accepted too.
     """
     s = (raw or "").strip()
     brace = s.find("{")
@@ -237,7 +239,22 @@ def parse_checklist(raw: str) -> tuple[dict[str, str] | None, str | None]:
             return None, f"the checklist is not valid JSON ({e})"
     if not isinstance(data, dict) or not data:
         return None, 'the checklist must be a non-empty JSON object {"task": "status"}'
-    return {str(k).strip(): normalize_status(v) for k, v in data.items()}, None
+    items: dict[str, str] = {}
+    bad: list[str] = []
+    for k, v in data.items():
+        key, status = str(k).strip(), normalize_status(v)
+        if status not in (DONE, WORKING, TODO):
+            shown = repr(v)
+            bad.append(f'"{key}" = {shown[:40] + "..." if len(shown) > 40 else shown}')
+        items[key] = status
+    if bad:
+        return None, (
+            "every checklist value must be \"done\", \"working\" or \"todo\", but "
+            + "; ".join(bad[:3]) + (f" (and {len(bad) - 3} more)" if len(bad) > 3 else "")
+            + '; write one key per task item, e.g. {"task_1: add the CLI": "done", '
+            '"task_2: its tests": "working"} - no lists or summary fields'
+        )
+    return items, None
 
 
 class TaskChecklist:
@@ -328,6 +345,7 @@ class ChatSession(ReplyProtocol, ABC):
     PROFILE_DIR_NAME (its persistent Chrome), and LOGIN_ALWAYS when the site has no
     guest mode.
     """
+
     PROJECT_FILE_EXTS: tuple | None = None   # None = allow everything
     # Text and code files the claude.ai and chatgpt.com project storages take.
     TEXT_PROJECT_EXTS = (".py", ".txt", ".md", ".json", ".csv", ".tex", ".cs", ".js",
@@ -718,12 +736,21 @@ class ChatSession(ReplyProtocol, ABC):
         implementation) so every prompt/answer pair is logged and counted as a
         round, without touching the provider subclasses. A provider that reads
         replies by position calls finish_round itself; for any other, the round
-        is counted here (round_idx + 1).
+        is counted here (round_idx + 1). The composer cap is enforced here too, for
+        every session: a prompt over COMPOSER_MAX_CHARS goes to send_capped, which
+        sends each part through this same wrapper (with _capping set), so every part
+        is logged once and the whole prompt is never logged on top.
         """
         original_send_prompt = self.send_prompt
 
         async def logged_send_prompt(prompt_text: str) -> str:
-            """Inputs: prompt_text (str). Output: str - the raw answer (also logged)."""
+            """
+            Inputs: prompt_text (str).
+            Output: str - the raw answer (also logged); for a prompt over the cap, the
+            answer to its last part (send_capped).
+            """
+            if not self._capping and len(prompt_text) > self.COMPOSER_MAX_CHARS:
+                return await self.send_capped(prompt_text)
             self._round_finished = False
             answer = await original_send_prompt(prompt_text)
             if not self._round_finished:
@@ -1011,6 +1038,7 @@ class ChatSession(ReplyProtocol, ABC):
         except Exception:
             pass
         await self.settle_before_copy(what)
+        await self.ensure_focus(force=True)  # the clipboard API needs a focused page
         if not await self.click_unfocused(button):
             return ""
         for _ in range(50):
@@ -2330,28 +2358,83 @@ class ChatSession(ReplyProtocol, ABC):
             return 0
 
     @staticmethod
-    async def _focus_page(context, page) -> None:
+    async def _focus_page(context, page):
         """
         Inputs: context (BrowserContext); page (Page).
-        Output: None. Makes the page act as focused (CDP focus emulation), so the
-        clipboard API and focus-dependent UI work without a visible window. Never raises.
+        Output: CDPSession | None - the CDP session that turned on focus emulation for
+        the page (it must stay attached: Chrome drops the emulation when it detaches),
+        None when it failed. Makes the page act as focused, so the clipboard API and
+        focus-dependent UI work without a visible window. Never raises.
         """
         try:
             cdp = await context.new_cdp_session(page)
             await cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            return cdp
         except Exception:
-            pass
+            return None
 
     async def emulate_focus(self, context) -> None:
         """
         Inputs: context (BrowserContext) - a CDP-connected Chrome context.
-        Output: None. Turns on focus emulation for every open tab and every tab
-        opened later (Playwright does this itself only for browsers it launched).
+        Output: None. Turns on focus emulation for THIS session's own tab (self.page)
+        only, and keeps its CDP session in self._focus_cdp (Playwright does this itself
+        only for browsers it launched). Other sessions' tabs are left alone: Chrome
+        keeps one on/off focus-emulation switch per tab, so when one session's
+        connection closed (its run ended or failed) it switched the emulation off in
+        every tab it had turned it on in - the other sessions' pages then lost their
+        focus as soon as another window was opened or activated. ensure_focus turns it
+        on again if it is lost anyway.
         """
-        for page in context.pages:
-            await self._focus_page(context, page)
-        context.on("page",
-                   lambda page: asyncio.ensure_future(self._focus_page(context, page)))
+        if self.page is not None:
+            self._focus_cdp = await self._focus_page(context, self.page)
+
+    # ensure_focus: most often the page's focus is checked (keep_visible / wait loops).
+    FOCUS_CHECK_SEC = 3
+
+    async def ensure_focus(self, force: bool = False) -> bool:
+        """
+        Inputs: force (bool) - check now, even if checked less than FOCUS_CHECK_SEC ago.
+        Output: bool - True when the page reports document.hasFocus() (now, or after
+        focus emulation was turned on again); False when it still does not or cannot be
+        read. When the page lost its focus (another window opened or was activated and
+        the emulation was dropped), the old CDP session is detached and focus emulation
+        is turned on again in a fresh one (_focus_page). Never raises.
+        """
+        if self.page is None or self.context is None:
+            return False
+        loop = asyncio.get_running_loop()
+        if not force and loop.time() - getattr(self, "_focus_checked", -1e9) < self.FOCUS_CHECK_SEC:
+            return True
+        self._focus_checked = loop.time()
+
+        async def has_focus() -> bool | None:
+            """Inputs: none. Output: bool | None - document.hasFocus(); None if unreadable."""
+            try:
+                return bool(await asyncio.wait_for(
+                    self.page.evaluate("() => document.hasFocus()"), timeout=3))
+            except Exception:
+                return None
+
+        focused = await has_focus()
+        if focused is None:
+            return False
+        if focused:
+            return True
+        print(f"[{self._tag()}] The page lost its focus (another window took it); "
+              "turning focus emulation on again.")
+        old = getattr(self, "_focus_cdp", None)
+        self._focus_cdp = None
+        if old is not None:
+            try:
+                await old.detach()
+            except Exception:
+                pass
+        self._focus_cdp = await self._focus_page(self.context, self.page)
+        focused = bool(await has_focus())
+        if not focused:
+            print(f"[{self._tag()}] The page still reports no focus "
+                  f"({await self.clipboard_debug()}).")
+        return focused
 
     # The bot's Chrome window stays out of the way WITHOUT being minimized: a minimized
     # window (or a tab that is not the active one of its window) is "hidden" - Chrome
@@ -2770,9 +2853,14 @@ class ChatSession(ReplyProtocol, ABC):
         KEEP_VISIBLE_CHECK_SEC: when the page reports "hidden" (its window was
         minimized, or its tab is not the active one of its window), parks the window
         again (hide_window); if it is still hidden then, makes the tab the active one
-        (page.bring_to_front - this may raise the window once). Never raises.
+        (page.bring_to_front - this may raise the window once). Also (in every mode)
+        turns focus emulation on again if the page lost its focus (ensure_focus).
+        Never raises.
         """
-        if not self.BACKGROUND_WINDOW or self.headless or self.page is None:
+        if self.page is None:
+            return
+        await self.ensure_focus()
+        if not self.BACKGROUND_WINDOW or self.headless:
             return
         loop = asyncio.get_running_loop()
         if loop.time() - getattr(self, "_visible_checked", -1e9) < self.KEEP_VISIBLE_CHECK_SEC:
@@ -2797,8 +2885,11 @@ class ChatSession(ReplyProtocol, ABC):
         Output: None. Brings the session's tab to the front (page.bring_to_front, at most
         5 s), which also raises its window. With BACKGROUND_WINDOW in a windowed
         browser it only makes sure the page is still drawn (keep_visible), so the
-        window stays out of the way. Never raises.
+        window stays out of the way. Either way the page is made to act focused first
+        (ensure_focus), since pasting the prompt and the Copy buttons need it. Never
+        raises.
         """
+        await self.ensure_focus(force=True)
         if self.BACKGROUND_WINDOW and not self.headless:
             await self.keep_visible()
             return
@@ -3082,15 +3173,34 @@ class ChatSession(ReplyProtocol, ABC):
     # time limit (PASTE_EVAL_TIMEOUT_MS), so a frozen page fails within seconds
     # instead of after Playwright's 30 s default. Only the composer's length comes
     # back from the page, never the text.
-    PASTE_CHUNK_CHARS = 4000        # most characters per pasted piece
+    PASTE_CHUNK_CHARS = 3000        # most characters per pasted piece
     PASTE_CHUNK_PAUSE_SEC = 0.15    # pause between pieces, so the page can render
     PASTE_EVAL_TIMEOUT_MS = 8000    # most time one page call (clear / paste) may take
     COMPOSER_READ_TIMEOUT_MS = 5000 # most time reading the composer's text / length may take
     INSERT_MIN_RATIO = 0.9      # the composer must hold this share of the prompt
+    # A piece that falls short because it added (almost) nothing - an insertText /
+    # paste that no-op'd on a stale selection after the editor re-rendered - is
+    # re-inserted this many times before the insertion is given up on. A piece that
+    # landed only partly is NOT retried (re-appending it would duplicate text).
+    PASTE_PIECE_RETRIES = 3
     # Seconds a paste may take to show up in the composer. Some editors apply a paste
     # after the event (Quill, Gemini's prompt box, does it on a timer), so the length
     # is polled this long before the piece is judged not to have landed.
     PASTE_SETTLE_SEC = 3.0
+    # True: each piece goes in as a synthetic paste event (execCommand('insertText')
+    # only when no editor takes it). False: straight execCommand('insertText'), no
+    # paste event at all - for sites that turn a paste into an attachment however
+    # short the piece is (claude.ai does it once the composer is long enough).
+    PASTE_EVENT = True
+
+    # Hard cap on the characters of ONE message (the composer). A logical message
+    # longer than this is cut into whole-line parts, each its own send, through the
+    # wait protocol (send_capped), so no single message ever exceeds it; the length
+    # counted is the WHOLE message (task / error text, hierarchy, file content and
+    # notes), not only file content. Enforced for EVERY session in one place: the
+    # send_prompt wrapper of _install_chat_logging.
+    COMPOSER_MAX_CHARS = 12_000
+    _capping = False            # True while send_capped is sending the parts
 
     # composer -> characters left in it (whitespace not counted). Empties the
     # composer: textarea / input through the native value setter (so React sees the
@@ -3123,15 +3233,18 @@ class ChatSession(ReplyProtocol, ABC):
         }
         """
 
-    # (composer, text) -> {len, handled}: adds text at the END of the composer (does
-    # not replace). textarea / input: the native value setter with value + text and
-    # one input event. contenteditable: puts the cursor after the last character
-    # (inside the last text node, or before a trailing <br>), dispatches a paste
-    # event carrying text/plain; if no editor handled it, execCommand('insertText').
-    # len = characters in the composer afterwards, whitespace not counted (editors
-    # turn line breaks into paragraphs); handled = an editor took the paste event.
+    # (composer, [text, usePaste]) -> {len, handled}: adds text at the END of the
+    # composer (does not replace). textarea / input: the native value setter with
+    # value + text and one input event. contenteditable: puts the cursor after the
+    # last character (inside the last text node, or before a trailing <br>); with
+    # usePaste it dispatches a paste event carrying text/plain and, if no editor
+    # handled it, uses execCommand('insertText'); without usePaste only
+    # execCommand('insertText'). len = characters in the composer afterwards,
+    # whitespace not counted (editors turn line breaks into paragraphs); handled =
+    # the editor may still be applying the text (it took the paste event, or the
+    # text went in by insertText).
     APPEND_PASTE_JS = r"""
-        (e, text) => {
+        (e, [text, usePaste]) => {
             const count = () => ((e.value !== undefined ? e.value : e.innerText) || '')
                 .replace(/\s+/g, '').length;
             e.focus();
@@ -3152,6 +3265,10 @@ class ChatSession(ReplyProtocol, ABC):
             const sel = window.getSelection();
             sel.removeAllRanges();
             sel.addRange(range);
+            if (!usePaste) {
+                document.execCommand('insertText', false, text);
+                return {len: count(), handled: true};
+            }
             const dt = new DataTransfer();
             dt.setData('text/plain', text);
             const ev = new ClipboardEvent('paste',
@@ -3280,29 +3397,47 @@ class ChatSession(ReplyProtocol, ABC):
         expected = got = 0
         for i, chunk in enumerate(chunks, 1):
             self.ensure_running()
-            expected += self._nonspace_len(chunk)
-            try:
-                res = await composer.evaluate(self.APPEND_PASTE_JS, chunk,
-                                              timeout=self.PASTE_EVAL_TIMEOUT_MS)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Pasting piece {i}/{len(chunks)} into the {tag} composer failed "
-                    f"({type(exc).__name__}: {exc}); the page may be frozen. "
-                    f"Current URL: {self.page.url}") from exc
+            need = self._nonspace_len(chunk)
+            expected += need
+            # Try the piece, re-inserting it when it added (almost) nothing (a no-op on
+            # a stale selection); `got` holds the composer's non-space length so far.
+            for attempt in range(1, self.PASTE_PIECE_RETRIES + 2):
+                before = got
+                try:
+                    res = await composer.evaluate(self.APPEND_PASTE_JS,
+                                                  [chunk, bool(self.PASTE_EVENT)],
+                                                  timeout=self.PASTE_EVAL_TIMEOUT_MS)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Pasting piece {i}/{len(chunks)} into the {tag} composer failed "
+                        f"({type(exc).__name__}: {exc}); the page may be frozen. "
+                        f"Current URL: {self.page.url}") from exc
 
-            got = int((res or {}).get("len") or 0)
-            if got < self.INSERT_MIN_RATIO * expected and (res or {}).get("handled"):
-                # The editor took the paste event: it may apply it a moment later.
-                deadline = loop.time() + self.PASTE_SETTLE_SEC
-                while got < self.INSERT_MIN_RATIO * expected and loop.time() < deadline:
-                    await asyncio.sleep(0.1)
-                    got = max(got, await self._composer_len(composer))
+                got = int((res or {}).get("len") or 0)
+                if got < self.INSERT_MIN_RATIO * expected and (res or {}).get("handled"):
+                    # The editor took the paste event: it may apply it a moment later.
+                    deadline = loop.time() + self.PASTE_SETTLE_SEC
+                    while got < self.INSERT_MIN_RATIO * expected and loop.time() < deadline:
+                        await asyncio.sleep(0.1)
+                        got = max(got, await self._composer_len(composer))
+                if got >= self.INSERT_MIN_RATIO * expected:
+                    break                      # the piece landed
+                # Retry only when this attempt added (almost) nothing, so re-appending
+                # the same chunk cannot duplicate text; a partial landing is not retried.
+                if got - before > need * 0.5 or attempt > self.PASTE_PIECE_RETRIES:
+                    break
+                print(f"[{tag}] Piece {i}/{len(chunks)} did not register "
+                      f"(attempt {attempt}/{self.PASTE_PIECE_RETRIES}); re-inserting.")
+                await asyncio.sleep(self.PASTE_CHUNK_PAUSE_SEC)
             if got < self.INSERT_MIN_RATIO * expected:
                 raise RuntimeError(
                     f"Piece {i}/{len(chunks)} of the prompt did not land in the {tag} "
                     f"composer ({got}/{expected} chars so far; the site may have turned "
                     f"it into an attachment - lower {self.__class__.__name__}"
-                    f".PASTE_CHUNK_CHARS, now {self.PASTE_CHUNK_CHARS}). "
+                    f".PASTE_CHUNK_CHARS, now {self.PASTE_CHUNK_CHARS}"
+                    + (f", or set {self.__class__.__name__}.PASTE_EVENT = False"
+                       if self.PASTE_EVENT else "")
+                    + f"). "
                     f"Current URL: {self.page.url}")
             if i < len(chunks):
                 await asyncio.sleep(self.PASTE_CHUNK_PAUSE_SEC)
@@ -4038,7 +4173,8 @@ class ChatSession(ReplyProtocol, ABC):
         short acknowledgement instead of starting work, then waits until it is
         done. bot.agent_skill is left unchanged.
         """
-        reply = await self.send_prompt(skill.rstrip() + "\n\n" + SKILL_SETUP_NOTE)
+        reply = await self.send_capped(
+            skill.rstrip() + "\n\n" + self.QUEUE_PROTOCOL_DOC + "\n\n" + SKILL_SETUP_NOTE)
         await self._wait_for_agent_done()
         return reply
 
@@ -4066,17 +4202,16 @@ class ChatSession(ReplyProtocol, ABC):
     # Max characters of one file-answer message (ChatGPT's composer takes ~25k).
     # Files that do not fit wait for the next request; a single text file
     # bigger than this on its own is split (SPLIT_LARGE_FILES) or attached.
-    INLINE_MAX_CHARS = 18_000
+    INLINE_MAX_CHARS = COMPOSER_MAX_CHARS   # one file-answer message = the composer cap
 
-    # Split a single text file longer than SPLIT_FILE_MAX_CHARS into parts, cut
-    # only at line ends (never inside a line), one message per part, instead of
-    # attaching it. Set either on the class or on one bot (bot.SPLIT_LARGE_FILES
-    # = False) to change it. A file too big for one message is attached when this
-    # is off. Each part holds at most min(SPLIT_FILE_MAX_CHARS, message budget) -
-    # PART_HEAD_ROOM characters, except a single line longer than that, which
-    # goes alone in its own part, uncut.
+    # Split a single text file longer than the composer cap (COMPOSER_MAX_CHARS)
+    # into parts, cut only at line ends (never inside a line), one message per
+    # part, instead of attaching it. Set either on the class or on one bot
+    # (bot.SPLIT_LARGE_FILES = False) to change it. A file too big for one message
+    # is attached when this is off. Each part holds at most min(COMPOSER_MAX_CHARS,
+    # message budget) - PART_HEAD_ROOM characters, except a single line longer than
+    # that, which goes alone in its own part, uncut.
     SPLIT_LARGE_FILES = True
-    SPLIT_FILE_MAX_CHARS = 15_000
 
     PARTIAL_FILES_NOTE = (
         "This is some of the files needed (one message holds at most {limit} "
@@ -4086,7 +4221,7 @@ class ChatSession(ReplyProtocol, ABC):
     )
 
     # Sent with every part but the last of a text file too big for one message
-    # (or longer than SPLIT_FILE_MAX_CHARS): the parts go out back to back, their
+    # (or longer than the composer cap): the parts go out back to back, their
     # replies ignored.
     PART_NOTE = "(Part {i} of {n} of `{name}`: the file continues in the next message.)"
     PART_LAST_NOTE = "(Part {n} of {n} of `{name}`: the file is complete.)"
@@ -4172,6 +4307,210 @@ class ChatSession(ReplyProtocol, ABC):
             print("[Upload] Still no wait signal; sending the next part anyway.")
         return reply
 
+    async def send_capped(self, text: str, final_note: str = "") -> str:
+        """
+        Inputs: text (str) - a whole message to send; final_note (str) - extra text
+        appended to the LAST part only.
+        Output: str - the LLM's reply to the last message. A message of at most
+        COMPOSER_MAX_CHARS is sent in one go (send_prompt); a longer one is cut into
+        whole-line parts of at most COMPOSER_MAX_CHARS (split_text), each sent as its
+        own message - every part but the last ends with PART_WAIT_NOTE (send_waiting,
+        which waits for the wait signal), the last with LAST_PART_NOTE - so no single
+        message ever exceeds the composer cap. The length counted is the whole message,
+        not only file content.
+        """
+        if final_note:
+            text = text.rstrip("\n") + "\n\n" + final_note
+        if len(text) <= self.COMPOSER_MAX_CHARS:
+            return await self.send_prompt(text)
+        size = max(self.COMPOSER_MAX_CHARS - self.PART_HEAD_ROOM, 1000)
+        parts = self.split_text(text, size)
+        n = len(parts)
+        print(f"[Upload] A message of {len(text)} chars is over the composer cap "
+              f"({self.COMPOSER_MAX_CHARS}); sending it in {n} part(s).")
+        self._capping = True
+        try:
+            for i, part in enumerate(parts[:-1], 1):
+                await self.send_waiting(f"(Message part {i}/{n}: more follows.)\n"
+                                        + part.rstrip("\n") + "\n\n" + self.PART_WAIT_NOTE)
+            last = (f"(Message part {n}/{n}: the last part.)\n" + parts[-1].rstrip("\n")
+                    + "\n\n" + LAST_PART_NOTE)
+            return await self.send_prompt(last)
+        finally:
+            self._capping = False
+
+    # ------------------------------------------------------------------
+    # The file queue (what the LLM asked for; persistent in the send records) and
+    # dropping files from it (### no need)
+    # ------------------------------------------------------------------
+    QUEUE_STATUS_HEADER = "### Files still in the queue (what you asked for):"
+    QUEUE_REMINDER = (
+        "Some files or parts you asked for are not all sent yet (see the queue above). "
+        "You never need to re-ask for a file marked done or partly - it is sent or on "
+        "its way. To drop something you no longer need so I do not send it, put ONE line "
+        "per item in your reply (same format as ### I need): ### no need: <path>  (whole "
+        "file) or ### no need: <path>: [kind, name][kind, name]  (only those parts)."
+    )
+    # Documentation of the queue and of ### no need, appended to the agent skill
+    # (install_agent_skill), so every chat is told about them.
+    QUEUE_PROTOCOL_DOC = (
+        "FILE QUEUE AND DROPPING FILES\n"
+        "the files and parts you ask for with ### I need go into a queue. When I send "
+        "files and some you asked for are still not all sent, I add a short list at the "
+        "end, each file marked done / partly / unsent, with a reminder. You never need to "
+        "re-ask for a file marked done or partly: it is sent or on its way.\n"
+        "if you decide you no longer need a file or part still in the queue, drop it so I "
+        "do not send it: put in your reply ONE line per item, the same format as "
+        "### I need:\n"
+        "### no need: path/to/file.py\n"
+        "### no need: path/to/file.py: [class, Parser][function, run], [function, helper]\n"
+        "a line with no brackets drops the whole file; with brackets it drops only those "
+        "parts (titles copied from the file hierarchy, exactly as for ### I need). "
+        "Dropping something already sent does nothing. ### no need lines may be in the "
+        "same reply as code windows or ### I need lines.\n"
+    )
+
+    def _queue_entries(self):
+        """
+        Inputs: none.
+        Output: list[tuple[str, str]] - (path, status) for every file the LLM asked for
+        at least once, status "done" (sent, nothing still waiting), "partly" (some sent,
+        some waiting) or "unsent" (asked, nothing sent), read from the persistent send
+        records (file_history). [] when there is no history. Never raises.
+        """
+        history = getattr(self, "file_history", None)
+        if history is None:
+            return []
+        out = []
+        try:
+            for key, rec in (history.files or {}).items():
+                send = rec.get("send")
+                if not send:
+                    continue
+                states = [(send.get("hierarchy") or {}).get("state")]
+                states += [p.get("state") for p in (send.get("parts") or {}).values()]
+                asked = any(st == self.SEND_ASKED for st in states)
+                sent = any(st == self.SEND_SENT for st in states)
+                if not (asked or sent):
+                    continue
+                out.append((key, "partly" if (asked and sent)
+                            else ("unsent" if asked else "done")))
+        except Exception as e:
+            print(f"[Upload] Could not read the file queue: {e}")
+            return []
+        return out
+
+    def _queue_status_block(self):
+        """
+        Inputs: none.
+        Output: (block, pending) - a text block listing the queue (unsent / partly /
+        done files) and whether anything is still waiting to be sent. block is "" when
+        the queue is empty.
+        """
+        entries = self._queue_entries()
+        if not entries:
+            return "", False
+        pending = any(st in ("unsent", "partly") for _, st in entries)
+        order = {"unsent": 0, "partly": 1, "done": 2}
+        entries.sort(key=lambda e: (order.get(e[1], 3), e[0]))
+        return ("\n".join([self.QUEUE_STATUS_HEADER]
+                           + [f"- {name}: {st}" for name, st in entries]), pending)
+
+    NO_NEED_RE = re.compile(r"^[ \t]*###[ \t]*no[ \t]*need[ \t]*:[ \t]*(.+?)[ \t]*$",
+                            re.IGNORECASE | re.MULTILINE)
+
+    def parse_no_need(self, text: str) -> dict:
+        """
+        Inputs: text (str) - an LLM reply.
+        Output: dict {name: [titles, ...]} - the files / parts the LLM said it no longer
+        needs, read from "### no need: <path>" / "### no need: <path>: [kind, name]..."
+        lines (same bracket format as ### I need: file content). {} when there is none.
+        Each line is rewritten as a file-content request and parsed by
+        parse_extra_file_request, so the grammar is exactly the request one. Never raises.
+        """
+        specs = []
+        for m in self.NO_NEED_RE.finditer(text or ""):
+            spec = m.group(1).strip()
+            low = spec.lower()
+            for pre in ("file content:", "file:", "content:"):
+                if low.startswith(pre):
+                    spec = spec[len(pre):].strip()
+                    break
+            if spec:
+                specs.append("### I need: file content: " + spec)
+        if not specs:
+            return {}
+        try:
+            return self.parse_extra_file_request("\n".join(specs)) or {}
+        except Exception as e:
+            print(f"[Upload] Could not parse a '### no need' request: {e}")
+            return {}
+
+    def apply_no_need(self, reply: str, search_root="."):
+        """
+        Inputs: reply (str) - an LLM reply; search_root (str|Path) - where the named
+        files are looked up.
+        Output: list[str] - the files whose QUEUED (asked, not yet sent) hierarchy or
+        parts were dropped from the queue (set back to SEND_UNASKED), so they are not
+        sent and no longer count as pending. Already-sent parts are left untouched; a
+        line with no brackets drops the whole file. Never raises.
+        """
+        reqs = self.parse_no_need(reply)
+        history = getattr(self, "file_history", None)
+        if not reqs or history is None:
+            return []
+        try:
+            found, _ = self.search_local_files(reqs, search_root)
+        except Exception as e:
+            print(f"[Upload] '### no need' lookup failed: {e}")
+            return []
+        dropped = []
+        for name, path in found.items():
+            try:
+                path = Path(path)
+                send = self._send_rec(path)
+                if send is None:
+                    continue
+                asked = reqs.get(name, [])
+                hit = False
+
+                def drop_hier():
+                    h = send.get("hierarchy") or {}
+                    if h.get("state") == self.SEND_ASKED:
+                        h["state"] = self.SEND_UNASKED
+                        return True
+                    return False
+
+                if not asked:                  # whole file: drop everything queued
+                    hit = drop_hier() or hit
+                    for part in (send.get("parts") or {}).values():
+                        if part.get("state") == self.SEND_ASKED:
+                            part["state"] = self.SEND_UNASKED
+                            hit = True
+                    rec = history.files.get(history.key(path))
+                    if rec and hit:
+                        rec["asked"] = False
+                else:
+                    for titles in asked:
+                        if titles in (["hierarchy"], [file_outline.HIERARCHY]):
+                            hit = drop_hier() or hit
+                            continue
+                        part = (send.get("parts") or {}).get(self._part_key(titles))
+                        if part and part.get("state") == self.SEND_ASKED:
+                            part["state"] = self.SEND_UNASKED
+                            hit = True
+                if hit:
+                    dropped.append(name)
+            except Exception as e:
+                print(f"[Upload] '### no need' on {name} failed: {e}")
+        if dropped:
+            try:
+                history.save()
+            except Exception:
+                pass
+            print(f"[Upload] Dropped from the queue (### no need): {dropped}")
+        return dropped
+
     @staticmethod
     def _empty_file_block(name: str) -> str:
         """
@@ -4207,17 +4546,18 @@ class ChatSession(ReplyProtocol, ABC):
         """
         Inputs: text (str) - a whole file's content.
         Output: bool - True when SPLIT_LARGE_FILES is on and the file is longer than
-        SPLIT_FILE_MAX_CHARS, so it goes in line-cut parts instead of whole.
+        the composer cap (COMPOSER_MAX_CHARS), so it goes in line-cut parts instead
+        of whole.
         """
-        return bool(self.SPLIT_LARGE_FILES) and len(text) > self.SPLIT_FILE_MAX_CHARS
+        return bool(self.SPLIT_LARGE_FILES) and len(text) > self.COMPOSER_MAX_CHARS
 
     def _split_part_size(self, budget: int) -> int:
         """
         Inputs: budget (int) - characters one file message may hold.
         Output: int - most content characters per part: the smaller of
-        SPLIT_FILE_MAX_CHARS and budget, minus PART_HEAD_ROOM (at least 1000).
+        COMPOSER_MAX_CHARS and budget, minus PART_HEAD_ROOM (at least 1000).
         """
-        return max(min(self.SPLIT_FILE_MAX_CHARS, budget) - self.PART_HEAD_ROOM, 1000)
+        return max(min(self.COMPOSER_MAX_CHARS, budget) - self.PART_HEAD_ROOM, 1000)
 
     async def _send_file_parts(self, name: str, text: str, size: int) -> str:
         """
@@ -5024,7 +5364,7 @@ class ChatSession(ReplyProtocol, ABC):
         its newest version. Each block's items become "sent" only once the message
         holding it has gone out (_run_marks). The last message carries the notes and
         gets the real reply.
-        With SPLIT_LARGE_FILES on, a whole text file longer than SPLIT_FILE_MAX_CHARS
+        With SPLIT_LARGE_FILES on, a whole text file longer than the composer cap
         (or too big for one message) is pasted in parts cut at line ends
         (_send_file_parts: one message per part); a hierarchy / parts answer too big
         for one message too. Non-text files are attached (verified); when the
@@ -5096,7 +5436,7 @@ class ChatSession(ReplyProtocol, ABC):
         self._last_upload_partial = False
         self._waiting_used = False             # set by send_waiting (a part was sent ahead)
         if not found:
-            return await self.send_prompt("\n".join(lines))
+            return await self.send_capped("\n".join(lines))
 
         limit = self.INLINE_MAX_CHARS
         # Keep room for the "not sent yet" note in case it is needed.
@@ -5222,9 +5562,12 @@ class ChatSession(ReplyProtocol, ABC):
                 limit=limit, names=", ".join(deferred)))
 
         self._run_marks(group_marks)           # held-back files stay "asked"
+        block, pending = self._queue_status_block()
+        if pending:
+            lines.append("\n" + block + "\n" + self.QUEUE_REMINDER)
         if self._waiting_used:                 # the earlier messages asked for the wait signal
             lines.append("\n" + LAST_PART_NOTE)
-        return await self.send_prompt("\n".join(lines))
+        return await self.send_capped("\n".join(lines))
 
     @staticmethod
     def _read_text(path) -> str | None:
@@ -5326,6 +5669,7 @@ class ChatSession(ReplyProtocol, ABC):
         self._last_upload_partial = False
         self.stopped_all_done = False
         while True:
+            self.apply_no_need(solution, search_root)
             if ((self.parse_table_query(solution) or self.parse_extra_file_request(solution))
                     and self.reply_all_done(solution)):
                 print("[Pipeline] The reply asks for files, but its task checklist marks "
@@ -5342,7 +5686,7 @@ class ChatSession(ReplyProtocol, ABC):
                 print(f"\n[Pipeline] Table query {queries}/{self.MAX_TABLE_QUERIES} "
                       f"on {query['file'] or '(no file named)'}")
                 answer = await asyncio.to_thread(self.answer_table_query, query, search_root)
-                solution = await self.send_prompt(answer)
+                solution = await self.send_capped(answer)
                 continue
             request = self.parse_extra_file_request(solution)
             if not request:

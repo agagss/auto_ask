@@ -26,7 +26,7 @@ class ChatGPTSession(ChatSession):
 
     NEW_TURN_TIMEOUT_SEC = 60          # wait for proof that the prompt was sent
     STOP_BUTTON_APPEAR_TIMEOUT_MS = 10000   # after sending: wait for the stop button to show up (as Gemini)
-    RESPONSE_TIMEOUT_MS = 900000            # wait for the reply (its Copy button) to appear
+    RESPONSE_TIMEOUT_SEC = 900              # wait for the reply (its Copy button) to appear
     PAGE_PING_TIMEOUT_SEC = 5          # a healthy page draws a frame within milliseconds
     PAGE_HANG_GRACE_SEC = 30           # a frozen page may recover by itself within this
 
@@ -829,7 +829,7 @@ class ChatGPTSession(ChatSession):
 
         # The composer is editable even while a reply is written, and ChatGPT will
         # not send then: wait for any running generation to end before filling.
-        await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS)
+        await self.wait_not_generating(self.RESPONSE_TIMEOUT_SEC * 1000)
 
         # Think mode on before the prompt goes in (it can be off again in any chat).
         await self._ensure_thinking()
@@ -889,7 +889,7 @@ class ChatGPTSession(ChatSession):
 
         # As Gemini: give the stop button up to STOP_BUTTON_APPEAR_TIMEOUT_MS to show
         # up, then wait for it to go away, before looking for the reply's Copy button.
-        await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS,
+        await self.wait_not_generating(self.RESPONSE_TIMEOUT_SEC * 1000,
                                        appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS)
         return await self.get_response(index, prompt_text, before=before,
                                        prompt_key=prompt_key)
@@ -939,7 +939,7 @@ class ChatGPTSession(ChatSession):
         (_read_reply), else (nothing read, or a code box read with its toolbar,
         TOOLBAR_LEAK_RE) copied with ITS Copy button (copy_with_button); if that gives
         nothing, the page text without the toolbar lines. Waits up to
-        RESPONSE_TIMEOUT_MS for the new turn's Copy button, then for generation to end
+        RESPONSE_TIMEOUT_SEC for the new turn's Copy button, then for generation to end
         (no stop button visible). Sets round_idx to index + 1 (finish_round). Raises
         RuntimeError on a timeout, when nothing could be read, or when the text read
         is the prompt.
@@ -950,16 +950,16 @@ class ChatGPTSession(ChatSession):
             index = self.round_idx
 
         if before is not None:
-            copy_button = await self._wait_new_reply(before, self.RESPONSE_TIMEOUT_MS,
+            copy_button = await self._wait_new_reply(before, self.RESPONSE_TIMEOUT_SEC * 1000,
                                                      prompt_key)
         else:
             copy_button = self.page.locator(self.TURN_SELECTOR).last.locator(
                 self.REPLY_COPY_SELECTOR).first
             await copy_button.wait_for(state="attached",
-                                       timeout=self.RESPONSE_TIMEOUT_MS)
+                                       timeout=self.RESPONSE_TIMEOUT_SEC * 1000)
 
         print(f"[ChatGPT] Reply #{index + 1} is there.")
-        await self.wait_not_generating(self.RESPONSE_TIMEOUT_MS)
+        await self.wait_not_generating(self.RESPONSE_TIMEOUT_SEC * 1000)
 
         # 1. Read the reply from the page (fast, no clicks, no clipboard, no focus):
         #    its Markdown rebuilt from the rendered reply, code blocks fenced exactly.

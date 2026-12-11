@@ -31,14 +31,17 @@ llm/protocols/ 发送给 LLM 的回复格式和各语言规则
 local/         文件操作、安全运行、Docker 环境、文件历史、图片写入、脚本助手
 gui/           Gradio 网页界面（gui.py、tutorial.py、history_view.py、appearance.py、预设、fonts/）
 test/          流水线测试（每种语言一个），也作为 test_* 预设提供
-setup.sh       安装 / 修复（Linux）       run.sh    启动 / 停止应用（Linux）
-setup.ps1      安装 / 修复（Windows）     run.ps1   启动 / 停止应用（Windows）
+install.py     在 Linux、macOS 和 Windows 上安装 / 修复（由 setup.sh / setup.ps1 运行）
+setup.sh       运行 install.py（Linux、macOS）   run.sh    启动 / 停止应用（Linux、macOS）
+setup.ps1      运行 install.py（Windows）        run.ps1   启动 / 停止应用（Windows）
 packaging/     打包成单文件 Linux 安装程序（见 packaging/README.md）
 ```
 
 ## 安装
 
-两个系统都需要：Python 3.10+，Google Chrome（或 Chromium）。Docker 可选。
+每个系统都需要：Python 3.10+，Google Chrome（或 Chromium）。Docker 可选。
+
+三个系统都由同一个脚本 `install.py` 完成安装。`setup.sh`（Linux、macOS）和 `setup.ps1`（Windows）只负责找到 Python 3.10+ 并运行它；直接运行 `python3 install.py` 也可以。
 
 安装脚本会创建 `.venv`，安装 `requirements.txt` 和 Playwright 的 Chromium，并检查 Chrome。它还会写入默认预设，添加
 **Cadence** 快捷方式以及 `cadence` 命令。可以重复运行；移动或复制项目文件夹后请在新位置再运行一次：快捷方式会指向新位置，
@@ -57,6 +60,24 @@ bash setup.sh
 | `bash setup.sh --reset-presets` | 重新添加默认（测试）预设，保留你自己的预设 |
 | `bash setup.sh --group-presets` | 只把 `gui/presets.json` 中的预设整理到分组 |
 | `bash setup.sh --remove` | 删除快捷方式（项目和 `.venv` 保留） |
+
+### macOS
+
+1. 安装带 tkinter 的 Python 3.10+（📂 文件夹选择器需要它）：`brew install python@3.13 python-tk@3.13`，或使用
+   [python.org](https://www.python.org/downloads/) 的安装程序（已包含 tkinter）。macOS 自带的 `python3` 版本太旧。
+2. 安装 [Google Chrome](https://www.google.com/chrome/)。
+3. 在项目文件夹中打开“终端”，运行：
+
+```bash
+bash setup.sh
+```
+
+它会在 `~/Applications` 中添加 **Cadence** 文件夹（内含 **Cadence**、**Stop Cadence** 和 **Cadence log**，聚焦搜索可以找到），并在桌面添加 **Cadence**。`cadence` 命令放在 `~/.local/bin` 中；该文件夹还不在 PATH 中时，安装脚本会询问是否把它加入 `~/.zshrc`。选项与 Linux 相同（`--reset-presets`、`--group-presets`、`--remove`）。
+
+macOS 上需要注意：
+
+- **图标**：应用不能使用 `.svg`。请在 `local/media/img/` 中放一个 `icon.icns`，或一个正方形的 `icon.png`（512×512 或 1024×1024 效果最好），然后再运行一次 `bash setup.sh`；png 会用 `sips` 转换。
+- **Chrome**：安装脚本会把找到的 Chrome 路径保存在 `.venv/chrome-path.txt`。之后才安装 Chrome 的话，请再运行一次 `bash setup.sh`。
 
 ### Windows
 
@@ -87,7 +108,7 @@ Windows 上需要注意：
 
 ### 启动和停止
 
-下面的命令在两个系统上相同：
+下面的命令在每个系统上都相同：
 
 | 命令 | 作用 |
 |---|---|
@@ -231,7 +252,7 @@ python -m local.file_history log/<对话标题>/<运行文件夹> restore wordco
 | 针对 `test/input/` 中文件的简单任务 | `test_input_py_new_project`、`test_input_py_fix_error`、`test_input_py_add_feature`、`test_input_cpp_fix_error`、`test_input_web_new`、`test_input_tex_new`、`test_input_tex_edit`、`test_input_md_edit`、`test_input_include_ignore` |
 | 跨多个文件的较难修复 | `test_input_py_cross_file_fix`、`test_input_py_package_create`、`test_input_cpp_cross_file_fix`、`test_input_js_cross_module_fix`、`test_input_go_cross_package_fix`、`test_input_tex_multi_file`、`test_input_tex_manual_deep` |
 
-`test_input_*` 预设从 `test/input/<名称>` 读取，写入 `test/output/<名称>`，所以输入不会被修改，可以反复运行。其他测试预设写入 `output/test/` 下。大多数预设使用 ChatGPT：想换一个 LLM，加载预设后修改**模型**，再用新名称保存。如果删除或改动了它们，用 `--reset-presets` 运行安装脚本即可重新添加（Linux：`bash setup.sh --reset-presets`；Windows：`powershell -ExecutionPolicy Bypass -File setup.ps1 --reset-presets`）。
+`test_input_*` 预设从 `test/input/<名称>` 读取，写入 `test/output/<名称>`，所以输入不会被修改，可以反复运行。其他测试预设写入 `output/test/` 下。大多数预设使用 ChatGPT：想换一个 LLM，加载预设后修改**模型**，再用新名称保存。如果删除或改动了它们，用 `--reset-presets` 运行安装脚本即可重新添加（Linux 和 macOS：`bash setup.sh --reset-presets`；Windows：`powershell -ExecutionPolicy Bypass -File setup.ps1 --reset-presets`）。
 
 ## 日志
 

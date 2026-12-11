@@ -23,7 +23,7 @@ class GeminiSession(ChatSession):
 
     NEW_TURN_TIMEOUT_SEC = 300              # wait for the reply to the sent prompt to start
     STOP_BUTTON_APPEAR_TIMEOUT_MS = 10000   # wait for the stop button to show up
-    RESPONSE_TIMEOUT_MS = 900000            # wait for the stop button to go away (reply done)
+    RESPONSE_TIMEOUT_SEC = 900              # wait for the stop button to go away (reply done)
 
     # --------------------------------------------------
     # Selectors
@@ -330,7 +330,7 @@ class GeminiSession(ChatSession):
             response, copy = await self.wait_reply_after_prompt(
                 prompt_text, before, self.COPY_BUTTON_SELECTORS[0],
                 start_timeout_ms=self.NEW_TURN_TIMEOUT_SEC * 1000,
-                timeout_ms=self.RESPONSE_TIMEOUT_MS,
+                timeout_ms=self.RESPONSE_TIMEOUT_SEC * 1000,
                 appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS,
                 what=f"Gemini reply #{index + 1}")
         except RuntimeError as exc:
@@ -367,10 +367,10 @@ class GeminiSession(ChatSession):
 
         if response is None:
             response = await self.wait_nth(self.RESPONSE_SELECTOR, index,
-                                           self.RESPONSE_TIMEOUT_MS, "the Gemini reply")
+                                           self.RESPONSE_TIMEOUT_SEC * 1000, "the Gemini reply")
             await self.wait_reply_done(
                 response.locator(self.COPY_BUTTON_SELECTORS[0]).first,
-                self.RESPONSE_TIMEOUT_MS, appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS,
+                self.RESPONSE_TIMEOUT_SEC * 1000, appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS,
                 what=f"Gemini reply #{index + 1}")
         print(f"[Gemini] Reply #{index + 1} finished.")
 

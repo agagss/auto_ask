@@ -21,7 +21,7 @@ class ClaudeSession(ChatSession):
     PROFILE_DIR_NAME = "playwright-chrome-claude"
 
     NEW_TURN_TIMEOUT_SEC = 300       # wait for the reply to the sent prompt to start
-    RESPONSE_TIMEOUT_MS = 900000     # wait for that reply to finish
+    RESPONSE_TIMEOUT_SEC = 900       # wait for that reply to finish
     # login wait: ChatSession._wait_for_login (login_wait_sec sets the windowed limit)
 
     COMPOSER_SELECTORS = [
@@ -31,6 +31,12 @@ class ClaudeSession(ChatSession):
         "fieldset div[contenteditable='true']",
     ]
     COMPOSER_PICK = "last"
+
+    # claude.ai turns a paste into a "Pasted text" attachment once the composer is
+    # long enough, even when the pasted piece itself is short, so the prompt goes in
+    # by execCommand('insertText') only (ChatSession._insert_prompt), never as a
+    # paste event.
+    PASTE_EVENT = False
 
     SEND_BUTTON_SELECTORS = [
         "button[aria-label='Send message']",
@@ -203,7 +209,7 @@ class ClaudeSession(ChatSession):
             turn, copy = await self.wait_reply_after_prompt(
                 prompt_text, before, self.REPLY_COPY_SELECTOR,
                 start_timeout_ms=self.NEW_TURN_TIMEOUT_SEC * 1000,
-                timeout_ms=self.RESPONSE_TIMEOUT_MS,
+                timeout_ms=self.RESPONSE_TIMEOUT_SEC * 1000,
                 appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS,
                 blocked=self._raise_if_blocked, what=f"Claude reply #{index + 1}")
         except RuntimeError as exc:
@@ -285,9 +291,9 @@ class ClaudeSession(ChatSession):
 
         if turn is None:
             turn = await self.wait_nth(self.MESSAGE_SELECTOR, index,
-                                       self.RESPONSE_TIMEOUT_MS, "the Claude reply")
+                                       self.RESPONSE_TIMEOUT_SEC * 1000, "the Claude reply")
             await self.wait_reply_done(turn.locator(self.REPLY_COPY_SELECTOR).first,
-                                       self.RESPONSE_TIMEOUT_MS,
+                                       self.RESPONSE_TIMEOUT_SEC * 1000,
                                        what=f"Claude reply #{index + 1}")
         print(f"[Claude] Reply #{index + 1} finished.")
         await self.refresh_reply_marks()      # the marks again, in case of a redraw
