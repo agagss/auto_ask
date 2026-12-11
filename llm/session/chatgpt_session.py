@@ -157,6 +157,18 @@ class ChatGPTSession(ChatSession):
         "button[data-testid='login-button']",
     ]
 
+    # The logged-out page (chatgpt.com's light layout, form action /unauth-mweb/...)
+    # differs from the signed-in one: it has no Think mode, no data-turn-key turns and
+    # its reply Copy button is labelled "Copy response" - so the signed-in reply search
+    # never finds the reply and the run hangs after the first prompt. Its form keeps
+    # the whole chat in a hidden input instead (conversationState: JSON with
+    # "messages": [{"id", "role", "content"}]), so the reply is read from there
+    # (_get_unauth_response), with the reply's own Copy button as the fallback.
+    UNAUTH_STATE_SELECTOR = "form[data-logged-out] input[name='conversationState']"
+    UNAUTH_REPLY_COPY_SELECTOR = "[data-assistant-message-actions] button[data-copy-message]"
+    # "Chat stopped unexpectedly" (with Retry) under the composer: the reply failed.
+    UNAUTH_FAILED_SELECTOR = "[data-composer-submission-status]:not([hidden])"
+
     async def is_logged_in(self) -> bool:
         """
         Inputs: none.
@@ -831,8 +843,15 @@ class ChatGPTSession(ChatSession):
         # not send then: wait for any running generation to end before filling.
         await self.wait_not_generating(self.RESPONSE_TIMEOUT_SEC * 1000)
 
+        # The logged-out layout (UNAUTH_STATE_SELECTOR) is sent the same way, but its
+        # reply is read by _get_unauth_response.
+        unauth = await self._unauth_layout()
+
         # Think mode on before the prompt goes in (it can be off again in any chat).
-        await self._ensure_thinking()
+        # Logged out there is no Think mode, so it is not tried (3 tries would only
+        # time out before every prompt).
+        if not unauth:
+            await self._ensure_thinking()
 
         print(
             "[ChatGPT] Composer found:",
@@ -869,6 +888,9 @@ class ChatGPTSession(ChatSession):
         # Every turn seen earlier in this chat counts too, so an old turn ChatGPT adds
         # back while you scroll can never pass for the new one.
         before = await self._turn_keys() | self._seen_turn_keys
+        # Logged out: the messages and reply Copy buttons already there, so only a
+        # reply that comes after this send is taken.
+        unauth_before = await self._unauth_snapshot() if unauth else None
 
         print(f"[ChatGPT] Sending; then waiting for reply #{index + 1}.")
 
@@ -881,6 +903,8 @@ class ChatGPTSession(ChatSession):
             return await self._resend_in_new_chat(prompt_text, "after sending")
         if _retried:            # first prompt of the new chat is out: record its URL
             await self._note_new_chat_url()
+        if unauth_before is not None:
+            return await self._get_unauth_response(index, prompt_text, unauth_before)
 
         # The turn holding THIS prompt, read now while the chat is at the bottom: the
         # reply is looked for from it on, so scrolling the page by hand later cannot
@@ -893,6 +917,118 @@ class ChatGPTSession(ChatSession):
                                        appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS)
         return await self.get_response(index, prompt_text, before=before,
                                        prompt_key=prompt_key)
+
+    # ------------------------------------------------------------------
+    # The logged-out layout: the reply comes from the form's conversationState
+    # ------------------------------------------------------------------
+    async def _unauth_layout(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True when the page is the logged-out layout (its form holds the
+        conversationState input, UNAUTH_STATE_SELECTOR). Never raises.
+        """
+        try:
+            return await self.page.locator(self.UNAUTH_STATE_SELECTOR).count() > 0
+        except Exception:
+            return False
+
+    async def _unauth_messages(self) -> list[dict]:
+        """
+        Inputs: none.
+        Output: list[dict] - the chat's messages from the logged-out form's
+        conversationState input ({"id", "role", "content"} each, oldest first), read
+        from the input's live value (the page updates it, not the attribute); [] when
+        there is none or it cannot be parsed. Never raises.
+        """
+        try:
+            raw = await self.page.locator(self.UNAUTH_STATE_SELECTOR).first.evaluate(
+                "el => el.value")
+            messages = json.loads(raw or "{}").get("messages") or []
+        except Exception:
+            return []
+        return [m for m in messages if isinstance(m, dict)]
+
+    async def _unauth_copy_count(self) -> int:
+        """Inputs: none. Output: int - reply Copy buttons on the page (0 on errors)."""
+        try:
+            return await self.page.locator(self.UNAUTH_REPLY_COPY_SELECTOR).count()
+        except Exception:
+            return 0
+
+    async def _unauth_snapshot(self) -> dict:
+        """
+        Inputs: none.
+        Output: dict - {"ids": ids of the messages already in conversationState,
+        "copies": reply Copy buttons already on the page}: taken right before a send,
+        so the reply to it is the first one not counted here.
+        """
+        return {"ids": {str(m.get("id")) for m in await self._unauth_messages()},
+                "copies": await self._unauth_copy_count()}
+
+    async def _get_unauth_response(self, index: int, prompt_text: str | None,
+                                   before: dict) -> str:
+        """
+        Inputs: index (int) - 0-based reply number (logging, round_idx); prompt_text
+        (str | None) - the prompt it answers; before (dict) - _unauth_snapshot() taken
+        right before the send.
+        Output: str - the reply on the logged-out layout: the content of the newest
+        assistant message in conversationState that was not there before, once nothing
+        is generating and two reads REPLY_READ_SETTLE_SEC apart agree. When the state
+        shows no new reply but a new reply Copy button appeared (and nothing is
+        generating), that button is used instead (copy_with_button). Sets round_idx
+        (finish_round). Raises RuntimeError when the page shows "Chat stopped
+        unexpectedly", when nothing comes within RESPONSE_TIMEOUT_SEC, or when the text
+        read is the prompt.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.RESPONSE_TIMEOUT_SEC
+        # Let a stop button show up first, as for the signed-in layout.
+        await self.wait_not_generating(self.RESPONSE_TIMEOUT_SEC * 1000,
+                                       appear_ms=self.STOP_BUTTON_APPEAR_TIMEOUT_MS)
+        prev, text = None, ""
+        while loop.time() < deadline:
+            self.ensure_running()
+            try:
+                if await self.page.locator(self.UNAUTH_FAILED_SELECTOR).first.is_visible():
+                    raise RuntimeError("ChatGPT (logged out) shows 'Chat stopped "
+                                       "unexpectedly': the reply failed.")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            if not await self._generating():
+                new = [m for m in await self._unauth_messages()
+                       if m.get("role") == "assistant"
+                       and str(m.get("id")) not in before["ids"]]
+                content = str(new[-1].get("content") or "").strip() if new else ""
+                if content and content == prev:
+                    text = content
+                    print(f"[ChatGPT] Reply #{index + 1} read from the logged-out page's "
+                          f"state ({len(text):,} chars).")
+                    break
+                prev = content or None
+                if not new and await self._unauth_copy_count() > before["copies"]:
+                    button = self.page.locator(self.UNAUTH_REPLY_COPY_SELECTOR).last
+                    text = (await self.copy_with_button(button, f"reply #{index + 1}")
+                            or "").strip()
+                    if text:
+                        print(f"[ChatGPT] Reply #{index + 1} copied with its Copy "
+                              f"button ({len(text):,} chars).")
+                        break
+                await asyncio.sleep(self.REPLY_READ_SETTLE_SEC)
+            else:
+                await asyncio.sleep(self.REPLY_POLL_SEC)
+        if not text:
+            raise RuntimeError(
+                f"Timed out after {self.RESPONSE_TIMEOUT_SEC}s waiting for ChatGPT reply "
+                f"#{index + 1} on the logged-out page (no new assistant message in "
+                "conversationState and no new 'Copy response' button).")
+        if self.same_as_prompt(text, prompt_text):
+            raise RuntimeError(
+                f"Reading ChatGPT reply #{index + 1} on the logged-out page gave back the "
+                "prompt itself; check ChatGPTSession.UNAUTH_REPLY_COPY_SELECTOR.")
+        self.finish_round(index)
+        return text
 
     async def _read_reply(self, turn) -> str:
         """

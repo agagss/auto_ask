@@ -88,6 +88,20 @@ class GeminiSession(ChatSession):
     ACCOUNT_BUTTON_SELECTOR = 'a[href*="accounts.google.com/SignOutOptions"]'
 
     # --------------------------------------------------
+    # "Log in to access more features" pop-up (signed out)
+    # --------------------------------------------------
+    # Signed out, Gemini now and then opens a sign-in nudge (<sign-in-nudge-dialog>
+    # with "Not now" and "Log in") over the chat. A watcher (_watch_sign_in_nudge)
+    # looks for it every SIGN_IN_NUDGE_CHECK_SEC and clicks "Not now"
+    # (gem-button[data-test-id="cancel-button"]). Scoped to the nudge dialog, so it never
+    # touches another dialog's cancel button (e.g. the delete confirmation).
+    SIGN_IN_NUDGE_CHECK_SEC = 10
+    SIGN_IN_NUDGE_DISMISS_SELECTORS = [
+        'sign-in-nudge-dialog gem-button[data-test-id="cancel-button"] button',
+        'sign-in-nudge-dialog [data-test-id="cancel-button"]',
+    ]
+
+    # --------------------------------------------------
     # Chat deletion selectors (sidebar "Recent")
     # --------------------------------------------------
 
@@ -222,6 +236,9 @@ class GeminiSession(ChatSession):
         # The last is_logged_in() result printed, so a changed state is logged once.
         self._login_reason: str | None = None
 
+        # The sign-in pop-up watcher (_watch_sign_in_nudge) while the session runs.
+        self._nudge_task: asyncio.Task | None = None
+
     # --------------------------------------------------
     # Login detection
     # --------------------------------------------------
@@ -249,6 +266,91 @@ class GeminiSession(ChatSession):
             self._login_reason = reason
             print(f"[Gemini] Login check: {reason}")
         return found
+
+    # --------------------------------------------------
+    # Sign-in pop-up watcher (start-up and shutdown hooks)
+    # --------------------------------------------------
+
+    async def dismiss_sign_in_nudge(self) -> bool:
+        """
+        Inputs: none.
+        Output: bool - True when the "Log in to access more features" dialog was open
+        and its "Not now" button was clicked; False when it is not shown, or there is
+        no page (yet). Never raises.
+        """
+        page = self.page
+        if page is None or page.is_closed():
+            return False
+        for selector in self.SIGN_IN_NUDGE_DISMISS_SELECTORS:
+            try:
+                button = page.locator(selector).first
+                if not await button.is_visible():
+                    continue
+                await button.click(timeout=3000)
+                print('[Gemini] Closed the "Log in to access more features" pop-up (Not now).')
+                return True
+            except Exception:
+                continue
+        return False
+
+    async def _watch_sign_in_nudge(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Runs beside the session until it stops or is cancelled: every
+        SIGN_IN_NUDGE_CHECK_SEC it closes the sign-in pop-up when it is open
+        (dismiss_sign_in_nudge); while there is no page yet it just waits.
+        """
+        while self.running:
+            await self.dismiss_sign_in_nudge()
+            await asyncio.sleep(self.SIGN_IN_NUDGE_CHECK_SEC)
+
+    def _start_sign_in_nudge_watch(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Starts _watch_sign_in_nudge in the running event loop, unless one
+        is already running (a finished one is replaced).
+        """
+        task = self._nudge_task
+        if task is None or task.done():
+            self._nudge_task = asyncio.create_task(self._watch_sign_in_nudge())
+
+    async def _stop_sign_in_nudge_watch(self) -> None:
+        """
+        Inputs: none.
+        Output: None. Cancels the watcher (if any) and waits for it to end. Never raises
+        its errors.
+        """
+        task, self._nudge_task = self._nudge_task, None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    async def _initialize_provider(self):
+        """
+        Inputs: none.
+        Output: None. Starts the sign-in pop-up watcher first (so a pop-up that shows
+        while the site opens, or during the wait for a sign-in, is closed too), then
+        ChatSession._initialize_provider. If start-up fails, the watcher is stopped.
+        """
+        self._start_sign_in_nudge_watch()
+        try:
+            await super()._initialize_provider()
+        except BaseException:
+            await self._stop_sign_in_nudge_watch()
+            raise
+
+    async def stop(self):
+        """
+        Inputs: none.
+        Output: None. Stops the sign-in pop-up watcher, then shuts the session down as
+        ChatSession.stop does.
+        """
+        await self._stop_sign_in_nudge_watch()
+        await super().stop()
 
     # --------------------------------------------------
     # Submit: ChatSession.submit_prompt (shared); this nudge is its hook
